@@ -1,0 +1,1069 @@
+package com.qiaokes.fntv.spatial.ui.player.stereo2d3d
+
+import android.content.Context
+import android.media.MediaFormat
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.Surface
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
+import androidx.media3.common.text.CueGroup
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.util.Util
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.ForwardingRenderer
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider
+import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.text.TextOutput
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.VideoRendererEventListener
+import com.qiaokes.fntv.spatial.domain.model.AudioTrack
+import com.qiaokes.fntv.spatial.domain.model.SmartSrProfile
+import com.qiaokes.fntv.spatial.domain.model.DepthModel
+import com.qiaokes.fntv.spatial.domain.model.Stereo3DLevel
+import com.qiaokes.fntv.spatial.domain.model.StereoMode
+import com.qiaokes.fntv.spatial.domain.model.SubtitleSettings
+import com.qiaokes.fntv.spatial.domain.model.SuperResolutionMode
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+internal interface Stereo2D3DPlaybackListener {
+    fun onPrepared(durationMs: Long, videoWidth: Int, videoHeight: Int)
+    fun onStarted()
+    fun onPaused()
+    fun onCompleted()
+    fun onSeekCompleted()
+    fun onVideoSizeChanged(width: Int, height: Int)
+    fun onError(message: String)
+    fun onTelemetry(telemetry: DepthTelemetry)
+    fun onSrTelemetry(telemetry: SrTelemetry)
+    fun onColorPipelineChanged(description: String)
+    fun onEmbeddedSubtitle(text: String)
+    fun onEmbeddedSubtitleBitmap(
+        bitmap: android.graphics.Bitmap?,
+        position: Float,
+        size: Float,
+        bitmapHeight: Float,
+    ) {}
+    fun onAmbientLight(sample: AmbientLightSample)
+    fun onSmartSrProfile(profile: SmartSrProfile)
+}
+
+@OptIn(UnstableApi::class)
+internal data class EmbeddedSubtitleRequest(
+    val enabled: Boolean = false,
+    val preferredIndex: Int = -1,
+    val preferredLanguage: String = "",
+    val preferredLabel: String = "",
+) {
+    // An exact container title survives reordered tracks. For duplicate or
+    // missing titles the selected embedded index beats a broad language match.
+    fun match(formats: List<Format>): Int? {
+        val label = preferredLabel.trim()
+        val language = Util.normalizeLanguageCode(preferredLanguage)
+        return formats.indices.maxWithOrNull(
+            compareBy<Int> { label.isNotEmpty() && label.equals(formats[it].label, true) }
+                .thenBy { it == preferredIndex }
+                .thenBy { label.isNotEmpty() && formats[it].label?.contains(label, true) == true }
+                .thenBy { !language.isNullOrEmpty() && language == formats[it].language },
+        )
+    }
+}
+
+/** Keep unsupported entries as null so NAS track indices do not shift. */
+@OptIn(UnstableApi::class)
+internal fun matchAudioTrack(formats: List<Format?>, index: Int, track: AudioTrack): Int? {
+    val language = Util.normalizeLanguageCode(track.language)
+    val supported = formats.indices.filter { formats[it] != null }
+    // Several dubs, commentary and a stereo mix may all share one language.
+    // Compare file order only after matching the stream metadata.
+    val matching = supported.filter { track.channels > 0 && formats[it]?.channelCount == track.channels }
+        .ifEmpty { supported }
+    return matching.maxWithOrNull(
+        compareBy<Int> { track.title.isNotBlank() && track.title.equals(formats[it]?.label, true) }
+            .thenBy { !language.isNullOrBlank() && language == formats[it]?.language }
+            .thenBy { it == index },
+    )
+}
+
+/**
+ * Unified 4K Cinema playback engine backed by Media3 ExoPlayer (Qualcomm SM8850P
+ * hardware 10-bit HEVC/AV1/VP9/AVC decoding + in-process FFmpeg audio decoding for
+ * E-AC-3/DDP5.1/AC-3/DTS/TrueHD) and [Stereo2D3DRenderer] (HDR-safe color pipeline,
+ * Adreno 840 GPU 4K Super Resolution, and zero-jello real-time AI 2D-to-3D).
+ */
+@OptIn(UnstableApi::class)
+internal class Stereo2D3DPlaybackEngine(
+    context: Context,
+    private val listener: Stereo2D3DPlaybackListener,
+    val depthModel: DepthModel = DepthModel.DEFAULT,
+    private val startPaused: Boolean = false,
+) {
+    private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val released = AtomicBoolean(false)
+    private val rendererStarted = AtomicBoolean(false)
+
+    @Volatile
+    var directSurfaceMode: Boolean = false
+        private set
+
+    @Volatile
+    var vrFastPathMode: Boolean = false
+        private set
+
+    private var directOutputSurface: Surface? = null
+
+    @Volatile
+    private var boundGlOutputSurface: Surface? = null
+
+    private val renderer: Stereo2D3DRenderer by lazy {
+        Stereo2D3DRenderer(
+            context = appContext,
+            depthModel = depthModel,
+            onTelemetry = { telemetry ->
+                mainHandler.post {
+                    if (!released.get()) {
+                        listener.onTelemetry(telemetry)
+                    }
+                }
+            },
+            onSrTelemetry = { telemetry ->
+                mainHandler.post {
+                    if (!released.get()) {
+                        listener.onSrTelemetry(telemetry)
+                    }
+                }
+            },
+            onAmbientLight = { sample ->
+                if (!released.get()) {
+                    listener.onAmbientLight(sample)
+                }
+            },
+            onSmartSrProfile = { profile ->
+                mainHandler.post {
+                    if (!released.get()) {
+                        listener.onSmartSrProfile(profile)
+                    }
+                }
+            },
+        )
+    }
+
+    private var exoPlayer: ExoPlayer? = null
+    private var preparedNotified = false
+    private var pendingSeekMs: Long = -1L
+    private var embeddedSubtitleRequest = EmbeddedSubtitleRequest()
+    @Volatile private var subtitleSettings = SubtitleSettings()
+    private var pendingAudioTrack: Pair<Int, AudioTrack>? = null
+    private var debugCapturePath: String? = null
+    private var debugCaptureDone = false
+
+    @Volatile var videoWidth: Int = 0
+        private set
+    @Volatile var videoHeight: Int = 0
+        private set
+
+    fun start(
+        mediaUrl: String,
+        isHls: Boolean,
+        startPositionMs: Long,
+        volume: Float,
+        brightness: Float = 1.0f,
+        speed: Float,
+        stereoLevel: Stereo3DLevel,
+        superResolutionMode: SuperResolutionMode,
+        preferDolbyVisionDecoder: Boolean,
+        sourceColorTransferHint: String = "",
+        sourceBitDepthHint: Int = 8,
+        isAnimeContentHint: Boolean = false,
+        nativeStereoContent: Boolean = false,
+        nativeStereoLayout: StereoMode = if (nativeStereoContent) StereoMode.SIDE_BY_SIDE else StereoMode.MONO,
+        hdrBrightness: Float = 0.5f,
+        videoSaturation: Float = 0.5f,
+        videoContrast: Float = 0.5f,
+        highNitsClip: Int = 0,
+        subtitle3DDistance: Float = 0.5f,
+        directSurfaceMode: Boolean = false,
+        vrFastPath: Boolean = false,
+        vrClarityStrength: Float = 0f,
+        directDataSourceFactory: DataSource.Factory? = null,
+        subtitleSettings: SubtitleSettings = SubtitleSettings(),
+    ) {
+        this.subtitleSettings = subtitleSettings
+        this.directSurfaceMode = directSurfaceMode
+        this.vrFastPathMode = !directSurfaceMode && vrFastPath
+        if (directSurfaceMode) {
+            // Zero-copy 8K VR180/VR360 mode: MediaCodec decodes directly onto
+            // PICO's SurfaceRenderTexture without any intermediate GL copy or
+            // 3840x2160 cap.
+            val startAction = Runnable {
+                if (released.get()) return@Runnable
+                startExoPlayerOnMain(
+                    inputSurface = directOutputSurface,
+                    mediaUrl = mediaUrl,
+                    isHls = isHls,
+                    startPositionMs = startPositionMs,
+                    volume = volume,
+                    speed = speed,
+                    stereoLevel = Stereo3DLevel.OFF,
+                    superResolutionMode = SuperResolutionMode.OFF,
+                    preferDolbyVisionDecoder = preferDolbyVisionDecoder,
+                    sourceColorTransferHint = sourceColorTransferHint,
+                    sourceBitDepthHint = sourceBitDepthHint,
+                    directDataSourceFactory = directDataSourceFactory,
+                )
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                startAction.run()
+            } else {
+                mainHandler.post(startAction)
+            }
+            return
+        }
+
+        rendererStarted.set(true)
+        renderer.superResolutionMode = if (vrFastPath) SuperResolutionMode.OFF else superResolutionMode
+        renderer.vrClarityStrength = if (vrFastPath) vrClarityStrength.coerceIn(0f, 1.5f) else 0f
+        renderer.videoBrightness = brightness.coerceIn(0.25f, 1.60f)
+        renderer.nativeStereoContent = nativeStereoContent
+        renderer.nativeStereoLayout = nativeStereoLayout
+        renderer.updateSubtitle3DDistance(subtitle3DDistance)
+        renderer.updateSubtitleSettings(subtitleSettings)
+        renderer.updateColorAdjustments(hdrBrightness, videoSaturation, videoContrast, highNitsClip)
+        // Only treat explicit HDR transfers (PQ/HLG/Dolby) as HDR. Plain 10-bit
+        // SDR (e.g. HEVC Main10 BT.709) must stay on the clean SDR path.
+        renderer.hdrContent = sourceColorTransferHint.equals("smpte2084", ignoreCase = true) ||
+            sourceColorTransferHint.equals("arib-std-b67", ignoreCase = true) ||
+            sourceColorTransferHint.contains("dolby", ignoreCase = true)
+        // Enqueue EGL init FIFO-first on GL thread; start ExoPlayer on Main once ready (0ms UI block).
+        renderer.startAsync(
+            initialStereoLevel = if (vrFastPath) Stereo3DLevel.OFF else stereoLevel,
+            animeHint = isAnimeContentHint,
+            vrFastPath = vrFastPath,
+            onReady = { inputSurface ->
+                mainHandler.post {
+                    if (released.get()) return@post
+                    startExoPlayerOnMain(
+                        inputSurface = inputSurface,
+                        mediaUrl = mediaUrl,
+                        isHls = isHls,
+                        startPositionMs = startPositionMs,
+                        volume = volume,
+                        speed = speed,
+                        stereoLevel = stereoLevel,
+                        superResolutionMode = superResolutionMode,
+                        preferDolbyVisionDecoder = preferDolbyVisionDecoder,
+                        sourceColorTransferHint = sourceColorTransferHint,
+                        sourceBitDepthHint = sourceBitDepthHint,
+                        directDataSourceFactory = directDataSourceFactory,
+                    )
+                }
+            },
+            onError = { error ->
+                Log.e(TAG, "Cinema GL init failed", error)
+                mainHandler.post {
+                    if (!released.get()) {
+                        listener.onError("视频渲染引擎初始化失败：${error.message}")
+                    }
+                }
+            },
+        )
+    }
+
+    private fun startExoPlayerOnMain(
+        inputSurface: Surface?,
+        mediaUrl: String,
+        isHls: Boolean,
+        startPositionMs: Long,
+        volume: Float,
+        speed: Float,
+        stereoLevel: Stereo3DLevel,
+        superResolutionMode: SuperResolutionMode,
+        preferDolbyVisionDecoder: Boolean,
+        sourceColorTransferHint: String,
+        sourceBitDepthHint: Int,
+        directDataSourceFactory: DataSource.Factory?,
+    ) {
+        if (released.get()) return
+        val dataSourceFactory: DataSource.Factory = directDataSourceFactory ?: DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(30_000)
+
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 15_000,
+                /* maxBufferMs = */ 45_000,
+                /* bufferForPlaybackMs = */ 500,
+                /* bufferForPlaybackAfterRebufferMs = */ 1_000,
+            )
+            .setTargetBufferBytes(if (directSurfaceMode || vrFastPathMode) 96 * 1024 * 1024 else 48 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .build()
+
+        val renderersFactory = CinemaRenderersFactory(
+            context = appContext,
+            subtitleTimeUs = { subtitleSettings.cueTimeUs(it) },
+            // Enabling 2D conversion mid-film reuses this decoder. Configure
+            // its input surface once for mono playback, including a 2D start.
+            preserveStereoFrames = !directSurfaceMode && !vrFastPathMode && !renderer.nativeStereoContent,
+            preferDolbyVisionDecoder = preferDolbyVisionDecoder,
+            sourceColorTransferHint = sourceColorTransferHint,
+            sourceBitDepthHint = sourceBitDepthHint,
+            onToneMapResolved = { mode, description ->
+                if (!directSurfaceMode && rendererStarted.get()) {
+                    renderer.updateToneMapMode(mode)
+                }
+                mainHandler.post {
+                    if (!released.get()) {
+                        listener.onColorPipelineChanged(description)
+                    }
+                }
+            },
+        )
+
+        val player = ExoPlayer.Builder(appContext, renderersFactory)
+            .setLoadControl(loadControl)
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(dataSourceFactory)
+                    .setSubtitleParserFactory(CinemaSubtitleParserFactory()),
+            )
+            .build()
+
+        // Keyframe-aligned seeking avoids decoding 100-300 discarded 4K/8K frames
+        // on every progress-bar drag, delivering instant <150ms seeks over LAN.
+        player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+        if (inputSurface != null) {
+            player.setVideoSurface(inputSurface)
+        }
+        player.volume = volume.coerceIn(0f, 1f)
+        player.playbackParameters = PlaybackParameters(speed.coerceIn(0.5f, 2.0f))
+        player.repeatMode = Player.REPEAT_MODE_OFF
+
+        // Start with embedded text track disabled until Controller selects a track
+        // (so external/HLS subtitles never double-render alongside embedded cues).
+        player.trackSelectionParameters = player.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !embeddedSubtitleRequest.enabled)
+            .build()
+
+        player.addListener(object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (released.get()) return
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    videoWidth = videoSize.width
+                    videoHeight = videoSize.height
+                    if (!directSurfaceMode && rendererStarted.get()) {
+                        renderer.updateSourceVideoSize(videoSize.width, videoSize.height)
+                    }
+                    listener.onVideoSizeChanged(videoSize.width, videoSize.height)
+                }
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                if (released.get()) return
+                applyPendingAudioTrack(player, tracks)
+                applyEmbeddedSubtitleSelection(player, tracks, embeddedSubtitleRequest)
+            }
+
+            override fun onCues(cueGroup: CueGroup) {
+                if (released.get()) return
+                if (!embeddedSubtitleRequest.enabled) return
+                val text = cueGroup.cues
+                    .mapNotNull { it.text?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                    .joinToString("\n")
+                val bitmapCue = compositeBitmapCue(cueGroup.cues)
+                Log.i(
+                    TAG,
+                    "onCues cues=${cueGroup.cues.size} textLen=${text.length} " +
+                        "bitmap=${bitmapCue?.bitmap?.width}x${bitmapCue?.bitmap?.height} " +
+                        "text=${text.take(60)}",
+                )
+                listener.onEmbeddedSubtitle(text)
+                listener.onEmbeddedSubtitleBitmap(
+                    bitmap = bitmapCue?.bitmap,
+                    position = bitmapCue?.position ?: 0f,
+                    size = bitmapCue?.size ?: 0f,
+                    bitmapHeight = bitmapCue?.bitmapHeight ?: 0f,
+                )
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (released.get()) return
+                when (playbackState) {
+                    Player.STATE_READY -> {
+                        val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                        if (!preparedNotified) {
+                            preparedNotified = true
+                            listener.onPrepared(dur, videoWidth, videoHeight)
+                        }
+                        if (pendingSeekMs >= 0L) {
+                            pendingSeekMs = -1L
+                            listener.onSeekCompleted()
+                        }
+                    }
+                    Player.STATE_ENDED -> {
+                        listener.onCompleted()
+                    }
+                    else -> Unit
+                }
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (released.get()) return
+                if (isPlaying) {
+                    listener.onStarted()
+                } else if (player.playbackState == Player.STATE_READY) {
+                    listener.onPaused()
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                if (released.get()) return
+                Log.e(TAG, "Cinema ExoPlayer error: ${error.errorCodeName}", error)
+                listener.onError("解码播放失败：${error.errorCodeName}")
+            }
+        })
+
+        val mediaItemBuilder = MediaItem.Builder().setUri(mediaUrl)
+        if (isHls) {
+            mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        }
+        player.setMediaItem(mediaItemBuilder.build())
+        if (startPositionMs > 0L) {
+            player.seekTo(startPositionMs)
+        }
+        player.prepare()
+        player.playWhenReady = !startPaused
+        exoPlayer = player
+        Log.i(
+            TAG,
+            "Cinema Engine started (directSurface=$directSurfaceMode, vrFastPath=$vrFastPathMode, " +
+                "directHttp=${directDataSourceFactory != null}, " +
+                "hls=$isHls, 3d=${stereoLevel.name}, sr=${superResolutionMode.name}) at ${startPositionMs}ms",
+        )
+    }
+
+    fun bindOutputSurface(surface: Surface?, width: Int, height: Int) {
+        if (directSurfaceMode) {
+            val apply = Runnable {
+                directOutputSurface = surface
+                val player = exoPlayer ?: return@Runnable
+                if (surface != null && surface.isValid) {
+                    player.setVideoSurface(surface)
+                    Log.i(TAG, "Bound zero-copy direct output surface ${width}x${height}")
+                } else {
+                    player.clearVideoSurface()
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                apply.run()
+            } else {
+                val latch = CountDownLatch(1)
+                mainHandler.post {
+                    try {
+                        apply.run()
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                latch.await(2, TimeUnit.SECONDS)
+            }
+            return
+        }
+        if (!rendererStarted.get()) return
+        boundGlOutputSurface = surface
+        renderer.setOutputSurface(surface, width, height)
+        val path = debugCapturePath
+        if (surface != null && !path.isNullOrBlank() && !debugCaptureDone) {
+            debugCaptureDone = true
+            mainHandler.postDelayed({
+                runCatching { renderer.requestFrameCapture(path) }
+            }, 1_500L)
+        }
+    }
+
+    /**
+     * Detaches [expectedSurface] only if it is still the active bound output surface.
+     * Prevents a disposing Window composable from clearing a surface already bound by
+     * the Stage (or vice versa) during Window <-> Stage handoffs.
+     */
+    fun unbindOutputSurface(expectedSurface: Surface) {
+        if (directSurfaceMode) {
+            val apply = Runnable {
+                if (directOutputSurface === expectedSurface) {
+                    directOutputSurface = null
+                    exoPlayer?.clearVideoSurface(expectedSurface)
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                apply.run()
+            } else {
+                val latch = CountDownLatch(1)
+                mainHandler.post {
+                    try {
+                        apply.run()
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                latch.await(2, TimeUnit.SECONDS)
+            }
+            return
+        }
+        if (!rendererStarted.get()) return
+        if (boundGlOutputSurface === expectedSurface) {
+            boundGlOutputSurface = null
+            renderer.setOutputSurface(null, 0, 0)
+        }
+    }
+
+    /** Debug-only: capture after the window actually binds its output surface. */
+    fun setDebugCapturePath(path: String?) {
+        debugCapturePath = path
+        debugCaptureDone = false
+    }
+
+    fun updateStereoLevel(level: Stereo3DLevel, animateWipe: Boolean = true) {
+        if (!directSurfaceMode && rendererStarted.get()) {
+            renderer.updateStereoLevel(level, animateWipe)
+        }
+    }
+
+    fun updateSuperResolution(mode: SuperResolutionMode, animateWipe: Boolean = true) {
+        if (!directSurfaceMode && rendererStarted.get()) {
+            renderer.updateSuperResolution(mode, animateWipe)
+        }
+    }
+
+    fun updateVideoBrightness(brightness: Float) {
+        if (!directSurfaceMode && rendererStarted.get()) {
+            renderer.updateVideoBrightness(brightness)
+        }
+    }
+
+    fun updateNativeStereoLayout(layout: StereoMode) {
+        if (!directSurfaceMode && rendererStarted.get()) {
+            renderer.nativeStereoLayout = layout
+            renderer.nativeStereoContent = layout != StereoMode.MONO
+            renderer.requestRedraw()
+        }
+    }
+
+    fun updateVrClarityStrength(strength: Float) {
+        if (!directSurfaceMode && rendererStarted.get()) {
+            renderer.updateVrClarityStrength(strength)
+        }
+    }
+
+    fun updateSubtitleBitmap(bitmap: android.graphics.Bitmap?) {
+        if (!directSurfaceMode && rendererStarted.get()) {
+            renderer.updateSubtitleBitmap(bitmap)
+        }
+    }
+
+    fun updatePgsSubtitle(
+        bitmap: android.graphics.Bitmap?,
+        position: Float,
+        size: Float,
+        bitmapHeight: Float,
+    ) {
+        if (!directSurfaceMode && rendererStarted.get()) {
+            renderer.updatePgsSubtitle(bitmap, position, size, bitmapHeight)
+        }
+    }
+
+    fun updateSubtitleSettings(settings: SubtitleSettings) {
+        subtitleSettings = settings
+        if (!directSurfaceMode && rendererStarted.get()) {
+            renderer.updateSubtitleSettings(settings)
+        }
+    }
+
+    fun updateSubtitle3DDistance(distance: Float) {
+        if (!directSurfaceMode && rendererStarted.get()) {
+            renderer.updateSubtitle3DDistance(distance)
+        }
+    }
+
+    fun updateColorAdjustments(
+        hdrBrightness: Float,
+        saturation: Float,
+        contrast: Float,
+        highNitsClip: Int,
+    ) {
+        if (!directSurfaceMode && rendererStarted.get()) {
+            renderer.updateColorAdjustments(hdrBrightness, saturation, contrast, highNitsClip)
+        }
+    }
+
+    fun captureDebugFrame(path: String) {
+        if (!directSurfaceMode && rendererStarted.get()) {
+            renderer.requestFrameCapture(path)
+        }
+    }
+
+    fun selectEmbeddedSubtitle(
+        enabled: Boolean,
+        preferredIndex: Int = -1,
+        preferredLanguage: String = "",
+        preferredLabel: String = "",
+    ) {
+        val request = EmbeddedSubtitleRequest(
+            enabled = enabled,
+            preferredIndex = preferredIndex,
+            preferredLanguage = preferredLanguage,
+            preferredLabel = preferredLabel,
+        )
+        mainHandler.post {
+            if (released.get()) return@post
+            embeddedSubtitleRequest = request
+            val player = exoPlayer ?: return@post
+            applyEmbeddedSubtitleSelection(player, player.currentTracks, request)
+            if (!enabled) {
+                listener.onEmbeddedSubtitle("")
+            }
+        }
+    }
+
+    fun selectAudioTrack(index: Int, track: AudioTrack) {
+        mainHandler.post {
+            if (released.get()) return@post
+            // GL setup and track discovery are asynchronous. Keep early requests
+            // until the audio groups arrive, including a switch during prepare.
+            pendingAudioTrack = index to track
+            exoPlayer?.let { applyPendingAudioTrack(it, it.currentTracks) }
+        }
+    }
+
+    private fun applyPendingAudioTrack(player: ExoPlayer, tracks: Tracks) {
+        val (index, track) = pendingAudioTrack ?: return
+        val audio = buildList {
+            for (group in tracks.groups) {
+                if (group.type != C.TRACK_TYPE_AUDIO) continue
+                for (i in 0 until group.length) add(group to i)
+            }
+        }
+        if (audio.isEmpty()) return
+        pendingAudioTrack = null
+        val formats = audio.map { (group, i) ->
+            if (group.isTrackSupported(i)) group.getTrackFormat(i) else null
+        }
+        val chosen = matchAudioTrack(formats, index, track) ?: return
+        val (group, i) = audio[chosen]
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, listOf(i)))
+            .build()
+        Log.i(TAG, "Selected audio track idx=$chosen channels=${group.getTrackFormat(i).channelCount}")
+    }
+
+    private fun applyEmbeddedSubtitleSelection(
+        player: ExoPlayer,
+        tracks: Tracks,
+        request: EmbeddedSubtitleRequest,
+    ) {
+        val builder = player.trackSelectionParameters
+            .buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !request.enabled)
+
+        if (request.enabled) {
+            val textGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
+            if (textGroups.isNotEmpty()) {
+                val flatTracks = buildList {
+                    textGroups.forEach { group ->
+                        for (i in 0 until group.length) {
+                            add(Triple(group, i, group.getTrackFormat(i)))
+                        }
+                    }
+                }
+                Log.i(
+                    TAG,
+                    "Embedded text tracks: " + flatTracks.joinToString(" | ") {
+                        "${it.third.label}/${it.third.language}/${it.third.sampleMimeType}"
+                    },
+                )
+                val index = request.match(flatTracks.map { it.third })
+                if (index != null) {
+                    val chosen = flatTracks[index]
+                    builder.setOverrideForType(
+                        TrackSelectionOverride(chosen.first.mediaTrackGroup, listOf(chosen.second)),
+                    )
+                    Log.i(
+                        TAG,
+                        "Selected embedded subtitle track idx=$index " +
+                            "lang=${chosen.third.language} label=${chosen.third.label} mime=${chosen.third.sampleMimeType}",
+                    )
+                }
+            }
+        }
+        player.trackSelectionParameters = builder.build()
+    }
+
+    fun play() {
+        mainHandler.post {
+            if (!released.get()) {
+                exoPlayer?.playWhenReady = true
+                exoPlayer?.play()
+            }
+        }
+    }
+
+    fun pause() {
+        mainHandler.post {
+            if (!released.get()) {
+                exoPlayer?.pause()
+            }
+        }
+    }
+
+    fun seekTo(positionMs: Long) {
+        pendingSeekMs = positionMs
+        if (!directSurfaceMode && rendererStarted.get()) {
+            renderer.onSeekOrCut()
+        }
+        mainHandler.post {
+            if (!released.get()) {
+                exoPlayer?.seekTo(positionMs.coerceAtLeast(0L))
+            }
+        }
+    }
+
+    fun setVolume(volume: Float) {
+        mainHandler.post {
+            if (!released.get()) {
+                exoPlayer?.volume = volume.coerceIn(0f, 1f)
+            }
+        }
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        mainHandler.post {
+            if (!released.get()) {
+                exoPlayer?.playbackParameters = PlaybackParameters(speed.coerceIn(0.5f, 2.0f))
+            }
+        }
+    }
+
+    fun getCurrentPosition(): Long {
+        val player = exoPlayer ?: return 0L
+        return if (Looper.myLooper() == Looper.getMainLooper()) {
+            player.currentPosition.coerceAtLeast(0L)
+        } else {
+            0L
+        }
+    }
+
+    fun getDuration(): Long {
+        val player = exoPlayer ?: return 0L
+        return if (Looper.myLooper() == Looper.getMainLooper()) {
+            player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+        } else {
+            0L
+        }
+    }
+
+    fun release() {
+        if (!released.compareAndSet(false, true)) return
+        val releaseExo = Runnable {
+            runCatching {
+                exoPlayer?.stop()
+                exoPlayer?.clearVideoSurface()
+                exoPlayer?.release()
+            }
+            exoPlayer = null
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            releaseExo.run()
+        } else {
+            val latch = CountDownLatch(1)
+            mainHandler.post {
+                try {
+                    releaseExo.run()
+                } finally {
+                    latch.countDown()
+                }
+            }
+            latch.await(2, TimeUnit.SECONDS)
+        }
+        directOutputSurface = null
+        if (rendererStarted.get()) {
+            renderer.release()
+        }
+    }
+
+    /**
+     * Custom RenderersFactory:
+     * 1. Enables FFmpeg audio extension (EXTENSION_RENDERER_MODE_ON) so E-AC-3 / DDP 5.1 /
+     *    Atmos / AC-3 / DTS / TrueHD play seamlessly without NAS transcoding.
+     * 2. Routes Dolby Vision Profile 8.1/8.4 streams through hardware 10-bit HEVC Main10
+     *    base layer (unless explicit DV passthrough is enabled) to prevent OES RPU highlight errors.
+     * 3. Uses [HdrSafeMediaCodecVideoRenderer] to coordinate Qualcomm 10-bit hardware SDR
+     *    tone-mapping vs GPU BT.2390/ACES tone-mapping with zero double-mapping and zero black dots.
+     */
+    private class CinemaRenderersFactory(
+        context: Context,
+        private val subtitleTimeUs: (Long) -> Long,
+        private val preserveStereoFrames: Boolean,
+        private val preferDolbyVisionDecoder: Boolean,
+        private val sourceColorTransferHint: String,
+        private val sourceBitDepthHint: Int,
+        private val onToneMapResolved: (ToneMapMode, String) -> Unit,
+    ) : DefaultRenderersFactory(context) {
+        init {
+            setExtensionRendererMode(EXTENSION_RENDERER_MODE_ON)
+            setEnableDecoderFallback(true)
+            setMediaCodecSelector(
+                MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+                    if (mimeType.equals(MimeTypes.VIDEO_DOLBY_VISION, ignoreCase = true) &&
+                        !preferDolbyVisionDecoder
+                    ) {
+                        val hevcDecoders = MediaCodecSelector.DEFAULT.getDecoderInfos(
+                            MimeTypes.VIDEO_H265,
+                            requiresSecureDecoder,
+                            requiresTunnelingDecoder,
+                        )
+                        if (hevcDecoders.isNotEmpty()) {
+                            Log.i(TAG, "Routing Dolby Vision stream to hardware 10-bit HEVC HDR10 base layer")
+                            return@MediaCodecSelector hevcDecoders
+                        }
+                    }
+                    MediaCodecSelector.DEFAULT.getDecoderInfos(
+                        mimeType,
+                        requiresSecureDecoder,
+                        requiresTunnelingDecoder,
+                    )
+                },
+            )
+        }
+
+        // Shift only Media3's embedded text/PGS clock. Audio and video keep the
+        // original media clock, including during seeks and speed changes.
+        override fun buildTextRenderers(
+            context: Context,
+            output: TextOutput,
+            outputLooper: Looper,
+            extensionRendererMode: Int,
+            out: ArrayList<Renderer>,
+        ) {
+            val first = out.size
+            super.buildTextRenderers(context, output, outputLooper, extensionRendererMode, out)
+            for (i in first until out.size) {
+                out[i] = object : ForwardingRenderer(out[i]) {
+                    override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
+                        super.render(subtitleTimeUs(positionUs), elapsedRealtimeUs)
+                    }
+                }
+            }
+        }
+
+        override fun buildAudioRenderers(
+            context: Context,
+            extensionRendererMode: Int,
+            mediaCodecSelector: MediaCodecSelector,
+            enableDecoderFallback: Boolean,
+            audioSink: AudioSink,
+            eventHandler: Handler,
+            eventListener: AudioRendererEventListener,
+            out: ArrayList<Renderer>,
+        ) {
+            super.buildAudioRenderers(
+                context, extensionRendererMode, mediaCodecSelector, enableDecoderFallback,
+                audioSink, eventHandler, eventListener, out,
+            )
+            for (i in out.indices) {
+                if (out[i] is FfmpegAudioRenderer) out[i] = DtsCoreRenderer(out[i])
+            }
+        }
+
+        override fun buildAudioSink(
+            context: Context,
+            enableFloatOutput: Boolean,
+            enableAudioTrackPlaybackParams: Boolean,
+        ): AudioSink = DefaultAudioSink.Builder(context)
+            .setEnableFloatOutput(enableFloatOutput)
+            .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+            // The headset's ~320 ms PCM queue can run dry during video decode
+            // stalls. Keep up to Media3's normal 750 ms maximum ready to play.
+            .setAudioTrackBufferSizeProvider(
+                DefaultAudioTrackBufferSizeProvider.Builder().setMinPcmBufferDurationUs(750_000).build(),
+            )
+            .setAudioProcessors(arrayOf(HeadsetDownmixAudioProcessor()))
+            .build()
+
+        override fun buildVideoRenderers(
+            context: Context,
+            extensionRendererMode: Int,
+            mediaCodecSelector: MediaCodecSelector,
+            enableDecoderFallback: Boolean,
+            eventHandler: Handler,
+            eventListener: VideoRendererEventListener,
+            allowedVideoJoiningTimeMs: Long,
+            out: ArrayList<Renderer>,
+        ) {
+            out.add(
+                HdrSafeMediaCodecVideoRenderer(
+                    context = context,
+                    preserveStereoFrames = preserveStereoFrames,
+                    codecAdapterFactory = codecAdapterFactory,
+                    mediaCodecSelector = mediaCodecSelector,
+                    allowedJoiningTimeMs = allowedVideoJoiningTimeMs,
+                    enableDecoderFallback = enableDecoderFallback,
+                    eventHandler = eventHandler,
+                    eventListener = eventListener,
+                    sourceColorTransferHint = sourceColorTransferHint,
+                    sourceBitDepthHint = sourceBitDepthHint,
+                    onToneMapResolved = onToneMapResolved,
+                ),
+            )
+        }
+    }
+
+    private class HdrSafeMediaCodecVideoRenderer(
+        context: Context,
+        private val preserveStereoFrames: Boolean,
+        codecAdapterFactory: MediaCodecAdapter.Factory,
+        mediaCodecSelector: MediaCodecSelector,
+        allowedJoiningTimeMs: Long,
+        enableDecoderFallback: Boolean,
+        eventHandler: Handler,
+        eventListener: VideoRendererEventListener,
+        private val sourceColorTransferHint: String,
+        private val sourceBitDepthHint: Int,
+        private val onToneMapResolved: (ToneMapMode, String) -> Unit,
+    ) : MediaCodecVideoRenderer(
+        context,
+        codecAdapterFactory,
+        mediaCodecSelector,
+        allowedJoiningTimeMs,
+        enableDecoderFallback,
+        eventHandler,
+        eventListener,
+        DefaultRenderersFactory.MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
+    ) {
+        private var requestedHardwareSdr = false
+        private var inputWasHdr = false
+
+        override fun getMediaFormat(
+            format: Format,
+            codecMimeType: String,
+            codecMaxValues: CodecMaxValues,
+            codecOperatingRate: Float,
+            deviceNeedsNoPostProcessWorkaround: Boolean,
+            tunnelingAudioSessionId: Int,
+        ): MediaFormat {
+            val mediaFormat = super.getMediaFormat(
+                format,
+                codecMimeType,
+                codecMaxValues,
+                codecOperatingRate,
+                deviceNeedsNoPostProcessWorkaround,
+                tunnelingAudioSessionId,
+            )
+            // Keep Qualcomm VPU at real-time priority for smooth 60fps 8K VR180/4K pacing.
+            mediaFormat.setInteger(MediaFormat.KEY_PRIORITY, 0)
+            // The stereo renderer owns the timestamp queue. Keep consecutive
+            // decoded frames available to its SurfaceTexture even if the GL
+            // thread is still presenting the previous frame.
+            if (preserveStereoFrames) {
+                mediaFormat.setInteger(MediaFormat.KEY_ALLOW_FRAME_DROP, 0)
+            }
+            val transfer = format.colorInfo?.colorTransfer ?: Format.NO_VALUE
+            val isPq = transfer == C.COLOR_TRANSFER_ST2084 ||
+                sourceColorTransferHint.equals("smpte2084", ignoreCase = true)
+            val isHlg = transfer == C.COLOR_TRANSFER_HLG ||
+                sourceColorTransferHint.equals("arib-std-b67", ignoreCase = true)
+            inputWasHdr = isPq || isHlg
+
+            if (inputWasHdr) {
+                // Request Qualcomm VPU internal 10-bit hardware HDR->SDR tone-mapping (API 33+).
+                // If hardware honors it, onOutputFormatChanged reports COLOR_TRANSFER_SDR_VIDEO;
+                // if not, our GPU shader activates highp BT.2390/ACES tone-mapping automatically.
+                mediaFormat.setInteger(
+                    MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
+                    MediaFormat.COLOR_TRANSFER_SDR_VIDEO,
+                )
+                requestedHardwareSdr = true
+                Log.i(
+                    TAG,
+                    "HDR stream detected (pq=$isPq hlg=$isHlg bit=$sourceBitDepthHint): " +
+                        "requested HW 10-bit HDR->SDR tone-mapping",
+                )
+            } else {
+                requestedHardwareSdr = false
+            }
+            return mediaFormat
+        }
+
+        override fun onOutputFormatChanged(format: Format, mediaFormat: MediaFormat?) {
+            super.onOutputFormatChanged(format, mediaFormat)
+            val outTransfer = if (mediaFormat != null && mediaFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                mediaFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+            } else {
+                -1
+            }
+            val outStandard = if (mediaFormat != null && mediaFormat.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                mediaFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD)
+            } else {
+                -1
+            }
+
+            val formatTransfer = format.colorInfo?.colorTransfer ?: Format.NO_VALUE
+            val (mode, desc) = when {
+                outTransfer == MediaFormat.COLOR_TRANSFER_ST2084 ->
+                    ToneMapMode.PQ_BT2020 to "GPU BT.2390 色彩映射 (PQ HDR10)"
+                outTransfer == MediaFormat.COLOR_TRANSFER_HLG ->
+                    ToneMapMode.HLG_BT2020 to "GPU BT.2390 色彩映射 (HLG)"
+                outTransfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO && inputWasHdr ->
+                    ToneMapMode.NONE to "高通 10-bit 硬件 HDR→SDR"
+                outTransfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO ->
+                    ToneMapMode.NONE to "原生 SDR 直出"
+                // Fallback when MediaFormat omits KEY_COLOR_TRANSFER:
+                formatTransfer == C.COLOR_TRANSFER_ST2084 && !requestedHardwareSdr ->
+                    ToneMapMode.PQ_BT2020 to "GPU BT.2390 色彩映射 (PQ HDR10)"
+                formatTransfer == C.COLOR_TRANSFER_HLG && !requestedHardwareSdr ->
+                    ToneMapMode.HLG_BT2020 to "GPU BT.2390 色彩映射 (HLG)"
+                inputWasHdr ->
+                    ToneMapMode.NONE to "高通 10-bit 硬件 HDR→SDR"
+                else ->
+                    ToneMapMode.NONE to "原生 SDR 直出"
+            }
+
+            Log.i(
+                TAG,
+                "Resolved color pipeline: outTransfer=$outTransfer outStandard=$outStandard " +
+                    "fmtTransfer=$formatTransfer hwSdrReq=$requestedHardwareSdr -> mode=$mode ($desc)",
+            )
+            onToneMapResolved(mode, desc)
+        }
+    }
+
+    companion object {
+        private const val TAG = "Cinema4KEngine"
+    }
+}

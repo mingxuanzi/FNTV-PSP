@@ -1,0 +1,19 @@
+﻿1
+00:00:00,450 --> 00:00:05,800
+金色的行星遮住了半边星空。
+A golden world fills the sky.
+
+2
+00:00:06,450 --> 00:00:11,800
+向右望，有一颗岩石卫星。
+Look right for a rocky moon.
+
+3
+00:00:12,450 --> 00:00:17,800
+再转过身，银河延伸到身后。
+Turn around and follow the Milky Way.
+
+4
+00:00:18,450 --> 00:00:23,800
+无论朝向哪里，眼前都有星光。
+Starlight reaches us from every side.
