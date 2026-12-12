@@ -6,6 +6,45 @@
 
 **安装后可用 IP 地址和自己的影视账号登录，也可以输入 FN ID 打开飞牛网页版。** 没有 NAS 时可直接浏览四部原创样片。
 
+## 真机界面
+
+[![在 PICO Space Pro 的悬浮银幕上播放《星环漫游》，画面上方是播放控制条，下方是中英双语字幕](docs/screenshots/player.jpg)](docs/screenshots/player.jpg)
+
+画面截自 PICO Space Pro 真机演示，点击图片可放大查看。截图只记录了单眼视角，立体效果需要戴上头显体验。
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/screenshots/login.jpg"><img src="docs/screenshots/login.jpg" alt="登录页可输入 IP 地址或 FN ID，也可直接浏览原创样片"></a><br>
+      <strong>连接 NAS 或浏览样片</strong>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/screenshots/home.jpg"><img src="docs/screenshots/home.jpg" alt="推荐页展示《暮色航线》和继续观看列表"></a><br>
+      <strong>推荐与继续观看</strong>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <a href="docs/screenshots/search.jpg"><img src="docs/screenshots/search.jpg" alt="搜索“星环”，找到《星环漫游》和《群星环绕》"></a><br>
+      <strong>片名搜索结果（局部）</strong>
+    </td>
+    <td align="center">
+      <a href="docs/screenshots/details.jpg"><img src="docs/screenshots/details.jpg" alt="《星环漫游》的简介、收藏状态、分辨率和音轨信息"></a><br>
+      <strong>影片详情与收藏</strong>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <a href="docs/screenshots/stereo.jpg"><img src="docs/screenshots/stereo.jpg" alt="在画面格式与投影菜单中选择左右 3D"></a><br>
+      <strong>切换 3D 格式</strong>
+    </td>
+    <td align="center">
+      <a href="docs/screenshots/vr180.jpg"><img src="docs/screenshots/vr180.jpg" alt="《冰蓝星海》的 VR180 立体画面与悬浮控制条"></a><br>
+      <strong>VR180 沉浸影院</strong>
+    </td>
+  </tr>
+</table>
+
 ## 在头显中体验
 
 从登录页选择「浏览原创样片」，进入「推荐」页。切到「媒体库」可按立体或全景格式浏览。在「搜索」里输入「星环」或「VR」，选中海报即可查看简介、收藏或播放。每部短片长 24 秒，配有原创音乐和中英双语字幕。
