@@ -11,7 +11,7 @@ app:
     在悬浮窗口里观看《暮色航线》，调节字幕大小、位置和播放速度。打开《星环漫游》体验左右立体画面。选择《冰蓝星海》或《群星环绕》，进入 180° 立体或 360° 全景影院。
 
 
-    如需连接个人 NAS，须先配置获授权的服务接口并重新构建。应用不附带此项服务授权。"
+    在同一局域网输入 NAS 的 IP 地址和影视账号密码，即可尝试连接原生片库。需要飞牛影视提供兼容服务，默认端口为 8005。输入 FN ID 可打开飞牛网页，在网页内登录和观看。网页播放不使用原生空间播放器。"
   tags: [ "vibelab_server_vibe_app_tag_media_entertainment" ]
   category: "application"
   icon: "assets/icon.jpg"
@@ -26,9 +26,9 @@ version:
 
     提供双语字幕、字号与位置调节、倍速和选集控制。
 
-    支持免登录体验样片，连接个人片库前需配置服务授权。"
+    支持通过 IP 登录兼容服务，或通过 FN ID 打开飞牛网页版。"
   contact_email: ""
-  review_notes: "在登录页选择「浏览原创样片」，无需账号即可测试推荐、搜索、收藏和四种视频格式。个人 NAS 连接依赖另行配置的服务授权。"
+  review_notes: "在登录页选择「浏览原创样片」，无需账号即可测试推荐、搜索、收藏和四种视频格式。连接个人片库请使用已开启影视服务且有片库权限的自有账号。IP 直连使用 Jellyfin 兼容接口，FN ID 使用飞牛网页。"
 build:
   repo_url: "https://github.com/mingxuanzi/FNTV-PSP"
   repo_visibility: "public"

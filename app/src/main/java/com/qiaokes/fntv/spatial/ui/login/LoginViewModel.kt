@@ -1,133 +1,110 @@
 package com.qiaokes.fntv.spatial.ui.login
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.qiaokes.fntv.spatial.data.remote.ServerAddress
 import com.qiaokes.fntv.spatial.data.repository.AuthException
 import com.qiaokes.fntv.spatial.data.repository.AuthRepository
-import com.qiaokes.fntv.spatial.data.repository.AuthRepositoryImpl
 import com.qiaokes.fntv.spatial.platform.AppGraph
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-class LoginViewModel(
-    private val authRepository: AuthRepository,
-    private val configStore: com.qiaokes.fntv.spatial.data.local.ConfigStore,
-) : ViewModel() {
-    private val _state = MutableStateFlow(LoginUiState())
+class LoginViewModel(private val authRepository: AuthRepository) : ViewModel() {
+    private val _state = MutableStateFlow(historyState())
     val state: StateFlow<LoginUiState> = _state.asStateFlow()
 
-    init {
-        val lastBase = configStore.getLastBaseUrl()
+    private fun historyState(): LoginUiState {
         val history = authRepository.history()
         val first = history.firstOrNull()
-        _state.value = _state.value.copy(
-            server = lastBase.ifBlank { first?.domain.orEmpty() },
+        return LoginUiState(
+            server = first?.domain.orEmpty(),
             username = first?.account.orEmpty(),
-            password = first?.password.orEmpty(),
-            accessCode = first?.accessCode.orEmpty(),
             useHttps = first?.useHttps ?: false,
             history = history,
         )
     }
 
     fun dispatch(event: LoginEvent) {
-        when (event) {
-            is LoginEvent.ServerChanged -> _state.value = _state.value.copy(server = event.value, error = "")
-            is LoginEvent.UsernameChanged -> _state.value = _state.value.copy(username = event.value, error = "")
-            is LoginEvent.PasswordChanged -> _state.value = _state.value.copy(password = event.value, error = "")
-            is LoginEvent.AccessCodeChanged -> _state.value = _state.value.copy(accessCode = event.value, error = "")
-            is LoginEvent.HttpsChanged -> _state.value = _state.value.copy(useHttps = event.value)
-            is LoginEvent.TrustChanged -> _state.value = _state.value.copy(trustAll = event.value)
-            LoginEvent.TogglePasswordVisible ->
-                _state.value = _state.value.copy(showPassword = !_state.value.showPassword)
-            LoginEvent.ToggleHistory ->
-                _state.value = _state.value.copy(showHistory = !_state.value.showHistory)
+        val current = _state.value
+        if (current.loading) return
+        _state.value = when (event) {
+            is LoginEvent.ServerChanged -> current.withoutPassword().copy(server = event.value)
+            is LoginEvent.HttpsChanged -> current.withoutPassword().copy(useHttps = event.value)
+            is LoginEvent.UsernameChanged -> current.withoutPassword().copy(username = event.value)
+            is LoginEvent.PasswordChanged -> current.copy(password = event.value, error = "")
+            LoginEvent.TogglePasswordVisible -> current.copy(showPassword = !current.showPassword)
+            LoginEvent.ToggleHistory -> current.copy(showHistory = !current.showHistory, showPassword = false)
+            LoginEvent.HideCredentials -> current.withoutPassword()
             is LoginEvent.SelectHistory -> {
-                val item = _state.value.history.getOrNull(event.index) ?: return
-                _state.value = _state.value.copy(
-                    server = item.domain,
-                    username = item.account,
-                    password = item.password,
-                    accessCode = item.accessCode,
-                    useHttps = if (AuthRepositoryImpl.isFnId(item.domain)) true else item.useHttps,
-                    showHistory = false,
-                    error = "",
-                )
+                val item = current.history.getOrNull(event.index) ?: return
+                current.withoutPassword().copy(server = item.domain, username = item.account, useHttps = item.useHttps)
             }
             is LoginEvent.DeleteHistory -> {
-                val item = _state.value.history.getOrNull(event.index) ?: return
+                val item = current.history.getOrNull(event.index) ?: return
                 authRepository.deleteHistory(item.domain, item.account)
-                _state.value = _state.value.copy(history = authRepository.history())
+                val remaining = authRepository.history()
+                if (current.server == item.domain && current.username == item.account) {
+                    LoginUiState(history = remaining, showHistory = remaining.isNotEmpty())
+                } else {
+                    current.copy(history = remaining, showHistory = remaining.isNotEmpty())
+                }
             }
             LoginEvent.ClearHistory -> {
                 authRepository.clearHistory()
-                _state.value = _state.value.copy(history = emptyList(), showHistory = false)
+                LoginUiState()
             }
-            LoginEvent.Submit -> submit()
+            LoginEvent.Submit -> return submit(current)
         }
     }
 
-    private fun submit() {
-        val current = _state.value
-        if (current.loading) return
-        if (current.server.isBlank()) {
-            _state.value = current.copy(error = "请输入服务器地址、IP 或 FN ID")
+    private fun LoginUiState.withoutPassword() =
+        copy(password = "", showPassword = false, showHistory = false, error = "")
+
+    private fun submit(current: LoginUiState) {
+        val address = ServerAddress.parse(current.server, current.useHttps)
+        val problem = when {
+            address == null -> "请输入有效的 IP、域名或 FN ID"
+            address.nativeBase == null -> "请在飞牛影视网页中登录"
+            current.username.isBlank() -> "请输入账号"
+            current.password.isEmpty() -> "请输入密码"
+            else -> null
+        }
+        if (problem != null) {
+            _state.value = current.copy(error = problem)
             return
         }
-        if (current.username.isBlank()) {
-            _state.value = current.copy(error = "请输入用户名")
-            return
-        }
-        if (current.password.isBlank()) {
-            _state.value = current.copy(error = "请输入密码")
-            return
-        }
-        _state.value = current.copy(loading = true, error = "", showHistory = false)
+        _state.value = current.copy(loading = true, error = "", showPassword = false, showHistory = false)
         viewModelScope.launch {
             try {
-                if (AuthRepositoryImpl.isFnId(current.server)) {
-                    _state.value = _state.value.copy(
-                        loading = false,
-                        error = "请使用 FN Connect 授权登录该 FN ID。",
+                withContext(Dispatchers.IO) {
+                    authRepository.login(
+                        server = current.server.trim(),
+                        username = current.username.trim(),
+                        password = current.password,
+                        useHttps = current.useHttps,
                     )
-                    return@launch
                 }
-                authRepository.login(
-                    server = current.server,
-                    username = current.username,
-                    password = current.password,
-                    accessCode = current.accessCode,
-                    useHttps = current.useHttps,
-                    trustAll = current.trustAll,
-                )
-                // The app root observes the account flow and swaps screens.
-                _state.value = _state.value.copy(loading = false)
+                _state.value = historyState()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: AuthException) {
-                _state.value = _state.value.copy(
-                    loading = false,
-                    error = error.message ?: "登录失败",
-                )
-            } catch (error: Throwable) {
-                _state.value = _state.value.copy(
-                    loading = false,
-                    error = error.message ?: "无法连接到服务器，请检查地址和网络",
-                )
+                _state.value = _state.value.copy(loading = false, error = error.message ?: "登录失败")
+            } catch (_: Exception) {
+                _state.value = _state.value.copy(loading = false, error = "连接失败，请检查网络和服务端口，或使用网页版")
             }
         }
     }
 
     companion object {
-        val Factory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
-            @Suppress("UNCHECKED_CAST")
-            override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return LoginViewModel(
-                    authRepository = AppGraph.authRepository,
-                    configStore = AppGraph.configStore,
-                ) as T
-            }
+        val Factory = viewModelFactory {
+            initializer { LoginViewModel(AppGraph.authRepository) }
         }
     }
 }

@@ -1,9 +1,7 @@
 package com.qiaokes.fntv.spatial
 
-import com.qiaokes.fntv.spatial.data.remote.FntvApi
-import com.qiaokes.fntv.spatial.data.remote.FntvHttp
+import com.qiaokes.fntv.spatial.data.remote.ServerAddress
 import com.qiaokes.fntv.spatial.data.repository.AuthRepositoryImpl
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -33,56 +31,40 @@ class FnConnectTest {
     }
 
     @Test
-    fun resolveFnConnectBaseUrlPreservesRelayPathAndSwitchesToDirectOrigin() {
-        val entry = "https://5ddd.com/myfnid123"
-        assertEquals(
-            "https://5ddd.com/myfnid123",
-            AuthRepositoryImpl.resolveFnConnectBaseUrl("https://5ddd.com/myfnid123/v/home", entry),
-        )
-        assertEquals(
-            "https://my-nas.fnos.net:5667",
-            AuthRepositoryImpl.resolveFnConnectBaseUrl("https://my-nas.fnos.net:5667/v/home", entry),
-        )
-        assertEquals(
-            "http://192.0.2.10:5666",
-            AuthRepositoryImpl.resolveFnConnectBaseUrl("http://192.0.2.10:5666/v/", entry),
-        )
+    fun ipAndCustomPortOpenNativeLibrary() {
+        assertEquals("http://192.0.2.10:8005", ServerAddress.parse("192.0.2.10")?.nativeBase)
+        assertEquals("http://192.0.2.10:8005", ServerAddress.parse("http://192.0.2.10")?.nativeBase)
+        assertEquals("http://192.0.2.10:5666/v/", ServerAddress.parse("192.0.2.10")?.webUrl)
+        assertEquals("https://nas.example.com:8443", ServerAddress.parse("nas.example.com:8443", true)?.nativeBase)
+        assertEquals("https://nas.example.com/media", ServerAddress.parse("https://nas.example.com/media")?.nativeBase)
+        assertEquals("http://[2001:db8::1]:8005", ServerAddress.parse("2001:db8::1")?.nativeBase)
     }
 
     @Test
-    fun applyVerifiedOriginPreservesFnConnectPathSuffix() {
-        assertEquals(
-            "https://5ddd.com/myfnid123",
-            AuthRepositoryImpl.applyVerifiedOriginToFnConnectBaseUrl(
-                "https://5ddd.com/myfnid123",
-                "https://5ddd.com",
-            ),
-        )
-        assertEquals(
-            "https://nas.example.com:8443",
-            AuthRepositoryImpl.applyVerifiedOriginToFnConnectBaseUrl(
-                "https://nas.example.com:8443",
-                "https://nas.example.com:8443",
-            ),
-        )
+    fun fnIdAndWebPortsNeverRequestNativePassword() {
+        listOf("fnid123", "https://5ddd.com/fnid123/").forEach {
+            val address = requireNotNull(ServerAddress.parse(it))
+            assertNull(address.nativeBase)
+            assertEquals("https://5ddd.com/fnid123/v/", address.webUrl)
+        }
+        assertNull(ServerAddress.parse("192.0.2.10:5666")!!.nativeBase)
+        assertEquals("https://nas.example.com:5667/v/", ServerAddress.parse("nas.example.com:5667")?.webUrl)
+        assertNull(ServerAddress.parse("https://nas.example.com/v/")!!.nativeBase)
     }
 
     @Test
-    fun splitApiBaseAndPathKeepsFnIdPrefixAndExtractsVPath() {
-        val relay = FntvHttp.splitApiBaseAndPath("https://5ddd.com/myfnid123/v/api/v1/login".toHttpUrl())
-        assertEquals("https://5ddd.com/myfnid123" to "/v/api/v1/login", relay)
-
-        val direct = FntvHttp.splitApiBaseAndPath("https://nas.example.com:5667/v/api/v1/sys/config".toHttpUrl())
-        assertEquals("https://nas.example.com:5667" to "/v/api/v1/sys/config", direct)
-
-        val portal = FntvHttp.splitApiBaseAndPath("https://5ddd.com/myfnid123/login".toHttpUrl())
-        assertNull(portal)
+    fun explicitWebPortTakesPrecedenceOverNativeFallback() {
+        val web = requireNotNull(ServerAddress.parse("http://192.0.2.10:8005/v/"))
+        assertNull(web.nativeBase)
+        assertEquals("http://192.0.2.10:8005/v/", web.webUrl)
+        assertEquals("http://192.0.2.10:5666/v/", ServerAddress.parse("192.0.2.10:8005")?.webUrl)
     }
 
     @Test
-    fun missingAuthorizationDoesNotSendImageRequests() {
-        val api = FntvApi(http = FntvHttp(), baseUrl = "https://media.example.invalid", token = "")
-        assertTrue(api.imageHeaders("/poster.jpg").isEmpty())
-        assertNull(api.fetchPoster("/poster.jpg"))
+    fun malformedAddressesAreRejected() {
+        listOf("", "a b", "https://foo@nas.example.com", "file:///file", "nas.example.com:99999",
+            "https://5ddd.com/", "https://nas.example.com?x=1", "nas.example.com:").forEach {
+            assertNull(it, ServerAddress.parse(it))
+        }
     }
 }

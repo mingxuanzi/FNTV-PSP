@@ -155,8 +155,6 @@ enum class MediaType {
 data class LoginHistoryItem(
     val domain: String,
     val account: String,
-    val password: String,
-    val accessCode: String = "",
     val useHttps: Boolean = false,
 )
 
@@ -164,8 +162,8 @@ data class AccountConfig(
     val account: String,
     val domain: String,
     val token: String,
-    val accessCode: String = "",
-    val accessCookie: String = "",
+    val deviceId: String = "",
+    val userId: String = "",
     val useHttps: Boolean = false,
     val isFnConnect: Boolean = false,
     val displayName: String = "",

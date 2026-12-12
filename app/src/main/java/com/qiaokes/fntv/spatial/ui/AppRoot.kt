@@ -37,7 +37,6 @@ import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
 import com.pico.spatial.ui.platform.containers.OpenStageResult
 import com.pico.spatial.ui.platform.containers.StageStyle
-import com.qiaokes.fntv.spatial.platform.FnIdLoginActivity
 import com.qiaokes.fntv.spatial.ui.common.AppBackdrop
 import com.qiaokes.fntv.spatial.ui.common.BrandMark
 import com.qiaokes.fntv.spatial.ui.home.HomeTab
@@ -66,7 +65,6 @@ fun AppRoot() {
     val navigator = LocalSpatialNavigator.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val activity = LocalActivity.current
-    val debugIntent = activity?.intent
     val backStack = remember { mutableStateListOf<AppScreen>(AppScreen.Home) }
     val current = backStack.lastOrNull() ?: AppScreen.Home
     var homeTab by rememberSaveable { mutableStateOf(HomeTab.RECOMMENDED) }
@@ -81,11 +79,7 @@ fun AppRoot() {
     }
 
     LaunchedEffect(Unit) {
-        model.restoreAccount(debugIntent) { fnId, username, password, accessCode ->
-            activity?.let { host ->
-                host.startActivity(FnIdLoginActivity.intent(host, fnId, username, password, accessCode))
-            }
-        }
+        model.restore()
         restoring = false
     }
 
@@ -242,7 +236,7 @@ fun AppRoot() {
     var debugPlayHandled by remember { mutableStateOf(false) }
     LaunchedEffect(account, restoring) {
         if (debugPlayHandled || restoring) return@LaunchedEffect
-        model.handleDebugPlayback(debugIntent, account) { guid, start, subtitle ->
+        model.handleDebugPlayback(activity?.intent, account) { guid, start, subtitle ->
             debugPlayHandled = true
             openPlayer(guid, start, subtitle)
         }

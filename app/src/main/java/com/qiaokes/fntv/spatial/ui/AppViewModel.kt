@@ -1,7 +1,6 @@
 package com.qiaokes.fntv.spatial.ui
 
 import android.content.Intent
-import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
@@ -12,6 +11,7 @@ import com.qiaokes.fntv.spatial.domain.model.Stereo3DLevel
 import com.qiaokes.fntv.spatial.domain.model.SuperResolutionMode
 import com.qiaokes.fntv.spatial.platform.AppGraph
 import com.qiaokes.fntv.spatial.ui.player.PlayerController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -32,14 +32,14 @@ internal class AppViewModel(
         )
     }.distinctUntilChanged()
 
-    suspend fun restoreAccount(
-        debugIntent: Intent?,
-        launchFnId: (String, String, String, String) -> Unit,
-    ) {
-        withContext(Dispatchers.IO) {
-            runCatching { auth.restore() }
+    suspend fun restore() {
+        try {
+            withContext(Dispatchers.IO) { auth.restore() }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Leave the login screen and offline library available when restoration fails.
         }
-        Log.i("FntvDebug", "account restored: ${auth.currentAccount() != null}")
     }
 
     suspend fun handleDebugPlayback(

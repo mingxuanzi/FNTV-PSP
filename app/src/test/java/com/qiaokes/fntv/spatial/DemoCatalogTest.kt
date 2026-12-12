@@ -1,6 +1,5 @@
 package com.qiaokes.fntv.spatial
 
-import com.qiaokes.fntv.spatial.data.remote.ServiceAuthorization
 import com.qiaokes.fntv.spatial.data.repository.DemoCatalog
 import com.qiaokes.fntv.spatial.data.repository.DemoLibrary
 import com.qiaokes.fntv.spatial.ui.common.formatDurationLong
@@ -10,16 +9,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeFalse
 import org.junit.Test
 
 class DemoCatalogTest {
-    @Test
-    fun noProviderMeansNoAuthorization() {
-        assumeFalse(ServiceAuthorization.configured)
-        assertNull(ServiceAuthorization.header("/example", emptyMap(), null))
-    }
-
     @Test
     fun featuredFilmIsSeparateFromActualViewingHistory() = runBlocking {
         val catalog = DemoCatalog()
