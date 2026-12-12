@@ -76,5 +76,11 @@
             android:label="FN Connect 登录"
             android:name=".platform.FnIdLoginActivity"
             android:theme="@style/Theme.fntvspatialTheme" />
+        <meta-data
+            android:name="icon.3d.list"
+            android:resource="@array/icon_3d_list" />
+        <meta-data
+            android:name="icon.sdf.list"
+            android:resource="@array/icon_sdf_list" />
     </application>
 </manifest>
