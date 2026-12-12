@@ -10,7 +10,7 @@ internal fun interface RequestAuthorization {
 }
 
 internal object ServiceAuthorization {
-    const val UNAVAILABLE = "此版本未配置服务授权，暂时无法连接 NAS。"
+    const val UNAVAILABLE = "连接 NAS 需要先配置服务授权。当前未配置，无需填写账号，仍可离线浏览原创样片。"
     val provider: RequestAuthorization? = null
     val configured: Boolean get() = provider != null
 

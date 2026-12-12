@@ -42,6 +42,7 @@ import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.CircularProgressIndicator
 import com.pico.spatial.ui.design.Text
 import com.qiaokes.fntv.spatial.domain.model.MediaType
+import com.qiaokes.fntv.spatial.platform.AppGraph
 import com.qiaokes.fntv.spatial.ui.common.BACKDROP_WIDTH
 import com.qiaokes.fntv.spatial.ui.common.ErrorState
 import com.qiaokes.fntv.spatial.ui.common.Glyph
@@ -73,7 +74,7 @@ fun DetailRoute(
     onPlay: (String) -> Unit,
 ) {
     val viewModel: DetailViewModel = viewModel(
-        key = "detail-$guid",
+        key = "detail-${AppGraph.posters?.namespace}-$guid",
         factory = DetailViewModel.factory(guid),
     )
     val state by viewModel.state.collectAsStateWithLifecycle()

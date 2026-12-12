@@ -11,7 +11,8 @@ import com.qiaokes.fntv.spatial.domain.model.Season
 import com.qiaokes.fntv.spatial.domain.model.VideoFormat
 import com.qiaokes.fntv.spatial.domain.model.VrProjectionType
 
-interface MediaRepository {
+/** Browsing is independent of authentication and playback transport. */
+interface BrowseRepository {
     suspend fun continueWatching(): List<PlayListItem>
     suspend fun libraries(): List<MediaLibrary>
     suspend fun library(
@@ -27,8 +28,13 @@ interface MediaRepository {
     suspend fun detail(guid: String): MediaItem?
     suspend fun seasons(tvGuid: String): List<Season>
     suspend fun episodes(seasonGuid: String): List<Episode>
-    suspend fun loadEpisodesForPlayback(playInfo: PlayInfo): List<Episode>
     suspend fun search(query: String): List<MediaItem>
+    suspend fun setFavorite(guid: String, favorite: Boolean): Boolean
+    suspend fun setWatched(guid: String, watched: Boolean): Boolean
+}
+
+interface MediaRepository : BrowseRepository {
+    suspend fun loadEpisodesForPlayback(playInfo: PlayInfo): List<Episode>
     suspend fun resolvePlayback(
         itemGuid: String,
         sourceIndex: Int,
@@ -56,8 +62,6 @@ interface MediaRepository {
     ): Boolean
 
     suspend fun setSkip(itemGuid: String, skipStart: Int, skipEnd: Int): Boolean
-    suspend fun setFavorite(guid: String, favorite: Boolean): Boolean
-    suspend fun setWatched(guid: String, watched: Boolean): Boolean
     suspend fun downloadSubtitle(guid: String): String?
     suspend fun fetchText(url: String, headers: Map<String, String>): String?
     suspend fun releasePlayback(playLink: String)

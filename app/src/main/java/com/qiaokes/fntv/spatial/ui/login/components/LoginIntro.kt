@@ -1,6 +1,7 @@
 package com.qiaokes.fntv.spatial.ui.login.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,9 +18,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -31,6 +37,30 @@ import com.qiaokes.fntv.spatial.ui.theme.AppColors
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun LoginIntro(compact: Boolean, modifier: Modifier = Modifier) {
+    var showLicense by remember { mutableStateOf(false) }
+    if (showLicense) {
+        val context = LocalContext.current
+        val license = remember(context) {
+            context.assets.open("licenses/GPL-3.0.txt").bufferedReader().use { it.readText() }
+        }
+        Column(modifier.fillMaxHeight()) {
+            Text(
+                text = "‹  返回登录介绍",
+                modifier = Modifier.clickable { showLicense = false },
+                color = AppColors.brandBlueLight, fontSize = 18.sp,
+            )
+            Spacer(Modifier.height(16.dp))
+            Text(
+                text = "上游 QiaoKes/fntv-electron\nCopyright (c) 2025 Tag mig hånden\n" +
+                    "明玄子借助 AI 移植至 PICO Space Pro，2026-12-12\n" +
+                    "本程序按 GPLv3 提供，可按许可条款修改和再分发，不提供担保。\n" +
+                    "https://github.com/mingxuanzi/FNTV-PSP\n\n" + license,
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                color = AppColors.textPrimary, fontSize = 15.sp, lineHeight = 22.sp,
+            )
+        }
+        return
+    }
     Column(
         modifier
             .fillMaxHeight()
@@ -74,6 +104,12 @@ internal fun LoginIntro(compact: Boolean, modifier: Modifier = Modifier) {
             Feature("巨幕影院", "平面窗口与全空间自由切换")
             Feature("局域网直连", "支持 HTTP / HTTPS / FN Connect")
         }
+        Spacer(Modifier.height(20.dp))
+        Text(
+            text = "免费开源  ·  基于 QiaoKes/fntv-electron 移植  ·  查看 GPLv3 许可",
+            modifier = Modifier.clickable { showLicense = true },
+            color = AppColors.brandBlueLight, fontSize = 14.sp,
+        )
     }
 }
 

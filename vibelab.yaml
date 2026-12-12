@@ -1,0 +1,39 @@
+app:
+  id: "7718166908519874579"
+  name: "飞牛影视空间版"
+  slogan: "戴上头显，从悬浮银幕走进环绕身边的星空"
+  description: "飞牛影视空间版是明玄子基于 QiaoKes 的 fntv-electron 项目，借助 AI 为 PICO Space Pro 移植的第三方客户端。项目免费开源，与飞牛及 PICO 官方无隶属关系。
+
+
+    从登录页选择「浏览原创样片」，不用账号也能进入片库。你可以在推荐页浏览海报，切换媒体库，按片名搜索，打开详情查看简介、收藏或播放。四部原创星空短片带有音乐和中英双语字幕。
+
+
+    在悬浮窗口里观看《暮色航线》，调节字幕大小、位置和播放速度。打开《星环漫游》体验左右立体画面。选择《冰蓝星海》或《群星环绕》，进入 180° 立体或 360° 全景影院。
+
+
+    如需连接个人 NAS，须先配置获授权的服务接口并重新构建。应用不附带此项服务授权。"
+  tags: [ "vibelab_server_vibe_app_tag_media_entertainment" ]
+  category: "application"
+  icon: "assets/icon.jpg"
+  landscape: "assets/landscape.jpg"
+  detail_images: [ "assets/details.jpg", "assets/subtitles.jpg", "assets/stereo.jpg", "assets/vr180.jpg", "assets/vr360.jpg" ]
+  videos: []
+version:
+  name: "1.0"
+  notes: "新增推荐、媒体库、搜索、影片详情与本机收藏功能。
+
+    提供四部原创样片，支持窗口播放、左右立体、VR180 和 VR360 观影。
+
+    提供双语字幕、字号与位置调节、倍速和选集控制。
+
+    支持免登录体验样片，连接个人片库前需配置服务授权。"
+  contact_email: ""
+  review_notes: "在登录页选择「浏览原创样片」，无需账号即可测试推荐、搜索、收藏和四种视频格式。个人 NAS 连接依赖另行配置的服务授权。"
+build:
+  repo_url: "https://github.com/mingxuanzi/FNTV-PSP"
+  repo_visibility: "public"
+  tech_stack: "android_spatial"
+  ai_tool: "Codex CLI"
+  ai_model: "GPT-6"
+  features: [ "none" ]
+  teammates: []

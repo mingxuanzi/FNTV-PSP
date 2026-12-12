@@ -40,7 +40,6 @@ import com.pico.spatial.ui.platform.containers.StageStyle
 import com.qiaokes.fntv.spatial.platform.FnIdLoginActivity
 import com.qiaokes.fntv.spatial.ui.common.AppBackdrop
 import com.qiaokes.fntv.spatial.ui.common.BrandMark
-import com.qiaokes.fntv.spatial.ui.demo.DemoShelf
 import com.qiaokes.fntv.spatial.ui.home.HomeTab
 import com.qiaokes.fntv.spatial.ui.login.LoginRoute
 import com.qiaokes.fntv.spatial.ui.player.PLAYER_STAGE_ID
@@ -90,14 +89,13 @@ fun AppRoot() {
         restoring = false
     }
 
-    LaunchedEffect(account) {
-        if (account == null) {
-            backStack.clear()
-            backStack.add(AppScreen.Home)
-            homeTab = HomeTab.RECOMMENDED
-            homeLibraryGuid = ""
-            playerRequested = false
-        }
+    LaunchedEffect(account, browsingDemos) {
+        if (account != null) browsingDemos = false
+        backStack.clear()
+        backStack.add(AppScreen.Home)
+        homeTab = HomeTab.RECOMMENDED
+        homeLibraryGuid = ""
+        playerRequested = false
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -260,13 +258,7 @@ fun AppRoot() {
                     .fillMaxSize()
                     .background(Color.Black),
             )
-            browsingDemos -> AppBackdrop {
-                DemoShelf(
-                    onExit = { browsingDemos = false },
-                    onPlay = { openPlayer(it, startPositionSec = 0) },
-                )
-            }
-            account == null -> AppBackdrop { LoginRoute(onBrowseDemos = { browsingDemos = true }) }
+            account == null && !browsingDemos -> AppBackdrop { LoginRoute(onBrowseDemos = { browsingDemos = true }) }
             else -> AppBackdrop {
                 BrowseContent(
                     current = current,
@@ -277,7 +269,10 @@ fun AppRoot() {
                     push = ::push,
                     pop = ::pop,
                     openPlayer = { guid, start -> openPlayer(guid, start) },
-                    onLogout = { model.player.stop() },
+                    onLogout = {
+                        model.player.stop()
+                        browsingDemos = false
+                    },
                 )
             }
         }

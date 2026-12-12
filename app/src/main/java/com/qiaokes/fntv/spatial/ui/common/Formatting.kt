@@ -23,6 +23,7 @@ fun formatDurationLong(seconds: Int): String {
     val hours = seconds / 3600
     val minutes = (seconds % 3600) / 60
     return when {
+        seconds < 60 -> "${seconds} 秒"
         hours > 0 -> "${hours} 小时 ${minutes} 分"
         else -> "${minutes} 分钟"
     }

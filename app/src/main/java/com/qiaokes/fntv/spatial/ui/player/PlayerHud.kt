@@ -569,7 +569,7 @@ private fun AiQualityPanel(state: PlayerUiState, controller: PlayerController) {
                 }
             }
         }
-        Text("此版本未包含 4K 超分资源。", color = AppColors.textTertiary, fontSize = 12.sp)
+        Text("未配置 4K 超分资源。", color = AppColors.textTertiary, fontSize = 12.sp)
     }
 }
 

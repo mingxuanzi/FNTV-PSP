@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
 <resources>
     <array name="icon_sdf_list">
         <item>@drawable/icon_3d_sdf_1</item>

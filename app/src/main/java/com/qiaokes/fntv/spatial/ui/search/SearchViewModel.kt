@@ -3,7 +3,7 @@ package com.qiaokes.fntv.spatial.ui.search
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.qiaokes.fntv.spatial.data.repository.MediaRepository
+import com.qiaokes.fntv.spatial.data.repository.BrowseRepository
 import com.qiaokes.fntv.spatial.platform.AppGraph
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -15,7 +15,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class SearchViewModel(
-    private val repository: MediaRepository,
+    private val repository: BrowseRepository,
 ) : ViewModel() {
     private val _state = MutableStateFlow(SearchUiState())
     val state: StateFlow<SearchUiState> = _state.asStateFlow()
@@ -57,7 +57,7 @@ class SearchViewModel(
         val Factory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return SearchViewModel(AppGraph.mediaRepository) as T
+                return SearchViewModel(AppGraph.browseRepository) as T
             }
         }
     }

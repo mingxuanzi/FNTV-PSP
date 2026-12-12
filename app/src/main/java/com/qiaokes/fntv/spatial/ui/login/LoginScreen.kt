@@ -66,9 +66,9 @@ import com.qiaokes.fntv.spatial.ui.theme.AppColors
 
 @Composable
 fun LoginRoute(onBrowseDemos: () -> Unit) {
-    // In the public edition the login provider is absent. Do not load saved login history.
+    // Do not create a history-reading login view model without an authorized service.
     if (!ServiceAuthorization.configured) {
-        OfflineWelcome(onBrowseDemos)
+        LoginScreen(state = LoginUiState(), onBrowseDemos = onBrowseDemos, onEvent = {})
         return
     }
     val viewModel: LoginViewModel = viewModel(factory = LoginViewModel.Factory)
@@ -121,7 +121,11 @@ fun LoginScreen(
             horizontalArrangement = Arrangement.spacedBy(if (compact) 28.dp else 48.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            LoginIntro(compact, Modifier.weight(1f))
+            if (ServiceAuthorization.configured) {
+                LoginIntro(compact, Modifier.weight(1f))
+            } else {
+                OfflineWelcome(Modifier.weight(1f), onBrowseDemos)
+            }
 
             Box(
                 Modifier
@@ -158,6 +162,7 @@ fun LoginScreen(
 
                     TextField(
                         value = state.server,
+                        enabled = ServiceAuthorization.configured,
                         onValueChange = { onEvent(LoginEvent.ServerChanged(it)) },
                         modifier = Modifier.fillMaxWidth(),
                         placeholder = { Text("服务器地址 / IP / FN ID") },
@@ -168,6 +173,7 @@ fun LoginScreen(
                     Spacer(Modifier.height(12.dp))
                     TextField(
                         value = state.username,
+                        enabled = ServiceAuthorization.configured,
                         onValueChange = { onEvent(LoginEvent.UsernameChanged(it)) },
                         modifier = Modifier.fillMaxWidth(),
                         placeholder = { Text("用户名") },
@@ -178,6 +184,7 @@ fun LoginScreen(
                     Spacer(Modifier.height(12.dp))
                     TextField(
                         value = state.password,
+                        enabled = ServiceAuthorization.configured,
                         onValueChange = { onEvent(LoginEvent.PasswordChanged(it)) },
                         modifier = Modifier.fillMaxWidth(),
                         placeholder = { Text("密码") },
@@ -190,6 +197,7 @@ fun LoginScreen(
                         trailingContent = {
                             IconButton(
                                 onClick = { onEvent(LoginEvent.TogglePasswordVisible) },
+                                enabled = ServiceAuthorization.configured,
                                 size = IconButtonDefaults.Small,
                                 colors = IconButtonDefaults.iconButtonColors(
                                     Color.Transparent,
@@ -208,6 +216,7 @@ fun LoginScreen(
                     Spacer(Modifier.height(12.dp))
                     TextField(
                         value = state.accessCode,
+                        enabled = ServiceAuthorization.configured,
                         onValueChange = { onEvent(LoginEvent.AccessCodeChanged(it)) },
                         modifier = Modifier.fillMaxWidth(),
                         placeholder = { Text("访问码（可选）") },
@@ -228,6 +237,7 @@ fun LoginScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Switch(
                                 checked = state.useHttps,
+                                enabled = ServiceAuthorization.configured,
                                 onCheckedChange = { onEvent(LoginEvent.HttpsChanged(it)) },
                             )
                             Spacer(Modifier.width(8.dp))
@@ -236,6 +246,7 @@ fun LoginScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Switch(
                                 checked = state.trustAll,
+                                enabled = ServiceAuthorization.configured,
                                 onCheckedChange = { onEvent(LoginEvent.TrustChanged(it)) },
                             )
                             Spacer(Modifier.width(8.dp))
@@ -266,6 +277,7 @@ fun LoginScreen(
                     ) {
                         Text(
                             text = when {
+                                !ServiceAuthorization.configured -> "登录需要服务授权"
                                 state.loading -> "正在连接服务器…"
                                 isFnIdServer -> "使用 FN Connect 登录"
                                 else -> "登录"
@@ -274,8 +286,9 @@ fun LoginScreen(
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
-                    Button(
+                    if (ServiceAuthorization.configured) Button(
                         onClick = onBrowseDemos,
+                        enabled = !state.loading,
                         modifier = Modifier.fillMaxWidth(),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = Color.Transparent,

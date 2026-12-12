@@ -187,7 +187,7 @@ fun HomeScreen(
                     onOpenDetail = onOpenDetail,
                     onOpenDirectory = onOpenDirectory,
                 )
-                HomeTab.SEARCH -> SearchTab(onOpenDetail = onOpenDetail)
+                HomeTab.SEARCH -> SearchTab(onOpenDetail = onOpenDetail, offline = state.account.offline)
             }
         }
     }
@@ -204,7 +204,7 @@ private fun RecommendedTab(
     onOpenLibrary: (String, String) -> Unit,
 ) {
     when {
-        state.loading && !state.hasFeed -> LoadingState("正在连接飞牛影视…")
+        state.loading && !state.hasFeed -> LoadingState(if (state.account.offline) "正在加载原创样片…" else "正在连接飞牛影视…")
         state.error.isNotBlank() && !state.hasFeed -> ErrorState(state.error, onRetry = onRefresh)
         !state.hasFeed -> EmptyState(
             "媒体库是空的",
@@ -216,11 +216,12 @@ private fun RecommendedTab(
             contentPadding = PaddingValues(bottom = 40.dp),
         ) {
             val history = state.continueWatching
-            val hero = history.firstOrNull()
+            val hero = history.firstOrNull() ?: state.featured
             if (hero != null) {
                 item(key = "hero", contentType = "hero") {
                     HeroBanner(
                         item = hero,
+                        featured = history.isEmpty(),
                         onPlay = { onPlayContinue(hero) },
                         onOpenDetail = {
                             val detailGuid = if (hero.type == MediaType.EPISODE && hero.parentGuid.isNotBlank()) {
@@ -412,7 +413,7 @@ private fun LibrarySelector(
 }
 
 @Composable
-private fun SearchTab(onOpenDetail: (String) -> Unit) {
+private fun SearchTab(onOpenDetail: (String) -> Unit, offline: Boolean) {
     val viewModel: SearchViewModel = viewModel(
         key = "search-${AppGraph.posters?.namespace}",
         factory = SearchViewModel.Factory,
@@ -421,6 +422,7 @@ private fun SearchTab(onOpenDetail: (String) -> Unit) {
     SearchScreen(
         state = state,
         embedded = true,
+        offline = offline,
         onQueryChange = { viewModel.dispatch(SearchEvent.QueryChanged(it)) },
         onSubmit = { viewModel.dispatch(SearchEvent.Submit) },
         onClear = { viewModel.dispatch(SearchEvent.Clear) },
@@ -431,6 +433,7 @@ private fun SearchTab(onOpenDetail: (String) -> Unit) {
 @Composable
 private fun HeroBanner(
     item: PlayListItem,
+    featured: Boolean,
     onPlay: () -> Unit,
     onOpenDetail: () -> Unit,
 ) {
@@ -467,7 +470,7 @@ private fun HeroBanner(
                 verticalArrangement = Arrangement.Bottom,
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Pill("继续观看", AppColors.brandCyan, solidDark = true)
+                    Pill(if (featured) "原创样片" else "继续观看", AppColors.brandCyan, solidDark = true)
                     if (item.durationSec > 0) {
                         Pill(formatDuration(item.durationSec), AppColors.brandBlueLight, solidDark = true)
                     }
@@ -522,7 +525,7 @@ private fun HeroBanner(
                             Glyph(Glyphs.Play, null, size = 17.dp, color = AppColors.brandBlue)
                         },
                     ) {
-                        Text("继续播放", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        Text(if (featured) "播放" else "继续播放", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                     }
                     Button(
                         onClick = onOpenDetail,

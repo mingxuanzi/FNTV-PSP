@@ -274,7 +274,7 @@ internal fun PlayerToolbar(
                     PopupTitle("AI 画质（2D→3D）")
                     Stereo2D3DSection(controller)
                     Spacer(Modifier.height(12.dp))
-                    Text("此版本未包含 4K 超分资源。", color = AppColors.textTertiary, fontSize = 12.sp)
+                    Text("未配置 4K 超分资源。", color = AppColors.textTertiary, fontSize = 12.sp)
                 }
 
                 Spacer(Modifier.weight(1f))

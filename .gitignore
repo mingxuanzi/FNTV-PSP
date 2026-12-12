@@ -17,3 +17,5 @@ local.properties
 *.env
 .env.*
 __pycache__/
+/.pico-env.json
+.vibelab/

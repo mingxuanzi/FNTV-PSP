@@ -3,7 +3,7 @@ package com.qiaokes.fntv.spatial.ui.detail
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.qiaokes.fntv.spatial.data.repository.MediaRepository
+import com.qiaokes.fntv.spatial.data.repository.BrowseRepository
 import com.qiaokes.fntv.spatial.domain.model.MediaType
 import com.qiaokes.fntv.spatial.platform.AppGraph
 import kotlinx.coroutines.CancellationException
@@ -16,7 +16,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class DetailViewModel(
-    private val repository: MediaRepository,
+    private val repository: BrowseRepository,
     private val guid: String,
 ) : ViewModel() {
     private val _state = MutableStateFlow(DetailUiState())
@@ -168,7 +168,7 @@ class DetailViewModel(
         fun factory(guid: String): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return DetailViewModel(AppGraph.mediaRepository, guid) as T
+                return DetailViewModel(AppGraph.browseRepository, guid) as T
             }
         }
     }

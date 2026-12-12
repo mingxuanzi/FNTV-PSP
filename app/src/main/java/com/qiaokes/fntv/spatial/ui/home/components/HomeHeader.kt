@@ -97,7 +97,14 @@ internal fun HomeHeader(
                 Spacer(Modifier.width(4.dp))
             }
             GlyphAction(Glyphs.Refresh, "刷新", onRefresh, size = 21)
-            AccountMenu(account, onLogout)
+            if (account.offline) {
+                Text("离线样片", color = AppColors.textSecondary, fontSize = 14.sp)
+                Button(onClick = onLogout, size = ButtonDefaults.Regular) {
+                    Text("返回登录", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                }
+            } else {
+                AccountMenu(account, onLogout)
+            }
         }
     }
 }
