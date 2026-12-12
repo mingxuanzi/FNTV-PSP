@@ -1,6 +1,6 @@
 # 飞牛影视空间版
 
-飞牛影视空间版是飞牛影视的第三方 PICO Space Pro 客户端，基于 Kotlin 和 PICO Spatial SDK 构建。项目与飞牛官方及 PICO 官方均无隶属关系。
+飞牛影视空间版是飞牛影视的第三方 PICO Space Pro 客户端，基于 Kotlin 和 PICO Spatial SDK 构建。
 
 本项目基于 [QiaoKes/fntv-electron](https://github.com/QiaoKes/fntv-electron)，由**明玄子借助 AI 移植到 PICO Space Pro**。感谢原项目作者及贡献者。上游版权声明为 **Copyright (c) 2025 Tag mig hånden**。项目沿用 [GNU GPLv3](LICENSE)，免费开源。2026 年 12 月 12 日的移植内容、修改记录与分发要求见[上游项目与移植说明](NOTICE.md)。
 
