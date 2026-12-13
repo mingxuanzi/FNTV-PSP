@@ -1,90 +1,217 @@
 # 飞牛影视空间版
 
-飞牛影视空间版是飞牛影视的第三方 PICO Space Pro 客户端，基于 Kotlin 和 PICO Spatial SDK 构建。
-
 本项目基于 [QiaoKes/fntv-electron](https://github.com/QiaoKes/fntv-electron)，由**明玄子借助 AI 移植到 PICO Space Pro**。感谢原项目作者及贡献者。上游版权声明为 **Copyright (c) 2025 Tag mig hånden**。项目沿用 [GNU GPLv3](LICENSE)，免费开源。2026 年 12 月 12 日的移植内容、修改记录与分发要求见[上游项目与移植说明](NOTICE.md)。
 
-**安装后可用 IP 地址和自己的影视账号登录，也可以输入 FN ID 打开飞牛网页版。** 没有 NAS 时可直接浏览四部原创样片。
+这是飞牛影视的第三方 PICO Space Pro 客户端。项目使用
+PICO Spatial SDK（Android + Kotlin + SpatialUI + Spatial ECS）重写，保留飞牛影视的
+账号体系、媒体库浏览、播放进度、片头片尾与 3D / VR 观影能力。
 
-## 真机界面
+> 本项目为第三方客户端，与飞牛影视官方无关。使用前请遵守飞牛影视服务条款。
+> 原项目 `fntv-electron` 为 GPL-3.0，本项目沿用同一许可证。
 
-[![在 PICO Space Pro 的悬浮银幕上播放《星环漫游》，画面上方是播放控制条，下方是中英双语字幕](docs/screenshots/player.jpg)](docs/screenshots/player.jpg)
+## 已实现
 
-画面截自 PICO Space Pro 真机演示，点击图片可放大查看。截图只记录了单眼视角，立体效果需要戴上头显体验。
+### 账号与服务器
+- 服务器域名、局域网 IP、端口、HTTP / HTTPS
+- 账号密码登录，兼容 `/v/api/v1/login` 与较新服务器的
+  `/v/api/v2/user/loginByPassword`
+- 访问码网关（`/access_code_verify`）与访问码 Cookie 透传
+- 自签名证书信任开关
+- FN Connect / FN ID 网页授权（WebView OAuth 助手）
+- 多账号 / 服务器历史记录，凭据使用 Android Keystore 加密保存
+- 登录态恢复、退出登录
 
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <a href="docs/screenshots/login.jpg"><img src="docs/screenshots/login.jpg" alt="登录页可输入 IP 地址或 FN ID，也可直接浏览原创样片"></a><br>
-      <strong>连接 NAS 或浏览样片</strong>
-    </td>
-    <td width="50%" align="center">
-      <a href="docs/screenshots/home.jpg"><img src="docs/screenshots/home.jpg" alt="推荐页展示《暮色航线》和继续观看列表"></a><br>
-      <strong>推荐与继续观看</strong>
-    </td>
-  </tr>
-  <tr>
-    <td align="center">
-      <a href="docs/screenshots/search.jpg"><img src="docs/screenshots/search.jpg" alt="搜索“星环”，找到《星环漫游》和《群星环绕》"></a><br>
-      <strong>片名搜索结果（局部）</strong>
-    </td>
-    <td align="center">
-      <a href="docs/screenshots/details.jpg"><img src="docs/screenshots/details.jpg" alt="《星环漫游》的简介、收藏状态、分辨率和音轨信息"></a><br>
-      <strong>影片详情与收藏</strong>
-    </td>
-  </tr>
-  <tr>
-    <td align="center">
-      <a href="docs/screenshots/stereo.jpg"><img src="docs/screenshots/stereo.jpg" alt="在画面格式与投影菜单中选择左右 3D"></a><br>
-      <strong>切换 3D 格式</strong>
-    </td>
-    <td align="center">
-      <a href="docs/screenshots/vr180.jpg"><img src="docs/screenshots/vr180.jpg" alt="《冰蓝星海》的 VR180 立体画面与悬浮控制条"></a><br>
-      <strong>VR180 沉浸影院</strong>
-    </td>
-  </tr>
-</table>
+### 媒体库
+- 继续观看
+- 媒体库分类与海报墙
+- 电影 / 剧集 / 季 / 单集 / 文件夹
+- 搜索（`/v/api/v1/search/list`）
+- 收藏、标记已看 / 未看
+- 首页先显示已返回的继续观看和媒体库内容，刷新时保留已有海报，滑动时提前加载相邻图片
+- 海报与剧照使用当前会话鉴权，推荐、媒体库、搜索和详情页共享图片缓存。原图缓存在应用私有目录，按会话隔离，最多 128 MiB，有效期 3 天
 
-## 在头显中体验
+### 播放
+- SDK `CypressMediaPlayer` + `VideoPlayerComponent`
+- 本地回环鉴权代理：为播放器补充 `Authorization` / `Cookie` /
+  `User-Agent`，支持 Range、206、重定向与云盘直链失败回退 NAS
+- 2D 平面
+- 左右 3D（SBS / HSBS）
+- 上下 3D（OU / TB）
+- MV-HEVC 多视图 3D
+- 180° 全景（单目 / SBS 3D）
+- 360° 全景（单目 / SBS 3D）
+- 自动格式识别（文件名 + 分辨率比例），也可在播放器内手动切换
+- HDR / Dolby Vision / 10-bit / 8K 源自动请求 NAS 兼容转码
+  （`/v/api/v1/play/play`，H.264 + SDR），由本地代理重写 HLS 播放列表并
+  逐段补充鉴权头转发，避免 SDK 硬解 10-bit / DV 时黑屏
+- 自定义等距柱状投影球 / 半球网格（正确 UV，而非依赖内置球体）
+- 屏幕尺寸调节、音量、倍速
+- 播放源切换
+- 字幕：自动沿用 NAS 最近选择的字幕，通过 `/play/play` 的 `subtitle_guid`
+  让服务端生成 HLS WebVTT 字幕轨；`CypressMediaPlayer` 不支持 HLS 字幕 URI，
+  客户端自行读取 `subtitle.m3u8` 与 `.vtt` 分段。平面播放通过 GPU 或视频层显示字幕，VR 通过 `AttachmentPanel` 显示。
+- 在「设置」或「字幕」中打开「字幕调节」。三项设置会自动保存到下一部影片，点「恢复默认」可一起重置。已烧录在画面中的字幕无法单独调节。
+  - 字号默认 100%，可在 50% 到 200% 之间拖动，或用「缩小」「放大」每次调整 5%。PGS 图片字幕按原比例整体缩放，超出画面时自动缩小以保留完整内容。
+  - 字幕高度默认 2%，0% 靠底、50% 居中、100% 靠顶，可用「下移」「上移」每次微调 1%。
+  - 字幕延时默认 0 秒，支持 −10 到 +10 秒，负值提前、正值延后，可按 0.1 秒微调。
+- 简英双语等内嵌 PGS 字幕会按原始位置合成同一时刻的两张字幕图。外挂及 WebVTT 文本字幕会同时显示时间重叠的台词，去除相邻分段中重复的内容。
+- 片头 / 片尾跳过（读取 `/play/info` 的 `play_config`）
+- 自动跳过片头设置
+- 进度回传 `/v/api/v1/play/record`
+- 剧集选集、上一集 / 下一集
+- 2D / 3D SBS / OU 在现有 Spatial 窗口内播放，不额外创建播放器窗口；播放时窗口按影片 eye aspect 调整（例如 16:9 为 1920x1080），视频铺满窗口、不再有黑边；半宽 SBS / 半高 OU 使用整帧比例，只有真正的 full-SBS / full-OU 才做 2 倍拆分；窗口稳定后允许继续放大
+- 从详情页点播放默认从 0 开始；继续观看卡片才恢复进度；已看到最后 5%（至少 30 秒）的影片自动从头播放，避免打开后只看到黑屏 / 片尾
+- 平面播放时，整条播放栏悬浮在影片窗口上方，包含片名、锁定、进度条、时间和所有播放控件。播放中约 5.5 秒无操作后整条隐藏，轻点画面可重新显示。
+- 锁定后，锁按钮单独显示在影片窗口正上方，居中并留出 12 dp 间隙。5 秒无操作后自动隐藏，暂停时也会隐藏。轻点画面或按手柄确认键可唤出锁按钮，点击锁按钮即可解锁并恢复播放栏。
+- 进度条的触控区域高 82dp，支持点击定位和拖动预览，松手后跳转
+- 平面播放时，窗口底部的飞牛 Logo 在空闲后自动隐藏，轻点窗口任意位置即可唤回，锁定时也有效。退出播放后恢复常显。
+- 影片画面与主窗口等大并同步缩放。主窗口保留和主页一样的系统地面投影，窗口下沿另有一层贴边暗影。
+- 「亮度调节」里的「影片氛围光」让窗口四周的光色跟随影片变化，默认开启并记住选择。该效果模拟屏幕溢光，支持普通平面、SBS、上下 3D 和 AI 转 3D 播放。MV-HEVC 不提供动态光色
+- 返回按钮位于播放栏最左侧。设置、字幕、选集、播放源等菜单使用 `SpatialPopup` 从播放栏向下展开
+- 设置面板按「2D / 3D 平面」「VR 180° / 360°」分组，并增加「高级设置」：硬解码 / 软解码、显示视频详细信息、杜比视界；解码方式或杜比视界切换后按当前进度重新起播
+- 登录页共用一个登录按钮。输入 IP 或域名时使用账号密码直连，输入 FN ID 或 `5ddd.com/FNID` 时通过 FN Connect 网页授权。
+- GUI 默认窗口 1920x1200，按 3200x2200 请求上限（PICO 系统实际限制为 2700x1800）；播放窗口按视频比例直接开到 2400x1350（16:9），稳定后仍可继续放大；窗口内容按 1440dp 设计宽度整体缩放，文字、Logo、角标与控件一起线性变大
+- 播放状态拆成壳层、视频和工具栏三部分，进度更新只重组进度条区域，避免整页/视频面板每 500ms 重组
+- 首页左上角只保留品牌与「飞牛影视」，不再显示昵称 / IP；右上角「账号」按钮弹出账号、FNID / 地址、服务器与退出登录
+- 全局加深次级 / 三级文字颜色，避免浅色磨砂背景上的小字看不清
 
-从登录页选择「浏览原创样片」，进入「推荐」页。切到「媒体库」可按立体或全景格式浏览。在「搜索」里输入「星环」或「VR」，选中海报即可查看简介、收藏或播放。每部短片长 24 秒，配有原创音乐和中英双语字幕。
+### UI
+- 官方 PICO Spatial UI Sample 风格：浅色窗口、圆角卡片、顶部悬浮
+  TabBar（推荐 / 媒体库 / 搜索）
+- Tab 切换在首页原位完成：推荐、媒体库、搜索内容在 TabBar 下方淡入 /
+  横向滑动过渡，不再新开页面；媒体库内嵌库选择、排序与分页，搜索内嵌
+  输入框与结果网格
+- PICO SpatialUI `Vibrant` 磨砂玻璃材质：窗口材质背景、Tab 胶囊、
+  继续观看卡片、登录面板、剧集卡片与悬浮播放工具栏
+- 首页大图 Hero 横幅 + 继续观看 / 媒体库横向卡片
+- 详情页深色剧照 Hero + 浅色内容区、类型 Chips、剧集网格
+- 登录页、首页、内嵌媒体库 / 搜索、详情页
+- 播放器 HUD：进度、播放/暂停、±10 秒、格式、字幕、选集、播放源、设置、关闭
+- VR 播放时，捏住播放栏的十字锚点可上下、左右、前后自由拖动，松手自动保存。
+  如果播放栏移出视野，可在普通影片的「设置 → 高级设置」里选择「复位 VR 播放栏位置」。
+- 飞牛影视官方 Logo（应用图标 + 登录 / 首页品牌标识）
+- 自定义分层启动图标与 3D 空间图标
 
-| [![暮色航线](app/src/main/assets/demo/dusk_2D.jpg)](app/src/main/assets/demo/dusk_2D.mp4) | [![星环漫游](app/src/main/assets/demo/orbit_SBS.jpg)](app/src/main/assets/demo/orbit_SBS.mp4) | [![冰蓝星海](app/src/main/assets/demo/azure_VR180_LR.jpg)](app/src/main/assets/demo/azure_VR180_LR.mp4) | [![群星环绕](app/src/main/assets/demo/cosmos_VR360.jpg)](app/src/main/assets/demo/cosmos_VR360.mp4) |
-| :---: | :---: | :---: | :---: |
-| **暮色航线** | **星环漫游** | **冰蓝星海** | **群星环绕** |
-| 2D 平面 | 左右 3D | VR180 立体 | VR360 全景 |
+## 项目结构
 
-在《暮色航线》中打开「AI 画质」，可以比较原画与实时 2D 转 3D 的效果。《星环漫游》为左右眼分别提供独立画面。两部 VR 样片会进入沉浸影院，可转头环顾场景。
+```
+app/src/main/java/com/qiaokes/fntv/spatial/
+├── Main.kt                       # DefaultWindowContainer + 播放 Stage
+├── platform/                     # AppGraph、Application、FN ID WebView
+├── data/
+│   ├── local/ConfigStore.kt      # 加密配置与登录历史
+│   ├── remote/FntvHttp.kt        # Authx 签名、Cookie、重定向
+│   ├── remote/FntvApi.kt         # 飞牛 API 客户端
+│   ├── remote/LocalPlaybackProxy.kt # 本地鉴权播放代理 + HLS 重写
+│   └── repository/               # Auth / Media 仓库与格式解析
+├── domain/model/                 # 账号、媒体、播放模型
+├── domain/usecase/               # SRT / ASS 字幕解析
+└── ui/
+    ├── AppRoot.kt                # 登录态与窗口内导航
+    ├── login/                    # 登录页 + ViewModel
+    ├── home/                     # 首页 + ViewModel
+    ├── library/                  # 媒体库 + ViewModel
+    ├── detail/                   # 详情 / 剧集 + ViewModel
+    ├── search/                   # 搜索 + ViewModel
+    ├── player/                   # PlayerController、Stage、HUD、球体网格
+    └── common/                   # 海报加载、通用组件、格式化
+```
 
-样片的收藏、已看标记和播放进度只保存在本机。未看完的短片会出现在「继续观看」中。点右上角「返回登录」即可离开离线片库。
+## 构建
 
-## 连接个人 NAS
-
-1. **同一局域网使用空间播放器**。确认飞牛影视已安装、已建库，账号有权访问媒体库。输入 NAS 的 IP 地址，使用影视账号和密码登录。未指定端口的局域网 IP 默认连接 HTTP 端口 8005。支持指定兼容端口，也支持完整的 HTTPS 服务地址。
-2. **通过 FN ID 远程访问**。输入 FN ID 或 FN Connect 链接，打开飞牛网页，在网页中完成登录、浏览和播放。使用常见的 fnOS 网页端口或带有 `/v/` 的网址也会进入网页版。网页会话与原生片库分开，网页播放不能调用空间播放器的立体及全景控制。
-3. **不登录体验**。选择「浏览原创样片」即可查看本机片库。
-
-IP 直连使用 Jellyfin 兼容接口。飞牛在[兼容连接说明](https://help.fnnas.com/articles/v1/media/atv_infuse)中介绍了飞牛影视 V0.8.17 及以上版本对 Infuse 的部分兼容性。本项目使用自己的客户端标识，未获得飞牛的兼容性认证。原生播放采用原文件直放，片库、音轨、字幕、收藏和进度同步以服务端支持为准。如服务不可用，可以选择网页版。远程访问请参阅 [FN Connect 说明](https://help.fnnas.com/articles/v1/access/how-access)。
-
-HTTP 仅适用于可信局域网。远程直连请使用证书有效的 HTTPS 地址。应用不会在登录历史中保存密码。原生会话仅在系统密钥存储可用时加密保存。使用共享头显时，请分别在原生客户端和网页中退出账号。
-
-## 构建与测试
-
-使用 JDK 21 和 Android SDK Platform 35，设置 `JAVA_HOME` 与 `ANDROID_HOME`。项目使用 Gradle Wrapper 8.13、PICO Spatial SDK 6.3.4，目标架构为 `arm64-v8a`。首次构建需要联网下载依赖。
-
-在项目根目录打开 PowerShell，运行以下命令。
+需要 Windows + Android SDK 35 + JDK 21（PICO Primer 已包含）。
 
 ```powershell
+$env:JAVA_HOME=(Get-ChildItem "$env:USERPROFILE\.pico\primer-cli\jdk" -Directory -Filter "jdk-21*" | Select-Object -First 1).FullName
+$env:Path="$env:JAVA_HOME\bin;$env:Path"
 .\gradlew.bat testDebugUnitTest
 .\gradlew.bat assembleDebug
 .\gradlew.bat assembleRelease
 ```
 
-调试包位于 `app/build/outputs/apk/debug/app-debug.apk`。默认发布包位于 `app/build/outputs/apk/release/app-release-unsigned.apk`，安装前需自行签名。立体画面和全景投影需在兼容的 PICO 真机上验证。
+> 说明：Depth Anything V3 权重以三段无损分片（`app/src/main/model-parts/depth_anything_v3/`）存放在仓库中，Gradle 构建时会自动合并为 `assets/models/depth_anything_v3/depth_anything_v3.data` 打入 APK，无需 Git LFS 或额外脚本。
 
-## 许可与分发范围
+APK：
+- 调试包：`app/build/outputs/apk/debug/app-debug.apk`
+- 发布包：`app/build/outputs/apk/release/app-release-unsigned.apk`
 
-- 项目源码采用 [GPL-3.0](LICENSE)。[原创样片、海报和字幕](app/src/main/assets/demo/) 随项目提供。
-- 深度模型 [EdgePad](app/src/main/assets/models/edgepad/LICENSE) 和 [ZipDepth](app/src/main/assets/models/zipdepth/LICENSE) 各自保留 MIT 许可。模型来源与校验值见[模型说明](tools/depth-models.md)。
-- 项目使用原创图标。仓库不含 DA3 Small 权重及 ArtCNN、FSRCNNX 超分资源，4K 神经网络超分已关闭。详见[分发说明](DISTRIBUTION.md)。
-- 第三方 SDK、运行库与解码器各有适用条款。分发安装包前，请核对[构建依赖](app/build.gradle.kts)及其许可要求。
+安装到已连接设备：
+
+```powershell
+pico-cli app install app\build\outputs\apk\debug\app-debug.apk --replace
+pico-cli app launch com.qiaokes.fntv.spatial
+```
+
+### 调试测试入口（仅 Debug）
+
+Debug 构建的 `LaunchActivity` 支持以下 intent extras，用于头显 / 模拟器上的自动化验证：
+
+- `debug_server`、`debug_username`、`debug_password`、`debug_access_code`
+- `debug_https`、`debug_trust_all`
+- `debug_play_guid`：登录后直接打开指定媒体
+
+```powershell
+adb shell am start -n com.qiaokes.fntv.spatial/.platform.LaunchActivity `
+  --es debug_server "192.0.2.10" `
+  --es debug_username "<username>" `
+  --es debug_password "<password>" `
+  --ez debug_trust_all true `
+  --es debug_play_guid "<media-guid>"
+```
+
+这些入口由 `AppGraph.debugBuild`（`FLAG_DEBUGGABLE`）保护，正式 release 构建不会生效。
+
+## 已知边界
+
+- **2D 转 3D** 可在「AI 画质」中开启。默认使用 EdgePad 512×288，也可切换至
+  ZipDepth 896×512 或 DA3 Small 518×518。模型和深度档位分开保存。切换模型会
+  以当前进度重建播放后端，首次使用需要编译 NPU 缓存。详见[模型来源与验证](tools/depth-models.md)。
+  V16 默认对真人片使用
+  连续视差映射，在深度突变处限制相邻像素的位移差，减少人物外侧的重复轮廓和锯齿。
+  被片源元数据识别为动画的内容沿用 V15 描边与背景补全。播放中超分辨率模式的变化
+  不会切换立体算法。单眼视频缺少遮挡处的真实背景，快速运动、细发丝或密集直线附近
+  仍可能出现局部拉伸或深度误差。原生 3D 和 VR 片源不经过此转换。
+- **弹幕**：原桌面端通过 `uosc_danmaku` / 外部弹幕服务实现；本项目尚未接入弹幕源。
+- Media3 直接播放支持**内嵌文本与 PGS 图片字幕**。Cypress 播放时由客户端解析 NAS 的 WebVTT 分段。ASS 的卡拉 OK 等高级样式尚未完整还原。
+- **音频播放**：Media3 直接播放原文件时优先选用现有双声道音轨，手动选轨会覆盖默认选择。
+  对于标记为普通 DTS、同时含有 DTS-HD 扩展数据的音轨，FFmpeg 解码前统一提取 DTS 核心，
+  避免扩展数据间歇缺失时出现噼啪声。这条兼容路径保留核心声道，舍弃 HD 扩展层，
+  无需手动设置或视频转码。明确标记为 DTS-HD 的音轨不受影响。
+  解码得到的 3 至 8 声道 PCM 会在播放器内混为双声道，左右声道共同限峰，
+  给动作场景保留约 1 dB 的余量。原有单声道和双声道不做这一步处理。
+  NAS 转码切换音轨时会从原进度重新起播。MV-HEVC 的 Cypress 播放路径不经过这个混音器。
+- **兼容转码依赖 NAS**：HDR / 10-bit / 8K 源需要飞牛 NAS 的转码能力；
+  若 `/play/play` 未返回播放地址，客户端会回退到原始 `/media/range` 流，
+  此时 10-bit / Dolby Vision 仍可能无法由 SDK 硬解。
+- **FN ID 登录**：通过独立 WebView Activity 完成 FN Connect OAuth；若目标
+  PICO 系统限制普通 Activity 与 Spatial 窗口并存，可改用服务器域名 + 账号密码。
+- **运行验证**：PICO SDK 自带的 Emulator 6.3 在 NVIDIA 驱动下会崩溃于
+  `nvgpucomp64.dll`（qemu BEX64）。改用独立的 PICO Emulator 包
+  （`swan_rls_spaceos_oversea_K_pico_emulator_win64_20261130`），并把
+  `VK_ICD_FILENAMES` / `VK_DRIVER_FILES` 指向 AMD 核显的
+  `amd-vulkan64.json` 后，模拟器、`com.pico.spatial.runtime` 与系统 UI 均可稳定
+  运行。已通过 ADB 截图与模拟器 AEMU Test Server 验证：
+  - mock 服务器：登录、首页继续观看 / 媒体库、详情页、播放代理 Range 均正常；
+  - 真实飞牛 NAS（局域网）：登录成功，首页继续观看、媒体库与海报墙加载正常；
+  - 播放：点击继续观看可正常起播，鉴权回环代理持续转发媒体 Range 数据；播放器
+    seek/teardown 造成的 `Connection reset` 已捕获并忽略，不再导致进程崩溃；
+  - FN ID WebView：能打开 FN Connect 并进入 NAS 桌面；局域网会直接跳转 NAS，
+    远端网络的 OAuth token 回传仍需复测；
+  - 2D 镜像无法捕获全空间 Stage 的 XR 图层（最小化窗口后截图全黑），因此
+    视频画面与 HUD 的最终观感仍需在真实 PICO 头显上确认。
+- **首页加载**：已修复首次进入首页时 `loading` 默认值与加载守卫冲突导致
+  一直转圈的问题，并增加 25 秒超时与错误重试入口。
+- **头显验证**：已在 PICO OS 6.3.1 真机安装并验证登录、海报墙、浅色磨砂玻璃 UI、
+  2D / 半宽 SBS 3D / 4K 10-bit Dolby Vision 转码（自动回落 1080p H.264 SDR +
+  HLS WebVTT 字幕）以及 8K VR180 3D（自动转码 4K H.264 SDR，进入全空间 Stage）播放。
+  2D 影片窗口按视频比例调整并铺满，整条播放栏悬浮在窗口上方，息屏/唤醒后会自动恢复播放；
+  半宽 SBS 3D 按整帧 16:9 计算，不再出现竖屏黑边。
+  首页默认窗口 1920x1200，内容按 1440dp 设计宽度随窗口缩放；左上角只显示
+  品牌，账号信息与退出登录移到右上角弹窗。播放设置包含硬解码 / 软解码、
+  显示视频详细信息与杜比视界。VR 影片会打开
+  全空间 Stage，窗口自动最小化，Stage 打开时不再组合平面播放栏。
+  头显放在桌面时系统会因未佩戴自动休眠，Stage 的 HUD / 3D 观感需佩戴后确认。
+
+
+
+

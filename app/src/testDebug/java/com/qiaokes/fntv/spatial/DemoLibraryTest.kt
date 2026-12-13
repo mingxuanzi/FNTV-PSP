@@ -31,7 +31,7 @@ class DemoLibraryTest {
             assertEquals(index >= 2, playback.shouldUseStage)
             if (index < 2) assertEquals(16f / 9f, playback.eyeAspect(), 0.001f)
             for (suffix in listOf(".mp4", ".jpg", "_backdrop.jpg")) {
-                assertTrue(File("src/main/assets/${film.asset}$suffix").length() > 0)
+                assertTrue(File("src/debug/assets/${film.asset}$suffix").length() > 0)
             }
         }
         assertNull(DemoLibrary.byId("demo:../file"))
@@ -45,7 +45,7 @@ class DemoLibraryTest {
             for (plan in listOf(film.playback(true, ""), film.playback(false, film.subtitleId))) {
                 assertEquals(film, DemoLibrary.bySubtitle(plan.selectedSubtitleGuid))
                 assertTrue(plan.subtitleTracks.single().isExternal)
-                val cues = SubtitleParser.parse(File("src/main/assets/${film.asset}.srt").readBytes())
+                val cues = SubtitleParser.parse(File("src/debug/assets/${film.asset}.srt").readBytes())
                 assertEquals(4, cues.size)
                 cues.forEach {
                     assertEquals(2, it.text.lines().size)

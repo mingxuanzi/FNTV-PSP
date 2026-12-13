@@ -20,10 +20,10 @@ fun formatPosition(ms: Long): String = formatDuration((ms / 1000).toInt())
 
 fun formatDurationLong(seconds: Int): String {
     if (seconds <= 0) return ""
+    if (seconds < 60) return "${seconds} 秒"
     val hours = seconds / 3600
     val minutes = (seconds % 3600) / 60
     return when {
-        seconds < 60 -> "${seconds} 秒"
         hours > 0 -> "${hours} 小时 ${minutes} 分"
         else -> "${minutes} 分钟"
     }

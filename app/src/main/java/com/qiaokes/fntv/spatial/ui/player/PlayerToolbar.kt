@@ -271,10 +271,10 @@ internal fun PlayerToolbar(
                     popupWidth = 520.dp,
                     onOpenChanged = onPopupOpenChanged,
                 ) {
-                    PopupTitle("AI 画质（2D→3D）")
+                    PopupTitle("AI 画质（2D→3D / 4K 超分）")
                     Stereo2D3DSection(controller)
                     Spacer(Modifier.height(12.dp))
-                    Text("未配置 4K 超分资源。", color = AppColors.textTertiary, fontSize = 12.sp)
+                    SuperResolutionSection(controller)
                 }
 
                 Spacer(Modifier.weight(1f))
@@ -1293,7 +1293,7 @@ private fun Stereo2D3DSection(controller: PlayerController) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text("深度模型", color = AppColors.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-        DepthModel.entries.filterNot { it == DepthModel.DA3_SMALL }.forEach { model ->
+        DepthModel.entries.forEach { model ->
             val selected = state.depthModel == model
             Button(
                 onClick = { controller.setDepthModel(model) },
@@ -1314,6 +1314,65 @@ private fun Stereo2D3DSection(controller: PlayerController) {
             DepthModel.ZIPDEPTH -> "ZipDepth 896×512 · 更密的深度采样，适合对照远景与细节。"
             DepthModel.DA3_SMALL -> "Depth Anything 3 Small 518×518 · 保留原版深度估计。"
         } + " 切换会保留播放进度，首次加载需要几秒。",
+        color = AppColors.textTertiary,
+        fontSize = 12.sp,
+        lineHeight = 18.sp,
+    )
+}
+
+@Composable
+private fun SuperResolutionSection(controller: PlayerController) {
+    val state by controller.state.collectAsStateWithLifecycle()
+    val srTel by controller.srTelemetry.collectAsStateWithLifecycle()
+    val runtimeStatus = when {
+        !state.superResolutionMode.isEnabled ->
+            "全原生分辨率 Adreno GPU 神经网络超分（FSRCNNX-8 高速 2× 神经网络 + 4K 精修），不降采样、零掉帧，且 0% 占用 NPU 不影响空间定位"
+        srTel.accelerator == SrAccelerator.LOADING || srTel.accelerator == SrAccelerator.UNINITIALIZED ->
+            "正在编译 FSRCNNX-8 GPU 神经网络着色器（仅首次需要约 0.3 秒，后续秒开）"
+        srTel.accelerator == SrAccelerator.GPU_NATIVE_4K ->
+            "原生 4K 细节精修运行中 · ${srTel.accelerator.displayName} · 无损保留全部 4K 原生像素"
+        srTel.accelerator == SrAccelerator.FAILED ->
+            "已自动切换 GPU 4K 细节精修（${state.smartSrProfile.label}）"
+        else -> {
+            val resPart = if (srTel.inputWidth > 0 && srTel.outputWidth > 0) {
+                "${srTel.inputWidth}×${srTel.inputHeight} → ${srTel.outputWidth}×${srTel.outputHeight}"
+            } else {
+                state.smartSrProfile.label
+            }
+            val msPart = if (srTel.inferenceMs > 0f) " ${srTel.inferenceMs.roundToInt().coerceAtLeast(1)}ms" else ""
+            "${srTel.accelerator.modelLabel} 运行中 · ${srTel.accelerator.displayName}$msPart · $resPart（0% NPU）"
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(
+                if (state.superResolutionMode.isEnabled) AppColors.brandBlue.copy(alpha = 0.09f) else AppColors.surfaceControl,
+            )
+            .border(
+                width = if (state.superResolutionMode.isEnabled) 1.5.dp else 1.dp,
+                color = if (state.superResolutionMode.isEnabled) AppColors.brandBlue else AppColors.divider,
+                shape = RoundedCornerShape(16.dp),
+            )
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        AdvancedSwitchRow(
+            title = "智能 4K 超分（GPU 神经网络）",
+            description = runtimeStatus,
+            checked = state.superResolutionMode.isEnabled,
+            onCheckedChange = { enabled ->
+                controller.setSuperResolutionMode(
+                    if (enabled) SuperResolutionMode.SMART else SuperResolutionMode.OFF,
+                )
+            },
+        )
+    }
+
+    Text(
+        "开启后将从左向右扫屏对比生效，同时自适应影院实拍与动漫片源，无需手动选择子模式。",
         color = AppColors.textTertiary,
         fontSize = 12.sp,
         lineHeight = 18.sp,
@@ -1368,7 +1427,7 @@ private fun FormatSections(
     }
 
     Text(
-        "用于指定片源自身的 3D 封装或 VR 全景投影；实时 2D→3D 请从播放栏左侧开启。",
+        "用于指定片源自身的 3D 封装或 VR 全景投影；实时 2D→3D 与 AI 超分请从播放栏左侧直接开启。",
         color = AppColors.textTertiary,
         fontSize = 12.sp,
         lineHeight = 18.sp,

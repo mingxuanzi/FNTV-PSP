@@ -12,10 +12,17 @@ import com.qiaokes.fntv.spatial.domain.model.VrHudPosition
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** Store a session only when protected by the Android Keystore. Never retain passwords. */
+/**
+ * Persists the active account and login history.
+ *
+ * Credentials (token / access cookie / saved password) are stored through
+ * EncryptedSharedPreferences backed by the Android Keystore. If the device
+ * cannot provide a Keystore-backed master key we fall back to a private
+ * preference file so the login flow is not permanently bricked, and record
+ * that downgrade in the log.
+ */
 class ConfigStore(context: Context) {
     private val appContext = context.applicationContext
-    private var protectedStorage = true
     private val prefs: SharedPreferences = createSecurePreferences()
 
     private fun createSecurePreferences(): SharedPreferences {
@@ -31,14 +38,12 @@ class ConfigStore(context: Context) {
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
             )
         } catch (error: Throwable) {
-            protectedStorage = false
             Log.e(TAG, "Keystore-backed preferences unavailable; using private fallback", error)
             appContext.getSharedPreferences(FALLBACK_PREFS, Context.MODE_PRIVATE)
         }
     }
 
     fun loadAccount(): AccountConfig? {
-        if (!protectedStorage) return null
         val raw = prefs.getString(KEY_ACCOUNT, null) ?: return null
         return runCatching {
             val json = JSONObject(raw)
@@ -46,8 +51,8 @@ class ConfigStore(context: Context) {
                 account = json.optString("account"),
                 domain = json.optString("domain"),
                 token = json.optString("token"),
-                deviceId = json.optString("deviceId"),
-                userId = json.optString("userId"),
+                accessCode = json.optString("accessCode"),
+                accessCookie = json.optString("accessCookie"),
                 useHttps = json.optBoolean("useHttps"),
                 isFnConnect = json.optBoolean("isFnConnect"),
                 displayName = json.optString("displayName"),
@@ -57,13 +62,12 @@ class ConfigStore(context: Context) {
     }
 
     fun saveAccount(account: AccountConfig) {
-        if (!protectedStorage) return
         val json = JSONObject()
             .put("account", account.account)
             .put("domain", account.domain)
             .put("token", account.token)
-            .put("deviceId", account.deviceId)
-            .put("userId", account.userId)
+            .put("accessCode", account.accessCode)
+            .put("accessCookie", account.accessCookie)
             .put("useHttps", account.useHttps)
             .put("isFnConnect", account.isFnConnect)
             .put("displayName", account.displayName)
@@ -86,6 +90,8 @@ class ConfigStore(context: Context) {
                         LoginHistoryItem(
                             domain = json.optString("domain"),
                             account = json.optString("account"),
+                            password = json.optString("password"),
+                            accessCode = json.optString("accessCode"),
                             useHttps = json.optBoolean("useHttps"),
                         ),
                     )
@@ -97,7 +103,18 @@ class ConfigStore(context: Context) {
     fun addHistory(item: LoginHistoryItem) {
         val current = loadHistory().filterNot { it.domain == item.domain && it.account == item.account }
         val updated = (listOf(item) + current).take(HISTORY_LIMIT)
-        writeHistory(updated)
+        val array = JSONArray()
+        updated.forEach { entry ->
+            array.put(
+                JSONObject()
+                    .put("domain", entry.domain)
+                    .put("account", entry.account)
+                    .put("password", entry.password)
+                    .put("accessCode", entry.accessCode)
+                    .put("useHttps", entry.useHttps),
+            )
+        }
+        prefs.edit().putString(KEY_HISTORY, array.toString()).apply()
     }
 
     fun deleteHistory(domain: String, account: String) {
@@ -116,6 +133,8 @@ class ConfigStore(context: Context) {
                 JSONObject()
                     .put("domain", entry.domain)
                     .put("account", entry.account)
+                    .put("password", entry.password)
+                    .put("accessCode", entry.accessCode)
                     .put("useHttps", entry.useHttps),
             )
         }
@@ -312,6 +331,16 @@ class ConfigStore(context: Context) {
         prefs.edit().putString(KEY_LAST_BASE, value).apply()
     }
 
+    fun getTrustedHosts(): Set<String> {
+        val raw = prefs.getString(KEY_TRUSTED, "") ?: ""
+        return raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+    }
+
+    fun trustHost(host: String) {
+        val updated = getTrustedHosts() + host
+        prefs.edit().putString(KEY_TRUSTED, updated.joinToString(",")).apply()
+    }
+
     companion object {
         private const val TAG = "ConfigStore"
         private const val SECURE_PREFS = "fntv_secure_config"
@@ -351,5 +380,6 @@ class ConfigStore(context: Context) {
         private const val KEY_SUPER_RES_MODE = "player_super_res_mode"
         private const val KEY_NAS_LOCAL = "player_nas_local"
         private const val KEY_LAST_BASE = "last_base_url"
+        private const val KEY_TRUSTED = "trusted_hosts"
     }
 }

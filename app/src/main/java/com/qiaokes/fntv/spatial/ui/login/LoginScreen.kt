@@ -1,10 +1,7 @@
 package com.qiaokes.fntv.spatial.ui.login
 
 import android.app.Activity
-import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.widget.Toast
-import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -12,6 +9,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -19,24 +18,21 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -58,84 +54,72 @@ import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import com.pico.spatial.ui.foundation.vibrant.Vibrant
 import com.pico.spatial.ui.foundation.vibrant.withVibrant
 import com.pico.spatial.ui.graphics.Vibrant
-import com.qiaokes.fntv.spatial.data.remote.ServerAddress
+import com.qiaokes.fntv.spatial.R
+import com.qiaokes.fntv.spatial.data.repository.AuthRepositoryImpl
 import com.qiaokes.fntv.spatial.platform.FnIdLoginActivity
 import com.qiaokes.fntv.spatial.ui.common.Glyph
 import com.qiaokes.fntv.spatial.ui.common.Glyphs
-import com.qiaokes.fntv.spatial.ui.demo.OfflineWelcome
-import com.qiaokes.fntv.spatial.ui.login.components.LoginLicense
+import com.qiaokes.fntv.spatial.ui.login.components.LoginIntro
 import com.qiaokes.fntv.spatial.ui.theme.AppColors
 
-
 @Composable
-fun LoginRoute(onBrowseDemos: () -> Unit) {
-    val model: LoginViewModel = viewModel(factory = LoginViewModel.Factory)
-    val state by model.state.collectAsStateWithLifecycle()
-    val context = LocalActivity.current ?: LocalContext.current
-    val focus = LocalFocusManager.current
+fun LoginRoute(preview: Boolean = false) {
+    val viewModel: LoginViewModel = viewModel(
+        key = if (preview) "emptyLoginPreview" else null,
+        factory = LoginViewModel.factory(preview),
+    )
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    val context = LocalContext.current
 
-    fun leaveForm() {
-        focus.clearFocus()
-        model.dispatch(LoginEvent.HideCredentials)
-    }
+    val extractedFnId = AuthRepositoryImpl.extractFnId(state.server)
 
     LoginScreen(
         state = state,
-        onBrowseDemos = {
-            if (!state.loading) {
-                leaveForm()
-                onBrowseDemos()
-            }
-        },
-        onOpenWeb = { url ->
-            leaveForm()
-            val intent = FnIdLoginActivity.intent(context, url)
-            if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            try {
+        isFnIdServer = extractedFnId != null,
+        onEvent = { event ->
+            if (preview && event is LoginEvent.Submit) return@LoginScreen
+            if (event is LoginEvent.Submit && extractedFnId != null) {
+                val intent = FnIdLoginActivity.intent(
+                    context = context,
+                    fnId = extractedFnId,
+                    username = state.username.trim(),
+                    password = state.password,
+                    accessCode = state.accessCode.trim(),
+                )
+                if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 context.startActivity(intent)
-            } catch (_: ActivityNotFoundException) {
-                Toast.makeText(context, "无法打开网页版，请检查应用安装。", Toast.LENGTH_SHORT).show()
+            } else {
+                viewModel.dispatch(event)
             }
         },
-        onEvent = model::dispatch,
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LoginScreen(
     state: LoginUiState,
-    onBrowseDemos: () -> Unit,
-    onOpenWeb: (String) -> Unit,
+    isFnIdServer: Boolean = false,
     onEvent: (LoginEvent) -> Unit,
 ) {
-    var showLicense by remember { mutableStateOf(false) }
-    val address = remember(state.server, state.useHttps) { ServerAddress.parse(state.server, state.useHttps) }
-    val native = address?.nativeBase != null
-    val plainHttp = (address?.nativeBase ?: address?.webUrl)?.startsWith("http://") == true
-    val focus = LocalFocusManager.current
-
-    fun submit() {
-        if (state.loading) return
-        focus.clearFocus()
-        if (address != null && !native) onOpenWeb(address.webUrl) else onEvent(LoginEvent.Submit)
-    }
-
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val compact = maxWidth < 1040.dp
         val cardWidth = if (compact) 440.dp else 490.dp
         val outerPad = if (compact) 32.dp else 56.dp
+
         Row(
-            modifier = Modifier.fillMaxSize().padding(horizontal = outerPad, vertical = 32.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = outerPad, vertical = 32.dp),
             horizontalArrangement = Arrangement.spacedBy(if (compact) 28.dp else 48.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (showLicense) {
-                LoginLicense(Modifier.weight(1f), onBack = { showLicense = false })
-            } else {
-                OfflineWelcome(Modifier.weight(1f), onBrowseDemos)
-            }
+            LoginIntro(compact, Modifier.weight(1f))
+
             Box(
-                Modifier.widthIn(min = 400.dp, max = cardWidth).fillMaxHeight(),
+                Modifier
+                    .widthIn(min = 400.dp, max = cardWidth)
+                    .fillMaxHeight(),
                 contentAlignment = Alignment.Center,
             ) {
                 Column(
@@ -153,63 +137,117 @@ fun LoginScreen(
                         fontWeight = FontWeight.Bold,
                         fontSize = 26.sp,
                     )
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "用 IP 或域名直连，或通过 FN ID 在飞牛网页登录。",
+                        text = "支持局域网 IP、域名直连或 FN ID（FN Connect）远程访问",
                         color = AppColors.textSecondary,
                         fontSize = 14.sp,
-                        lineHeight = 21.sp,
                     )
-                    Spacer(Modifier.height(18.dp))
+                    Spacer(Modifier.height(22.dp))
+
                     TextField(
                         value = state.server,
-                        enabled = !state.loading,
                         onValueChange = { onEvent(LoginEvent.ServerChanged(it)) },
                         modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text("IP 地址、域名或 FN ID") },
+                        placeholder = { Text("服务器地址 / IP / FN ID") },
                         singleLine = true,
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Uri,
-                            imeAction = if (native) ImeAction.Next else ImeAction.Done,
-                        ),
-                        keyboardActions = KeyboardActions(onDone = { submit() }),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                         colors = loginFieldColors(),
                     )
                     Spacer(Modifier.height(12.dp))
-                    Text(
-                        text = when {
-                            address == null -> "直连前，请在飞牛影视开启兼容服务。局域网 HTTP 默认端口为 8005。"
-                            address.fnId != null -> "FN ID 将打开飞牛影视网页。只需在网页上登录，片库和播放也在网页中使用。"
-                            !native -> "这是飞牛影视网页地址。请在打开的网页中登录并观看影片。"
-                            else -> "请使用飞牛影视的兼容服务账号。局域网 HTTP 默认端口为 8005。"
-                        },
-                        color = AppColors.textSecondary,
-                        fontSize = 14.sp,
-                        lineHeight = 21.sp,
+                    TextField(
+                        value = state.username,
+                        onValueChange = { onEvent(LoginEvent.UsernameChanged(it)) },
+                        modifier = Modifier.fillMaxWidth(),
+                        placeholder = { Text("用户名") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        colors = loginFieldColors(),
                     )
-                    if (native) {
-                        Spacer(Modifier.height(12.dp))
-                        NativeCredentials(state, onEvent, onSubmit = { submit() })
+                    Spacer(Modifier.height(12.dp))
+                    TextField(
+                        value = state.password,
+                        onValueChange = { onEvent(LoginEvent.PasswordChanged(it)) },
+                        modifier = Modifier.fillMaxWidth(),
+                        placeholder = { Text("密码") },
+                        singleLine = true,
+                        visualTransformation = if (state.showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            imeAction = ImeAction.Next,
+                        ),
+                        trailingContent = {
+                            IconButton(
+                                onClick = { onEvent(LoginEvent.TogglePasswordVisible) },
+                                size = IconButtonDefaults.Small,
+                                colors = IconButtonDefaults.iconButtonColors(
+                                    Color.Transparent,
+                                    AppColors.textSecondary,
+                                ),
+                            ) {
+                                Glyph(
+                                    symbol = if (state.showPassword) Glyphs.Eye else Glyphs.EyeOff,
+                                    contentDescription = "显示或隐藏密码",
+                                    size = 20.dp,
+                                )
+                            }
+                        },
+                        colors = loginFieldColors(),
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    TextField(
+                        value = state.accessCode,
+                        onValueChange = { onEvent(LoginEvent.AccessCodeChanged(it)) },
+                        modifier = Modifier.fillMaxWidth(),
+                        placeholder = { Text("访问码（可选）") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            imeAction = ImeAction.Done,
+                        ),
+                        colors = loginFieldColors(),
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Switch(
+                                checked = state.useHttps,
+                                onCheckedChange = { onEvent(LoginEvent.HttpsChanged(it)) },
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("HTTPS 安全连接", color = AppColors.textSecondary, fontSize = 14.sp)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Switch(
+                                checked = state.trustAll,
+                                onCheckedChange = { onEvent(LoginEvent.TrustChanged(it)) },
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("信任自签名证书", color = AppColors.textSecondary, fontSize = 14.sp)
+                        }
                     }
-                    if (plainHttp) {
-                        Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(16.dp))
+                    if (state.error.isNotBlank()) {
                         Text(
-                            text = "HTTP 连接未加密，请仅在可信局域网内使用。",
+                            text = state.error,
                             color = AppColors.danger,
                             fontSize = 14.sp,
                             lineHeight = 20.sp,
                         )
+                        Spacer(Modifier.height(12.dp))
                     }
-                    if (state.error.isNotBlank()) {
-                        Spacer(Modifier.height(10.dp))
-                        Text(state.error, color = AppColors.danger, fontSize = 14.sp, lineHeight = 20.sp)
-                    }
-                    Spacer(Modifier.height(18.dp))
                     Button(
-                        onClick = { submit() },
+                        onClick = { onEvent(LoginEvent.Submit) },
                         size = ButtonDefaults.Regular,
-                        modifier = Modifier.fillMaxWidth().height(52.dp),
-                        enabled = !state.loading && state.server.isNotBlank(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp),
+                        enabled = !state.loading,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = AppColors.brandBlue,
                             contentColor = Color.White,
@@ -218,185 +256,119 @@ fun LoginScreen(
                         Text(
                             text = when {
                                 state.loading -> "正在连接服务器…"
-                                address?.fnId != null -> "使用 FN ID 网页登录"
-                                address != null && !native -> "打开飞牛影视网页版"
+                                isFnIdServer -> "使用 FN Connect 登录"
                                 else -> "登录"
                             },
                             fontSize = 16.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
-                    if (native && address != null) {
-                        Button(
-                            onClick = { onOpenWeb(address.webUrl) },
-                            enabled = !state.loading,
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color.Transparent,
-                                contentColor = AppColors.brandBlue,
-                            ),
-                        ) {
-                            Text("使用网页版", fontSize = 15.sp)
+                    if (isFnIdServer) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "点击后将打开 FN Connect 授权页，也可以在授权页填写账号和密码。",
+                            color = AppColors.textTertiary,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                        )
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (state.history.isEmpty()) "暂无登录记录" else "最近登录",
+                            color = AppColors.textSecondary,
+                            fontSize = 13.sp,
+                        )
+                        if (state.history.isNotEmpty()) {
+                            Button(
+                                onClick = { onEvent(LoginEvent.ToggleHistory) },
+                                size = ButtonDefaults.Small,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color.Transparent,
+                                    contentColor = AppColors.brandBlue,
+                                ),
+                            ) {
+                                Text(
+                                    text = if (state.showHistory) "收起" else "选择历史记录",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                         }
                     }
-                    if (state.history.isNotEmpty()) {
-                        Spacer(Modifier.height(10.dp))
-                        LoginHistory(state, onEvent)
+                    if (state.showHistory && state.history.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(AppColors.surfaceControl),
+                        ) {
+                            state.history.forEachIndexed { index, item ->
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .spatialHoverEffect()
+                                        .clickable { onEvent(LoginEvent.SelectHistory(index)) }
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            text = item.account,
+                                            color = AppColors.textPrimary,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 14.sp,
+                                        )
+                                        Text(
+                                            text = "${item.domain}  ·  ${
+                                                when {
+                                                    AuthRepositoryImpl.isFnId(item.domain) -> "FN Connect"
+                                                    item.useHttps -> "HTTPS"
+                                                    else -> "HTTP"
+                                                }
+                                            }",
+                                            color = AppColors.textTertiary,
+                                            fontSize = 12.sp,
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onEvent(LoginEvent.DeleteHistory(index)) },
+                                        size = IconButtonDefaults.Small,
+                                        colors = IconButtonDefaults.iconButtonColors(
+                                            Color.Transparent,
+                                            AppColors.textTertiary,
+                                        ),
+                                    ) {
+                                        Glyph(Glyphs.Close, "删除记录", size = 16.dp)
+                                    }
+                                }
+                            }
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .spatialHoverEffect()
+                                    .clickable { onEvent(LoginEvent.ClearHistory) }
+                                    .padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text("清空全部历史", color = AppColors.danger, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            }
+                        }
                     }
                     Spacer(Modifier.height(14.dp))
                     Text(
-                        text = if (showLicense) "返回原创样片" else "免费开源  ·  查看 GPLv3 许可",
-                        modifier = Modifier.spatialHoverEffect().clickable { showLicense = !showLicense },
-                        color = AppColors.brandBlue,
-                        fontSize = 13.sp,
+                        text = stringResource(R.string.client_credit),
+                        color = AppColors.textTertiary,
+                        fontSize = 11.sp,
                     )
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun NativeCredentials(state: LoginUiState, onEvent: (LoginEvent) -> Unit, onSubmit: () -> Unit) {
-    TextField(
-        value = state.username,
-        enabled = !state.loading,
-        onValueChange = { onEvent(LoginEvent.UsernameChanged(it)) },
-        modifier = Modifier.fillMaxWidth(),
-        placeholder = { Text("账号") },
-        singleLine = true,
-        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-        colors = loginFieldColors(),
-    )
-    Spacer(Modifier.height(12.dp))
-    TextField(
-        value = state.password,
-        enabled = !state.loading,
-        onValueChange = { onEvent(LoginEvent.PasswordChanged(it)) },
-        modifier = Modifier.fillMaxWidth(),
-        placeholder = { Text("密码") },
-        singleLine = true,
-        visualTransformation = if (state.showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-        keyboardActions = KeyboardActions(onDone = { onSubmit() }),
-        trailingContent = {
-            IconButton(
-                onClick = { onEvent(LoginEvent.TogglePasswordVisible) },
-                enabled = !state.loading,
-                size = IconButtonDefaults.Small,
-                colors = IconButtonDefaults.iconButtonColors(Color.Transparent, AppColors.textSecondary),
-            ) {
-                Glyph(
-                    symbol = if (state.showPassword) Glyphs.Eye else Glyphs.EyeOff,
-                    contentDescription = if (state.showPassword) "隐藏密码" else "显示密码",
-                    size = 20.dp,
-                )
-            }
-        },
-        colors = loginFieldColors(),
-    )
-    if ("://" !in state.server) {
-        Spacer(Modifier.height(12.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Switch(
-                checked = state.useHttps,
-                enabled = !state.loading,
-                onCheckedChange = { onEvent(LoginEvent.HttpsChanged(it)) },
-            )
-            Spacer(Modifier.width(8.dp))
-            Text("HTTPS 安全连接", color = AppColors.textSecondary, fontSize = 14.sp)
-        }
-    }
-}
-
-@Composable
-private fun LoginHistory(state: LoginUiState, onEvent: (LoginEvent) -> Unit) {
-    Row(
-        Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = "最近登录",
-            color = AppColors.textSecondary,
-            fontSize = 13.sp,
-        )
-        if (state.history.isNotEmpty()) {
-            Button(
-                onClick = { onEvent(LoginEvent.ToggleHistory) },
-                size = ButtonDefaults.Small,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = Color.Transparent,
-                    contentColor = AppColors.brandBlue,
-                ),
-            ) {
-                Text(
-                    text = if (state.showHistory) "收起" else "选择历史记录",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-        }
-    }
-    if (state.showHistory && state.history.isNotEmpty()) {
-        Spacer(Modifier.height(8.dp))
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(AppColors.surfaceControl),
-        ) {
-            state.history.forEachIndexed { index, item ->
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .spatialHoverEffect()
-                        .clickable { onEvent(LoginEvent.SelectHistory(index)) }
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = item.account,
-                            color = AppColors.textPrimary,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 14.sp,
-                        )
-                        Text(
-                            text = "${item.domain}  ·  ${
-                                when {
-                                    ServerAddress.parse(item.domain, item.useHttps)?.fnId != null -> "FN ID 网页登录"
-                                    item.useHttps -> "HTTPS"
-                                    else -> "HTTP"
-                                }
-                            }",
-                            color = AppColors.textTertiary,
-                            fontSize = 12.sp,
-                        )
-                    }
-                    IconButton(
-                        onClick = { onEvent(LoginEvent.DeleteHistory(index)) },
-                        size = IconButtonDefaults.Small,
-                        colors = IconButtonDefaults.iconButtonColors(
-                            Color.Transparent,
-                            AppColors.textTertiary,
-                        ),
-                    ) {
-                        Glyph(Glyphs.Close, "删除记录", size = 16.dp)
-                    }
-                }
-            }
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .spatialHoverEffect()
-                    .clickable { onEvent(LoginEvent.ClearHistory) }
-                    .padding(vertical = 10.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text("清空全部历史", color = AppColors.danger, fontSize = 13.sp, fontWeight = FontWeight.Medium)
             }
         }
     }

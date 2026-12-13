@@ -29,7 +29,6 @@ import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.TextField
-import com.qiaokes.fntv.spatial.platform.AppGraph
 import com.qiaokes.fntv.spatial.ui.common.EmptyState
 import com.qiaokes.fntv.spatial.ui.common.ErrorState
 import com.qiaokes.fntv.spatial.ui.common.Glyph
@@ -43,14 +42,10 @@ import com.qiaokes.fntv.spatial.ui.theme.AppColors
 
 @Composable
 fun SearchRoute(onBack: () -> Unit, onOpenDetail: (String) -> Unit) {
-    val viewModel: SearchViewModel = viewModel(
-        key = "search-${AppGraph.posters?.namespace}",
-        factory = SearchViewModel.Factory,
-    )
+    val viewModel: SearchViewModel = viewModel(factory = SearchViewModel.Factory)
     val state by viewModel.state.collectAsStateWithLifecycle()
     SearchScreen(
         state = state,
-        offline = AppGraph.currentAccount() == null,
         onBack = onBack,
         onQueryChange = { viewModel.dispatch(SearchEvent.QueryChanged(it)) },
         onSubmit = { viewModel.dispatch(SearchEvent.Submit) },
@@ -64,7 +59,6 @@ fun SearchScreen(
     state: SearchUiState,
     onBack: (() -> Unit)? = null,
     embedded: Boolean = false,
-    offline: Boolean = false,
     onQueryChange: (String) -> Unit,
     onSubmit: () -> Unit,
     onClear: () -> Unit,
@@ -89,7 +83,7 @@ fun SearchScreen(
                 value = state.query,
                 onValueChange = onQueryChange,
                 modifier = Modifier.weight(1f),
-                placeholder = { Text(if (offline) "搜索样片名称、格式或文件名" else "搜索电影、剧集、演员或文件名") },
+                placeholder = { Text("搜索电影、剧集、演员或文件名") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { onSubmit() }),
@@ -120,7 +114,7 @@ fun SearchScreen(
             state.error.isNotBlank() -> ErrorState(state.error, onRetry = onSubmit)
             state.searched && state.results.isEmpty() -> EmptyState(
                 "没有找到相关内容",
-                if (offline) "试试「星环」「暮色」或「VR」。" else "换一个关键词，或确认飞牛影视已完成媒体识别。",
+                "换一个关键词，或确认飞牛影视已完成媒体识别。",
             )
             state.results.isNotEmpty() -> {
                 Text(
@@ -151,7 +145,6 @@ fun SearchScreen(
                     }
                 }
             }
-            offline -> EmptyState("搜索原创样片", "输入「星环」查找《星环漫游》，或输入「VR」查看两部全景短片。")
             else -> EmptyState("在私有影库中搜索", "输入标题、演员或文件名后点击搜索或按回车。")
         }
     }

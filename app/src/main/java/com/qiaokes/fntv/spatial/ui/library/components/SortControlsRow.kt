@@ -25,19 +25,16 @@ internal fun SortControlsRow(
     onSort: (String) -> Unit,
     onToggleOrder: () -> Unit,
     onRefresh: () -> Unit,
-    offline: Boolean = false,
 ) {
     Row(
         modifier = Modifier.horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        SortChip(if (offline) "默认顺序" else "添加日期", sortColumn == "create_time") { onSort("create_time") }
+        SortChip("添加日期", sortColumn == "create_time") { onSort("create_time") }
         SortChip("标题", sortColumn == "sort_title") { onSort("sort_title") }
-        if (!offline) {
-            SortChip("评分", sortColumn == "vote_average") { onSort("vote_average") }
-            SortChip("年份", sortColumn == "release_date") { onSort("release_date") }
-        }
+        SortChip("评分", sortColumn == "vote_average") { onSort("vote_average") }
+        SortChip("年份", sortColumn == "release_date") { onSort("release_date") }
         GlyphAction(
             symbol = if (sortType == "DESC") Glyphs.SortDesc else Glyphs.SortAsc,
             label = if (sortType == "DESC") "降序" else "升序",

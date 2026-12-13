@@ -35,7 +35,6 @@ import com.pico.spatial.ui.foundation.vibrant.withVibrant
 import com.pico.spatial.ui.graphics.Vibrant
 import com.qiaokes.fntv.spatial.domain.model.MediaItem
 import com.qiaokes.fntv.spatial.domain.model.MediaType
-import com.qiaokes.fntv.spatial.platform.AppGraph
 import com.qiaokes.fntv.spatial.ui.common.EmptyState
 import com.qiaokes.fntv.spatial.ui.common.ErrorState
 import com.qiaokes.fntv.spatial.ui.common.LoadingState
@@ -56,7 +55,7 @@ fun LibraryRoute(
     onOpenLibrary: (String, String, String) -> Unit,
 ) {
     val viewModel: LibraryViewModel = viewModel(
-        key = "library-${AppGraph.posters?.namespace}-$guid",
+        key = "library-$guid",
         factory = LibraryViewModel.factory(guid, title, ancestorGuid, isFolder),
     )
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -114,7 +113,7 @@ fun LibraryScreen(
                     fontSize = 14.sp,
                     modifier = Modifier.weight(1f),
                 )
-                SortControlsRow(state.sortColumn, state.sortType, onSort, onToggleOrder, onRefresh, state.guid.startsWith("demo:"))
+                SortControlsRow(state.sortColumn, state.sortType, onSort, onToggleOrder, onRefresh)
             }
         } else {
             ScreenTitle(
@@ -122,15 +121,13 @@ fun LibraryScreen(
                 subtitle = if (state.total > 0) "共 ${state.total} 项 · 第 ${state.page}/${state.pageCount} 页" else "",
                 onBack = onBack,
             ) {
-                SortControlsRow(state.sortColumn, state.sortType, onSort, onToggleOrder, onRefresh, state.guid.startsWith("demo:"))
+                SortControlsRow(state.sortColumn, state.sortType, onSort, onToggleOrder, onRefresh)
             }
         }
 
         when {
             state.loading -> LoadingState()
             state.error.isNotBlank() -> ErrorState(state.error, onRetry = onRefresh)
-            state.items.isEmpty() && state.guid == "demo:favorites" ->
-                EmptyState("还没有收藏的样片", "打开样片详情，点「收藏」即可添加。")
             state.items.isEmpty() -> EmptyState("这里还没有内容", "请在飞牛影视网页端扫描或添加媒体。")
             else -> {
                 LazyVerticalGrid(

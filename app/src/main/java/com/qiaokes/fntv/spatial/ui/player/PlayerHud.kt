@@ -518,6 +518,7 @@ private fun Settings(state: PlayerUiState, controller: PlayerController) {
 @Composable
 private fun AiQualityPanel(state: PlayerUiState, controller: PlayerController) {
     val tel by controller.depthTelemetry.collectAsStateWithLifecycle()
+    val srTel by controller.srTelemetry.collectAsStateWithLifecycle()
     Column(
         Modifier
             .fillMaxSize()
@@ -562,14 +563,39 @@ private fun AiQualityPanel(state: PlayerUiState, controller: PlayerController) {
                 }
             }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                DepthModel.entries.filterNot { it == DepthModel.DA3_SMALL }.forEach { model ->
+                DepthModel.entries.forEach { model ->
                     HudChip(label = model.label, selected = state.depthModel == model) {
                         controller.setDepthModel(model)
                     }
                 }
             }
         }
-        Text("未配置 4K 超分资源。", color = AppColors.textTertiary, fontSize = 12.sp)
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("AI 4K 超分", color = AppColors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (state.superResolutionMode.isEnabled) {
+                        "${srTel.accelerator.modelLabel} · GPU"
+                    } else {
+                        "全分辨率 GPU 神经网络 4K 超分"
+                    },
+                    color = if (state.superResolutionMode.isEnabled) AppColors.brandBlue else AppColors.textTertiary,
+                    fontSize = 12.sp,
+                )
+            }
+            Switch(
+                checked = state.superResolutionMode.isEnabled,
+                onCheckedChange = { enabled ->
+                    controller.setSuperResolutionMode(
+                        if (enabled) SuperResolutionMode.SMART else SuperResolutionMode.OFF,
+                    )
+                },
+            )
+        }
     }
 }
 

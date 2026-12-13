@@ -11,8 +11,6 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import okhttp3.Call
-import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -21,16 +19,19 @@ import java.io.InputStream
 import java.io.InterruptedIOException
 import kotlin.math.min
 
-/** Media3 byte-range streaming with a strict origin boundary for authenticated requests. */
+/**
+ * Direct Media3 [DataSource] powered by OkHttp with HTTP/1.1 Keep-Alive and
+ * HTTP/2 connection pooling. Streams directly from the NAS `/media/range` or
+ * cloud direct link with zero loopback proxy hop, zero `Connection: close`,
+ * safe cross-origin Authorization stripping on redirects, instant `call.cancel()`
+ * on seek, and automatic fallback to [fallback] when a cloud link fails.
+ */
 @OptIn(UnstableApi::class)
 internal class FntvOkHttpDataSource(
-    client: OkHttpClient,
+    private val client: OkHttpClient,
     private val primary: StreamTarget,
     private val fallback: StreamTarget?,
 ) : BaseDataSource(/* isNetwork = */ true) {
-    private val mediaClient = if (client.followRedirects || client.followSslRedirects) {
-        client.newBuilder().followRedirects(false).followSslRedirects(false).build()
-    } else client
 
     class Factory(
         private val client: OkHttpClient,
@@ -51,25 +52,20 @@ internal class FntvOkHttpDataSource(
 
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
-        fun invalidTarget(): Nothing = throw HttpDataSource.HttpDataSourceException(
-            "Invalid playback origin",
-            dataSpec,
-            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
-            HttpDataSource.HttpDataSourceException.TYPE_OPEN,
-        )
-        val origin = primary.url.toHttpUrlOrNull() ?: invalidTarget()
-        val requestedUrl = dataSpec.uri.toString().toHttpUrlOrNull() ?: invalidTarget()
-        val isPrimaryStream = requestedUrl == origin
-        val safeFallback = fallback?.takeIf { it.url.toHttpUrlOrNull()?.let(origin::acceptsPlaybackUrl) == true }
-        var attemptTarget = primary
+        val requestedUrl = dataSpec.uri.toString()
+        val isPrimaryStream = requestedUrl == primary.url
+        var attemptTarget = if (isPrimaryStream) {
+            primary
+        } else {
+            primary.copy(url = requestedUrl)
+        }
         var attemptedFallback = false
         var redirects = 0
-        var url: HttpUrl = requestedUrl
+        var url = attemptTarget.url
 
         val rangeHeader = buildRangeHeader(dataSpec.position, dataSpec.length)
 
         while (true) {
-            if (!origin.acceptsPlaybackUrl(url)) invalidTarget()
             val requestBuilder = Request.Builder()
                 .url(url)
                 .header("Accept-Encoding", "identity")
@@ -84,19 +80,19 @@ internal class FntvOkHttpDataSource(
                 else -> requestBuilder.get()
             }
 
-            val call = mediaClient.newCall(requestBuilder.build())
+            val call = client.newCall(requestBuilder.build())
             activeCall = call
             val response = try {
                 call.execute()
             } catch (error: IOException) {
                 activeCall = null
-                if (isPrimaryStream && !attemptedFallback && safeFallback != null &&
+                if (isPrimaryStream && !attemptedFallback && fallback != null &&
                     error !is InterruptedIOException
                 ) {
-                    Log.w(TAG, "Direct stream unavailable, trying same-origin fallback")
+                    Log.w(TAG, "Direct stream open failed, trying fallback: ${error.message}")
                     attemptedFallback = true
-                    attemptTarget = safeFallback
-                    url = safeFallback.url.toHttpUrlOrNull() ?: invalidTarget()
+                    attemptTarget = fallback
+                    url = attemptTarget.url
                     redirects = 0
                     continue
                 }
@@ -121,23 +117,34 @@ internal class FntvOkHttpDataSource(
                         HttpDataSource.HttpDataSourceException.TYPE_OPEN,
                     )
                 }
-                val nextUrl = requestUrl.resolve(location) ?: invalidTarget()
+                val nextUrl = requestUrl.resolve(location)
+                    ?: throw HttpDataSource.HttpDataSourceException(
+                        "Invalid redirect Location: $location",
+                        dataSpec,
+                        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                        HttpDataSource.HttpDataSourceException.TYPE_OPEN,
+                    )
+                if (nextUrl.host != requestUrl.host) {
+                    attemptTarget = attemptTarget.copy(
+                        headers = attemptTarget.headers.filterKeys { !it.equals("Authorization", true) },
+                    )
+                }
                 redirects++
-                url = nextUrl
+                url = nextUrl.toString()
                 continue
             }
 
             if (isPrimaryStream &&
-                (code == 404 || code == 410) &&
+                (code == 403 || code == 404 || code == 410) &&
                 !attemptedFallback &&
-                safeFallback != null
+                fallback != null
             ) {
                 Log.w(TAG, "Direct stream returned HTTP $code, trying fallback")
                 response.close()
                 activeCall = null
                 attemptedFallback = true
-                attemptTarget = safeFallback
-                url = safeFallback.url.toHttpUrlOrNull() ?: invalidTarget()
+                attemptTarget = fallback
+                url = attemptTarget.url
                 redirects = 0
                 continue
             }

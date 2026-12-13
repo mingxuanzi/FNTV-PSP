@@ -87,16 +87,16 @@ class CinemaSurfaceSizeTest {
             AnimeContentClassifier.isLikelyAnime(
                 ancestorName = "电视剧",
                 ancestorCategory = "TV",
-                title = "远星",
-                fileName = "Space.S01E01.1080p.mkv",
+                title = "示例剧集 A",
+                fileName = "Sample.Drama.S01E01.720p.BluRay.x264.mkv",
             ),
         )
         assertFalse(
             AnimeContentClassifier.isLikelyAnime(
                 ancestorName = "电视剧",
                 ancestorCategory = "TV",
-                title = "轨道日记",
-                fileName = "Space.S01E01.1080p.mkv",
+                title = "示例剧集 B",
+                fileName = "Sample.Show.2023.S02E06.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265.mkv",
             ),
         )
     }

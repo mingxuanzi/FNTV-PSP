@@ -20,6 +20,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pico.spatial.ui.platform.containers.LocalWindowContainerParamsUpdater
 import com.pico.spatial.ui.platform.containers.WindowContainerParamsUpdater
@@ -45,6 +46,10 @@ private data class WindowPlaybackMode(
 @Composable
 internal fun MainWindow(windowBounds: (Dp, Dp) -> Modifier) {
     val context = LocalActivity.current ?: LocalContext.current
+    val intent = LocalActivity.current?.intent
+    val framingWidth = if (AppGraph.debugBuild) {
+        intent?.getIntExtra("debug_framing_width", 0)?.takeIf { it in 792..1584 }?.dp
+    } else null
     val density = LocalDensity.current
     val paramsUpdater = LocalWindowContainerParamsUpdater.current
 
@@ -57,7 +62,10 @@ internal fun MainWindow(windowBounds: (Dp, Dp) -> Modifier) {
                 WindowPlaybackMode(
                     flatPlayback = flatPlayback,
                     targetSize = if (flatPlayback) {
-                        resolvePlaybackWindowSize(state.eyeAspect())
+                        val size = resolvePlaybackWindowSize(state.eyeAspect())
+                        if (framingWidth != null && framingWidth < size.width) {
+                            DpSize(framingWidth, size.height * (framingWidth / size.width))
+                        } else size
                     } else {
                         null
                     },
@@ -68,6 +76,18 @@ internal fun MainWindow(windowBounds: (Dp, Dp) -> Modifier) {
     val mode by modeFlow.collectAsStateWithLifecycle(initialValue = WindowPlaybackMode())
     var lastBrowseSizePx by remember { mutableStateOf<IntSize?>(null) }
     var wasFlatPlayback by remember { mutableStateOf(false) }
+    // A recording can request the same uniformly scaled window as a manual resize.
+    LaunchedEffect(framingWidth) {
+        if (framingWidth == null) return@LaunchedEffect
+        delay(500)
+        if (mode.flatPlayback) return@LaunchedEffect
+        val target = resolveBrowseWindowSize(framingWidth)
+        with(density) {
+            SpatialContainerUtils.resizeCurrentWindowContainer(
+                context, target.width.roundToPx(), target.height.roundToPx()
+            )
+        }
+    }
 
     // The shell still owns the material and floor shadow in both modes.
     LaunchedEffect(paramsUpdater) {

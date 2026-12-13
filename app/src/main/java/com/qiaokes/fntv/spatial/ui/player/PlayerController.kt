@@ -194,9 +194,8 @@ class PlayerController(
         showVideoDetails = configStore.getShowVideoDetails(),
         dolbyVision = configStore.getDolbyVision(),
         stereo3DLevel = Stereo3DLevel.OFF,
-        depthModel = DepthModel.fromStored(configStore.getDepthModel())
-            .takeUnless { it == DepthModel.DA3_SMALL } ?: DepthModel.DEFAULT,
-        superResolutionMode = SuperResolutionMode.OFF,
+        depthModel = DepthModel.fromStored(configStore.getDepthModel()),
+        superResolutionMode = SuperResolutionMode.fromStored(configStore.getSuperResolutionMode()),
     )
 
     private val _state = MutableStateFlow(buildPersistedState())
@@ -833,7 +832,6 @@ class PlayerController(
     }
 
     fun setDepthModel(model: DepthModel) {
-        if (model == DepthModel.DA3_SMALL) return
         val current = _state.value
         if (model == current.depthModel) return
         configStore.setDepthModel(model.name)
@@ -851,8 +849,6 @@ class PlayerController(
      * the live video stream with left-to-right wipe feedback.
      */
     fun setSuperResolutionMode(mode: SuperResolutionMode, animateWipe: Boolean = true) {
-        // External upscaling shaders are absent from this distribution.
-        if (mode != SuperResolutionMode.OFF) return
         configStore.setSuperResolutionMode(mode.name)
         if (_state.value.superResolutionMode == mode) return
         _state.value = _state.value.copy(superResolutionMode = mode)

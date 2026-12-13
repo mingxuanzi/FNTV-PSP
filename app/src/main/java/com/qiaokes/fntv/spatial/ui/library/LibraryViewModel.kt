@@ -3,8 +3,7 @@ package com.qiaokes.fntv.spatial.ui.library
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.qiaokes.fntv.spatial.data.repository.BrowseRepository
-import com.qiaokes.fntv.spatial.data.repository.DemoCatalog
+import com.qiaokes.fntv.spatial.data.repository.MediaRepository
 import com.qiaokes.fntv.spatial.platform.AppGraph
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -12,12 +11,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class LibraryViewModel(
-    private val repository: BrowseRepository,
+    private val repository: MediaRepository,
     private val guid: String,
     private val title: String,
     private val ancestorGuid: String = "",
@@ -30,11 +28,7 @@ class LibraryViewModel(
     private var loadJob: Job? = null
 
     init {
-        if (repository is DemoCatalog) {
-            viewModelScope.launch { repository.changes.collect { load(1) } }
-        } else {
-            load(1)
-        }
+        load(1)
     }
 
     fun dispatch(event: LibraryEvent) {
@@ -109,7 +103,7 @@ class LibraryViewModel(
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 return LibraryViewModel(
-                    AppGraph.browseRepository,
+                    AppGraph.mediaRepository,
                     guid,
                     title,
                     ancestorGuid,

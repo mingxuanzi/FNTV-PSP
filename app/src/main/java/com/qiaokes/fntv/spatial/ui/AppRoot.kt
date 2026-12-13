@@ -37,8 +37,11 @@ import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
 import com.pico.spatial.ui.platform.containers.OpenStageResult
 import com.pico.spatial.ui.platform.containers.StageStyle
+import com.qiaokes.fntv.spatial.platform.AppGraph
+import com.qiaokes.fntv.spatial.platform.FnIdLoginActivity
 import com.qiaokes.fntv.spatial.ui.common.AppBackdrop
 import com.qiaokes.fntv.spatial.ui.common.BrandMark
+import com.qiaokes.fntv.spatial.ui.demo.DemoShelf
 import com.qiaokes.fntv.spatial.ui.home.HomeTab
 import com.qiaokes.fntv.spatial.ui.login.LoginRoute
 import com.qiaokes.fntv.spatial.ui.player.PLAYER_STAGE_ID
@@ -51,6 +54,16 @@ import kotlinx.coroutines.launch
 
 @Composable
 fun AppRoot() {
+    val activity = LocalActivity.current
+    val debugIntent = activity?.intent
+    if (AppGraph.debugBuild && debugIntent?.getBooleanExtra("debug_login_preview", false) == true) {
+        AppBackdrop { LoginRoute(preview = true) }
+        return
+    }
+    // The request survives a failed restore, even though no catalog is enabled without an account.
+    val demoRequested = remember {
+        AppGraph.debugBuild && debugIntent?.getBooleanExtra("debug_demo_library", false) == true
+    }
     val model: AppViewModel = viewModel(factory = AppViewModel.Factory)
     val account by model.account.collectAsStateWithLifecycle()
     val playerShell by model.playback.collectAsStateWithLifecycle(initialValue = AppUiState())
@@ -64,7 +77,6 @@ fun AppRoot() {
     val scope = rememberCoroutineScope()
     val navigator = LocalSpatialNavigator.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val activity = LocalActivity.current
     val backStack = remember { mutableStateListOf<AppScreen>(AppScreen.Home) }
     val current = backStack.lastOrNull() ?: AppScreen.Home
     var homeTab by rememberSaveable { mutableStateOf(HomeTab.RECOMMENDED) }
@@ -79,17 +91,24 @@ fun AppRoot() {
     }
 
     LaunchedEffect(Unit) {
-        model.restore()
+        if (demoRequested) AppGraph.enableDemoLibrary()
+        model.restoreAccount(debugIntent) { fnId, username, password, accessCode ->
+            activity?.let { host ->
+                host.startActivity(FnIdLoginActivity.intent(host, fnId, username, password, accessCode))
+            }
+        }
         restoring = false
     }
 
-    LaunchedEffect(account, browsingDemos) {
-        if (account != null) browsingDemos = false
-        backStack.clear()
-        backStack.add(AppScreen.Home)
-        homeTab = HomeTab.RECOMMENDED
-        homeLibraryGuid = ""
-        playerRequested = false
+    LaunchedEffect(account) {
+        if (account == null) {
+            backStack.clear()
+            backStack.add(AppScreen.Home)
+            homeTab = HomeTab.RECOMMENDED
+            homeLibraryGuid = ""
+            browsingDemos = false
+            playerRequested = false
+        }
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -236,7 +255,7 @@ fun AppRoot() {
     var debugPlayHandled by remember { mutableStateOf(false) }
     LaunchedEffect(account, restoring) {
         if (debugPlayHandled || restoring) return@LaunchedEffect
-        model.handleDebugPlayback(activity?.intent, account) { guid, start, subtitle ->
+        model.handleDebugPlayback(debugIntent, account) { guid, start, subtitle ->
             debugPlayHandled = true
             openPlayer(guid, start, subtitle)
         }
@@ -245,6 +264,7 @@ fun AppRoot() {
     Box(Modifier.fillMaxSize()) {
         when {
             restoring -> SplashScreen()
+            account == null -> AppBackdrop { LoginRoute(preview = demoRequested) }
             playerRequested && !stageOpen && !(playerShell.hasPlan && playerShell.shouldUseStage) ->
                 PlayerWindowScreen(onExit = ::closePlayer)
             playerRequested -> Box(
@@ -252,7 +272,12 @@ fun AppRoot() {
                     .fillMaxSize()
                     .background(Color.Black),
             )
-            account == null && !browsingDemos -> AppBackdrop { LoginRoute(onBrowseDemos = { browsingDemos = true }) }
+            AppGraph.debugBuild && browsingDemos -> AppBackdrop {
+                DemoShelf(
+                    onExit = { browsingDemos = false },
+                    onPlay = { openPlayer(it, startPositionSec = 0) },
+                )
+            }
             else -> AppBackdrop {
                 BrowseContent(
                     current = current,
@@ -263,10 +288,8 @@ fun AppRoot() {
                     push = ::push,
                     pop = ::pop,
                     openPlayer = { guid, start -> openPlayer(guid, start) },
-                    onLogout = {
-                        model.player.stop()
-                        browsingDemos = false
-                    },
+                    onBrowseDemos = if (AppGraph.debugBuild && !AppGraph.demoLibraryEnabled) ({ browsingDemos = true }) else null,
+                    onLogout = { model.player.stop() },
                 )
             }
         }

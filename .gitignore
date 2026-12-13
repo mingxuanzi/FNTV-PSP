@@ -1,21 +1,90 @@
-/.gradle/
-/.kotlin/
-/.idea/
-/.vibelab/
-/assets/
+# Gradle files
+.gradle/
 build/
+
+# Local configuration file (sdk path, etc)
 local.properties
-*.iml
-*.apk
-*.aab
+
+# Log/OS Files
 *.log
+.DS_Store
+
+# Android Studio generated files and folders
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+output.json
+
+# IntelliJ
+*.iml
+.idea/
+misc.xml
+deploymentTargetDropDown.xml
+render.experimental.xml
+
+# Keystore files
 *.jks
 *.keystore
+
+# Google Services (e.g. APIs or Firebase)
+google-services.json
+
+# Android Profiling
+*.hprof
+
+# Local publishing assets, VibeLab local state, and dev artifacts
+/assets/
+/.vibelab/
+/performance-check/
+/发布素材/
+/.scratch/
+/.kotlin/
 *.p12
 *.pem
 *.key
-*.env
+.env
 .env.*
-__pycache__/
+
+# >>> pico-cli managed: do not edit >>>
+/.agents/skills/pico-spatial-app-designer/
+/.agents/skills/porting-android-app/
+/.agents/skills/scene-inspector/
+/.agents/skills/spatial-accessibility/
+/.agents/skills/spatial-app-dev-workflow/
+/.agents/skills/spatial-app-onboarding/
+/.agents/skills/spatial-app-performance-analysis/
+/.agents/skills/spatial-app-performance-workflow/
+/.agents/skills/spatial-bundle-scene-reader/
+/.agents/skills/spatial-design-to-app/
+/.agents/skills/spatial-editor/
+/.agents/skills/spatial-quality-review/
+/.agents/skills/spatial-sdk-guideline/
+/.agents/skills/spatial-sdk-scene-builder/
+/.agents/skills/spatial-sdk-update/
+/.agents/skills/spatialml-debugging/
+/.agents/skills/spatialml/
+/.agents/skills/threejs-to-spatial/
+/.opencode/skills/pico-spatial-app-designer/
+/.opencode/skills/porting-android-app/
+/.opencode/skills/scene-inspector/
+/.opencode/skills/spatial-accessibility/
+/.opencode/skills/spatial-app-dev-workflow/
+/.opencode/skills/spatial-app-onboarding/
+/.opencode/skills/spatial-app-performance-analysis/
+/.opencode/skills/spatial-app-performance-workflow/
+/.opencode/skills/spatial-bundle-scene-reader/
+/.opencode/skills/spatial-design-to-app/
+/.opencode/skills/spatial-editor/
+/.opencode/skills/spatial-quality-review/
+/.opencode/skills/spatial-sdk-guideline/
+/.opencode/skills/spatial-sdk-scene-builder/
+/.opencode/skills/spatial-sdk-update/
+/.opencode/skills/spatialml-debugging/
+/.opencode/skills/spatialml/
+/.opencode/skills/threejs-to-spatial/
+/PICO-SPATIAL-AGENTIC-TOOLS.AGENTS.md
 /.pico-env.json
-.vibelab/
+/.pico/
+/.pico-setup-resources.*.tmp/
+# <<< pico-cli managed <<<

@@ -39,6 +39,7 @@ import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import com.pico.spatial.ui.foundation.vibrant.Vibrant
 import com.pico.spatial.ui.foundation.vibrant.withVibrant
 import com.pico.spatial.ui.graphics.Vibrant
+import com.qiaokes.fntv.spatial.platform.AppGraph
 import com.qiaokes.fntv.spatial.ui.common.BrandMark
 import com.qiaokes.fntv.spatial.ui.common.Glyph
 import com.qiaokes.fntv.spatial.ui.common.GlyphAction
@@ -56,6 +57,7 @@ internal fun HomeHeader(
     onTabSelected: (HomeTab) -> Unit,
     refreshing: Boolean,
     account: HomeAccount,
+    onBrowseDemos: (() -> Unit)?,
     onRefresh: () -> Unit,
     onLogout: () -> Unit,
 ) {
@@ -96,15 +98,22 @@ internal fun HomeHeader(
                 Text("刷新中…", color = AppColors.brandBlue, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                 Spacer(Modifier.width(4.dp))
             }
-            GlyphAction(Glyphs.Refresh, "刷新", onRefresh, size = 21)
-            if (account.offline) {
-                Text("离线样片", color = AppColors.textSecondary, fontSize = 14.sp)
-                Button(onClick = onLogout, size = ButtonDefaults.Regular) {
-                    Text("返回登录", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            if (onBrowseDemos != null) {
+                Button(
+                    onClick = onBrowseDemos,
+                    size = ButtonDefaults.Regular,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AppColors.brandBlue.copy(alpha = 0.12f),
+                        contentColor = AppColors.brandBlue,
+                    ),
+                ) {
+                    Glyph(Glyphs.Play, size = 18.dp)
+                    Spacer(Modifier.width(6.dp))
+                    Text("原创样片", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 }
-            } else {
-                AccountMenu(account, onLogout)
             }
+            GlyphAction(Glyphs.Refresh, "刷新", onRefresh, size = 21)
+            if (!AppGraph.demoLibraryEnabled) AccountMenu(account, onLogout)
         }
     }
 }

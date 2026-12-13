@@ -90,7 +90,7 @@ class VideoFormatResolverTest {
 
     @Test
     fun detectsVr180ProjectionsFromFileName() {
-        assertEquals(VrProjectionType.ERP, VideoFormatResolver.resolveVrProjection("Orbit_LR_180.mp4"))
+        assertEquals(VrProjectionType.ERP, VideoFormatResolver.resolveVrProjection("SAMPLE-001_LR_180.mp4"))
         assertEquals(VrProjectionType.FISHEYE_200, VideoFormatResolver.resolveVrProjection("demo_8k_MKX200_LR.mp4"))
         assertEquals(VrProjectionType.FISHEYE_190, VideoFormatResolver.resolveVrProjection("clip_FISHEYE190_SBS.mp4"))
         assertEquals(VrProjectionType.FISHEYE_180, VideoFormatResolver.resolveVrProjection("canon_RF52_180_LR.mp4"))

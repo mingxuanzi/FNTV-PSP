@@ -1,12 +1,10 @@
 package com.qiaokes.fntv.spatial.data.remote
 
+import android.util.Base64
 import android.util.Log
 import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
-import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.BufferedOutputStream
@@ -21,22 +19,22 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-/** A media request may only carry login headers to the originally selected server. */
-internal fun HttpUrl.acceptsPlaybackUrl(candidate: HttpUrl): Boolean =
-    sameOrigin(candidate) && candidate.username.isEmpty() && candidate.password.isEmpty() &&
-        candidate.queryParameterNames.none { it.lowercase() in CREDENTIAL_PARAMS }
-
-private val CREDENTIAL_PARAMS = setOf(
-    "api_key", "apikey", "access_token", "token", "x-emby-token", "x-mediabrowser-token", "authorization",
-)
-
-/** Relays byte ranges for players that cannot attach HTTP headers. No upstream URL is exposed locally. */
+/**
+ * A tiny loopback HTTP proxy.
+ *
+ * The Spatial SDK video player accepts a URL but cannot attach the
+ * Authorization/Cookie headers required by fnOS media endpoints. This proxy
+ * keeps those credentials on-device and relays Range requests to either the
+ * NAS `/media/range` endpoint or a cloud direct link. It also rewrites HLS
+ * playlists from the server-side compatibility transcode so every segment is
+ * fetched through the same authenticated loopback session.
+ */
 class LocalPlaybackProxy(private val http: FntvHttp) {
     private val sessions = ConcurrentHashMap<String, ProxySession>()
     private val pool = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "fntv-playback-proxy").apply { isDaemon = true }
     }
-    private val relayClient = http.client.newBuilder()
+    private val relayClient = http.client(trustAll = true).newBuilder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
@@ -87,7 +85,7 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
                         try {
                             handle(client)
                         } catch (error: Throwable) {
-                            Log.w(TAG, "Playback connection closed (${error.javaClass.simpleName})")
+                            Log.w(TAG, "client handler failed", error)
                             runCatching { client.close() }
                         }
                     }
@@ -101,12 +99,9 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
     }
 
     fun register(target: StreamTarget, fallback: StreamTarget? = null): String {
-        val origin = target.url.toHttpUrl()
-        require(origin.acceptsPlaybackUrl(origin)) { "无效的播放地址。" }
-        val safeFallback = fallback?.takeIf { it.url.toHttpUrlOrNull()?.let(origin::acceptsPlaybackUrl) == true }
         val port = start()
         val token = UUID.randomUUID().toString().replace("-", "")
-        sessions[token] = ProxySession(token, origin, target, safeFallback)
+        sessions[token] = ProxySession(token, target, fallback)
         return "http://127.0.0.1:$port/play/$token"
     }
 
@@ -154,31 +149,42 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
                 writeSimple(socket, 405, "Method Not Allowed", "Only GET/HEAD are supported")
                 return
             }
-            val route = path.substringBefore('?').removePrefix("/play/")
-            val token = route.substringBefore('/')
-            val subPath = route.substringAfter('/', "")
+            val token = path.substringAfter("/play/", "").substringBefore('/').substringBefore('?')
+            val subPath = path.substringAfter("/play/", "").substringAfter('/', "").substringBefore('?')
             val session = sessions[token]
             if (session == null) {
                 writeSimple(socket, 404, "Not Found", "Playback session expired")
                 return
             }
             val subResource = subPath.isNotBlank()
-            val resource = if (subResource) session.resources[subPath] else session.origin
-            if (resource == null) {
-                writeSimple(socket, 404, "Not Found", "Unknown media resource")
-                return
+            val requestTarget = if (subResource) {
+                val segmentUrl = when {
+                    subPath.startsWith("abs/") -> runCatching {
+                        String(
+                            Base64.decode(
+                                subPath.removePrefix("abs/"),
+                                Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
+                            ),
+                            Charsets.UTF_8,
+                        )
+                    }.getOrDefault("")
+                    else -> resolveUrl(session.primary.url, subPath)
+                }
+                if (segmentUrl.isBlank()) {
+                    writeSimple(socket, 404, "Not Found", "Invalid HLS resource")
+                    return
+                }
+                session.primary.copy(url = segmentUrl)
+            } else {
+                session.primary
             }
 
             val output = BufferedOutputStream(socket.getOutputStream(), 256 * 1024)
-            var attemptTarget = session.primary
+            var attemptTarget = requestTarget
             var attemptedFallback = false
             var redirects = 0
-            var url: HttpUrl = resource
+            var url = attemptTarget.url
             while (true) {
-                if (!session.origin.acceptsPlaybackUrl(url)) {
-                    writeSimple(socket, 502, "Bad Gateway", "Media origin not allowed")
-                    return
-                }
                 val requestBuilder = Request.Builder()
                     .url(url)
                     .get()
@@ -194,11 +200,11 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
                 val response = try {
                     call.execute()
                 } catch (error: Throwable) {
-                    Log.w(TAG, "Relay request failed (${error.javaClass.simpleName})")
+                    Log.w(TAG, "relay failed: $url", error)
                     if (!subResource && !attemptedFallback && session.fallback != null) {
                         attemptedFallback = true
-                        attemptTarget = session.fallback
-                        url = attemptTarget.url.toHttpUrl()
+                        attemptTarget = session.fallback!!
+                        url = attemptTarget.url
                         continue
                     }
                     writeSimple(socket, 502, "Bad Gateway", "Cannot reach media source")
@@ -215,22 +221,31 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
                         }
                         redirects++
                         val nextUrl = result.request.url.resolve(location)
-                        if (nextUrl == null || !session.origin.acceptsPlaybackUrl(nextUrl)) {
+                        if (nextUrl == null) {
                             writeSimple(socket, 502, "Bad Gateway", "Invalid media redirect")
                             return
                         }
-                        url = nextUrl
+                        // Never forward the NAS Authorization header to a
+                        // different origin (cloud storage redirects).
+                        if (nextUrl.host != result.request.url.host) {
+                            attemptTarget = attemptTarget.copy(
+                                headers = attemptTarget.headers.filterKeys {
+                                    !it.equals("Authorization", true)
+                                },
+                            )
+                        }
+                        url = nextUrl.toString()
                         return@use
                     }
 
                     if (!subResource &&
-                        (result.code == 404 || result.code == 410) &&
+                        (result.code == 403 || result.code == 404 || result.code == 410) &&
                         !attemptedFallback &&
                         session.fallback != null
                     ) {
                         attemptedFallback = true
-                        attemptTarget = session.fallback
-                        url = attemptTarget.url.toHttpUrl()
+                        attemptTarget = session.fallback!!
+                        url = attemptTarget.url
                         return@use
                     }
 
@@ -241,11 +256,11 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
                     val etag = result.header("ETag")
                     val lastModified = result.header("Last-Modified")
                     val isPlaylist = contentType.contains("mpegurl", ignoreCase = true) ||
-                        url.encodedPath.endsWith(".m3u8", ignoreCase = true)
+                        url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
 
                     if (isPlaylist && method != "HEAD") {
                         val text = result.body?.string().orEmpty()
-                        val rewritten = rewritePlaylist(text, session, url)
+                        val rewritten = rewritePlaylist(text, token, url)
                         val bytes = rewritten.toByteArray(Charsets.UTF_8)
                         val headerText = buildString {
                             append("HTTP/1.1 ").append(result.code).append(' ').append(result.message.ifBlank { "OK" }).append("\r\n")
@@ -299,31 +314,77 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
                 }
 
                 if (relayed) break
+
+                // Reaching here means a redirect was set; loop to follow it.
+                if (attemptTarget == session.primary && !attemptedFallback && url == session.primary.url) {
+                    break
+                }
+                if (url == attemptTarget.url) {
+                    // No redirect happened and the response was relayed.
+                    break
+                }
             }
         }
     }
 
-    /** Only URLs actually advertised by a same-origin playlist are registered as subresources. */
-    private fun rewritePlaylist(text: String, session: ProxySession, playlistUrl: HttpUrl): String {
-        val localBase = "http://127.0.0.1:$port/play/${session.token}"
-        fun localUrl(reference: String): String {
-            val resolved = playlistUrl.resolve(reference)
-            if (resolved == null || !session.origin.acceptsPlaybackUrl(resolved)) return "$localBase/blocked"
-            val key = UUID.nameUUIDFromBytes(resolved.toString().toByteArray(Charsets.UTF_8)).toString()
-            session.resources[key] = resolved
-            return "$localBase/$key"
-        }
-        val uriAttribute = Regex("URI=\"([^\"]+)\"", RegexOption.IGNORE_CASE)
+    /**
+     * HLS playlists contain relative segment names such as `00000.ts`. The
+     * SDK player resolves them against the loopback playlist URL, so rewrite
+     * every resource to an absolute loopback URL that carries the original
+     * NAS URL in a URL-safe Base64 path segment.
+     */
+    private fun rewritePlaylist(text: String, token: String, playlistUrl: String): String {
+        val proxyBase = "http://127.0.0.1:$port/play/$token"
+        val base = playlistUrl.substringBefore('?').substringBeforeLast('/')
         return text.lineSequence().joinToString("\n") { line ->
-            val value = line.trim()
+            val trimmed = line.trim()
             when {
-                value.isEmpty() -> line
-                value.startsWith("#") -> uriAttribute.replace(line) { match ->
-                    "URI=\"${localUrl(match.groupValues[1])}\""
-                }
-                else -> localUrl(value)
+                trimmed.isEmpty() -> line
+                trimmed.startsWith("#") -> rewriteTagUris(line, base, proxyBase)
+                else -> proxyUrlFor(trimmed, base, proxyBase)
             }
         }
+    }
+
+    private fun rewriteTagUris(line: String, base: String, proxyBase: String): String {
+        if (!line.contains("URI=\"", ignoreCase = true)) return line
+        return Regex("URI=\"([^\"]+)\"", RegexOption.IGNORE_CASE).replace(line) { match ->
+            val uri = match.groupValues[1]
+            "URI=\"${proxyUrlFor(uri, base, proxyBase)}\""
+        }
+    }
+
+    private fun proxyUrlFor(uri: String, base: String, proxyBase: String): String {
+        val absolute = if (uri.startsWith("http://", true) || uri.startsWith("https://", true)) {
+            uri
+        } else {
+            resolveUrl("$base/", uri)
+        }
+        val encoded = Base64.encodeToString(
+            absolute.toByteArray(Charsets.UTF_8),
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
+        )
+        return "$proxyBase/abs/$encoded"
+    }
+
+    private fun resolveUrl(base: String, relative: String): String {
+        if (relative.startsWith("http://", true) || relative.startsWith("https://", true)) {
+            return relative
+        }
+        // Preserve FN Connect `/<fnId>` path prefix when an HLS playlist uses root-relative `/v/...` URIs.
+        if (relative.startsWith("/v/")) {
+            val uri = runCatching { java.net.URI(base) }.getOrNull()
+            val host = uri?.host.orEmpty()
+            val basePath = uri?.rawPath.orEmpty()
+            val apiIdx = basePath.indexOf("/v/")
+            if (host.endsWith("5ddd.com", ignoreCase = true) && apiIdx > 0) {
+                val prefix = basePath.substring(0, apiIdx).trimEnd('/')
+                val portPart = if (uri != null && uri.port > 0 && uri.port != 80 && uri.port != 443) ":${uri.port}" else ""
+                return "${uri!!.scheme}://$host$portPart$prefix$relative"
+            }
+        }
+        return runCatching { java.net.URI(base).resolve(relative).toString() }
+            .getOrElse { base.substringBeforeLast('/') + "/" + relative }
     }
 
     private fun writeSimple(socket: Socket, code: Int, reason: String, message: String) {
@@ -342,10 +403,8 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
 
     private data class ProxySession(
         val token: String,
-        val origin: HttpUrl,
         val primary: StreamTarget,
         val fallback: StreamTarget?,
-        val resources: ConcurrentHashMap<String, HttpUrl> = ConcurrentHashMap(),
     )
 
     private companion object {

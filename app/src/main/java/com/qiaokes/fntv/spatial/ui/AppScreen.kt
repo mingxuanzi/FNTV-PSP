@@ -20,6 +20,7 @@ internal fun BrowseContent(
     push: (AppScreen) -> Unit,
     pop: () -> Unit,
     openPlayer: (String, Int) -> Unit,
+    onBrowseDemos: (() -> Unit)?,
     onLogout: () -> Unit,
 ) {
     Column(Modifier.fillMaxSize()) {
@@ -42,6 +43,7 @@ internal fun BrowseContent(
                         )
                     },
                     onPlayContinue = { openPlayer(it.guid, it.tsSec) },
+                    onBrowseDemos = onBrowseDemos,
                     onLogout = onLogout,
                 )
                 is AppScreen.Library -> LibraryRoute(

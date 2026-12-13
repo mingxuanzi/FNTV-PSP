@@ -1,3 +1,11 @@
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -40,7 +48,7 @@ android {
     }
     androidResources {
         // Keep Depth Anything 3 ONNX model files uncompressed for fast asset streaming.
-        noCompress += listOf("onnx", "data", "mp4")
+        noCompress += listOf("onnx", "data")
     }
     packaging {
         jniLibs {
@@ -87,7 +95,6 @@ dependencies {
     // In-process FFmpeg audio decoder (E-AC-3 / DDP5.1 Atmos / AC-3 / DTS / TrueHD) for lossless 4K Direct Play
     implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.6.1+1")
     testImplementation(libs.junit)
-    testImplementation("org.json:json:20240303")
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     debugImplementation(libs.androidx.ui.tooling.preview)
@@ -99,5 +106,45 @@ configurations.all {
         exclude("androidx.compose.ui", "ui-graphics")
         exclude("androidx.compose.ui", "ui-text")
         exclude("androidx.compose.foundation", "foundation")
+    }
+}
+
+abstract class AssembleDepthModelWeightsTask : DefaultTask() {
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val partsDir: DirectoryProperty
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun assemble() {
+        val parts = partsDir.get().asFile
+            .listFiles { file -> file.isFile && file.name.startsWith("depth_anything_v3.data.part") }
+            ?.sortedBy { it.name.substringAfter(".part").toInt() }
+            ?: error("Missing depth_anything_v3.data.part* files")
+        require(parts.isNotEmpty()) { "No depth_anything_v3.data.part* files found" }
+        val target = outputDir.get().file("models/depth_anything_v3/depth_anything_v3.data").asFile
+        target.parentFile.mkdirs()
+        target.outputStream().buffered(1024 * 1024).use { out ->
+            parts.forEach { part ->
+                part.inputStream().buffered(1024 * 1024).use { inp ->
+                    inp.copyTo(out)
+                }
+            }
+        }
+    }
+}
+
+androidComponents {
+    onVariants { variant ->
+        val taskName = "assemble${variant.name.replaceFirstChar { it.uppercase() }}DepthModelWeights"
+        val assembleTask = tasks.register<AssembleDepthModelWeightsTask>(taskName) {
+            partsDir.set(layout.projectDirectory.dir("src/main/model-parts/depth_anything_v3"))
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(
+            assembleTask,
+            AssembleDepthModelWeightsTask::outputDir,
+        )
     }
 }

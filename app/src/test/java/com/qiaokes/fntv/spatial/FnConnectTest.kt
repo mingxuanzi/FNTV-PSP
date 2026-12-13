@@ -1,7 +1,9 @@
 package com.qiaokes.fntv.spatial
 
-import com.qiaokes.fntv.spatial.data.remote.ServerAddress
+import com.qiaokes.fntv.spatial.data.remote.FntvApi
+import com.qiaokes.fntv.spatial.data.remote.FntvHttp
 import com.qiaokes.fntv.spatial.data.repository.AuthRepositoryImpl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -22,49 +24,78 @@ class FnConnectTest {
         assertTrue(AuthRepositoryImpl.isFnId("myfnid123"))
         assertTrue(AuthRepositoryImpl.isFnId("https://5ddd.com/myfnid123"))
 
-        assertNull(AuthRepositoryImpl.extractFnId("192.0.2.10:5666"))
+        assertNull(AuthRepositoryImpl.extractFnId("192.168.1.10:5666"))
         assertNull(AuthRepositoryImpl.extractFnId("nas.example.com"))
         assertNull(AuthRepositoryImpl.extractFnId("https://nas.example.com:5667"))
         assertNull(AuthRepositoryImpl.extractFnId("localhost"))
         assertNull(AuthRepositoryImpl.extractFnId("abc"))
-        assertFalse(AuthRepositoryImpl.isFnId("192.0.2.10:5666"))
+        assertFalse(AuthRepositoryImpl.isFnId("192.168.1.10:5666"))
     }
 
     @Test
-    fun ipAndCustomPortOpenNativeLibrary() {
-        assertEquals("http://192.0.2.10:8005", ServerAddress.parse("192.0.2.10")?.nativeBase)
-        assertEquals("http://192.0.2.10:8005", ServerAddress.parse("http://192.0.2.10")?.nativeBase)
-        assertEquals("http://192.0.2.10:5666/v/", ServerAddress.parse("192.0.2.10")?.webUrl)
-        assertEquals("https://nas.example.com:8443", ServerAddress.parse("nas.example.com:8443", true)?.nativeBase)
-        assertEquals("https://nas.example.com/media", ServerAddress.parse("https://nas.example.com/media")?.nativeBase)
-        assertEquals("http://[2001:db8::1]:8005", ServerAddress.parse("2001:db8::1")?.nativeBase)
+    fun resolveFnConnectBaseUrlPreservesRelayPathAndSwitchesToDirectOrigin() {
+        val entry = "https://5ddd.com/myfnid123"
+        assertEquals(
+            "https://5ddd.com/myfnid123",
+            AuthRepositoryImpl.resolveFnConnectBaseUrl("https://5ddd.com/myfnid123/v/home", entry),
+        )
+        assertEquals(
+            "https://my-nas.fnos.net:5667",
+            AuthRepositoryImpl.resolveFnConnectBaseUrl("https://my-nas.fnos.net:5667/v/home", entry),
+        )
+        assertEquals(
+            "http://192.168.1.25:5666",
+            AuthRepositoryImpl.resolveFnConnectBaseUrl("http://192.168.1.25:5666/v/", entry),
+        )
     }
 
     @Test
-    fun fnIdAndWebPortsNeverRequestNativePassword() {
-        listOf("fnid123", "https://5ddd.com/fnid123/").forEach {
-            val address = requireNotNull(ServerAddress.parse(it))
-            assertNull(address.nativeBase)
-            assertEquals("https://5ddd.com/fnid123/v/", address.webUrl)
-        }
-        assertNull(ServerAddress.parse("192.0.2.10:5666")!!.nativeBase)
-        assertEquals("https://nas.example.com:5667/v/", ServerAddress.parse("nas.example.com:5667")?.webUrl)
-        assertNull(ServerAddress.parse("https://nas.example.com/v/")!!.nativeBase)
+    fun applyVerifiedOriginPreservesFnConnectPathSuffix() {
+        assertEquals(
+            "https://5ddd.com/myfnid123",
+            AuthRepositoryImpl.applyVerifiedOriginToFnConnectBaseUrl(
+                "https://5ddd.com/myfnid123",
+                "https://5ddd.com",
+            ),
+        )
+        assertEquals(
+            "https://nas.example.com:8443",
+            AuthRepositoryImpl.applyVerifiedOriginToFnConnectBaseUrl(
+                "https://nas.example.com:8443",
+                "https://nas.example.com:8443",
+            ),
+        )
     }
 
     @Test
-    fun explicitWebPortTakesPrecedenceOverNativeFallback() {
-        val web = requireNotNull(ServerAddress.parse("http://192.0.2.10:8005/v/"))
-        assertNull(web.nativeBase)
-        assertEquals("http://192.0.2.10:8005/v/", web.webUrl)
-        assertEquals("http://192.0.2.10:5666/v/", ServerAddress.parse("192.0.2.10:8005")?.webUrl)
+    fun splitApiBaseAndPathKeepsFnIdPrefixAndExtractsVPath() {
+        val relay = FntvHttp.splitApiBaseAndPath("https://5ddd.com/myfnid123/v/api/v1/login".toHttpUrl())
+        assertEquals("https://5ddd.com/myfnid123" to "/v/api/v1/login", relay)
+
+        val direct = FntvHttp.splitApiBaseAndPath("https://nas.example.com:5667/v/api/v1/sys/config".toHttpUrl())
+        assertEquals("https://nas.example.com:5667" to "/v/api/v1/sys/config", direct)
+
+        val portal = FntvHttp.splitApiBaseAndPath("https://5ddd.com/myfnid123/login".toHttpUrl())
+        assertNull(portal)
     }
 
     @Test
-    fun malformedAddressesAreRejected() {
-        listOf("", "a b", "https://foo@nas.example.com", "file:///file", "nas.example.com:99999",
-            "https://5ddd.com/", "https://nas.example.com?x=1", "nas.example.com:").forEach {
-            assertNull(it, ServerAddress.parse(it))
-        }
+    fun imageHeadersIncludeRelayCookieAndAuthxForFnConnect() {
+        val api = FntvApi(
+            http = FntvHttp(),
+            baseUrl = "https://5ddd.com/myfnid123",
+            token = "tok123",
+            accessCookie = "gate=ok",
+            isFnConnect = true,
+        )
+        assertEquals(
+            "https://5ddd.com/myfnid123/v/api/v1/sys/img/poster.jpg",
+            api.imageUrl("/poster.jpg"),
+        )
+        val headers = api.imageHeaders("/poster.jpg")
+        assertEquals("tok123", headers["Authorization"])
+        assertTrue(headers["Cookie"].orEmpty().contains("mode=relay"))
+        assertTrue(headers["Cookie"].orEmpty().contains("gate=ok"))
+        assertTrue(headers["Authx"].orEmpty().contains("sign="))
     }
 }
