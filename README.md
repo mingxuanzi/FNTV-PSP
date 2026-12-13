@@ -139,7 +139,7 @@ APK：
 
 ```powershell
 pico-cli app install app\build\outputs\apk\debug\app-debug.apk --replace
-pico-cli app launch com.qiaokes.fntv.spatial
+pico-cli app launch com.qiaokes.fntv.spatial.debug
 ```
 
 ### 调试测试入口（仅 Debug）
@@ -151,7 +151,7 @@ Debug 构建的 `LaunchActivity` 支持以下 intent extras，用于头显 / 模
 - `debug_play_guid`：登录后直接打开指定媒体
 
 ```powershell
-adb shell am start -n com.qiaokes.fntv.spatial/.platform.LaunchActivity `
+adb shell am start -n com.qiaokes.fntv.spatial.debug/com.qiaokes.fntv.spatial.platform.LaunchActivity `
   --es debug_server "192.0.2.10" `
   --es debug_username "<username>" `
   --es debug_password "<password>" `
