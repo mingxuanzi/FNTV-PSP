@@ -78,71 +78,91 @@ class AuthRepositoryImpl internal constructor(
         if (rawServer.isBlank()) throw AuthException("请输入服务器地址或 FN ID")
         if (username.isBlank()) throw AuthException("请输入用户名")
         if (password.isBlank()) throw AuthException("请输入密码")
-        if (isFnId(rawServer)) {
-            throw AuthException("FN ID 请通过 FN Connect 授权登录")
+
+        val fnId = extractFnId(rawServer)
+        val candidates = if (fnId != null) {
+            http.resolveFnConnectUrls(fnId, trustAll)
+                .ifEmpty { listOf("https://$fnId.fnos.net") }
+        } else {
+            listOf(normalizeServer(rawServer, useHttps))
         }
 
-        val serverUrl = normalizeServer(rawServer, useHttps)
-        var baseUrl = serverUrl
-        var accessCookie = ""
-        if (accessCode.isNotBlank()) {
-            val verification = http.verifyAccessCode(serverUrl, accessCode, trustAll)
-            if (!verification.success) {
-                throw AuthException(verification.error ?: "访问码验证失败")
+        var lastError = "登录失败，请检查服务器地址和账号密码"
+        for ((index, candidateUrl) in candidates.withIndex()) {
+            val isLast = index == candidates.lastIndex
+            val isRelayHost = isFnConnectHost(candidateUrl)
+            var baseUrl = candidateUrl
+            var accessCookie = ""
+            if (accessCode.isNotBlank()) {
+                val verification = http.verifyAccessCode(candidateUrl, accessCode, trustAll)
+                if (!verification.success) {
+                    lastError = verification.error ?: "访问码验证失败"
+                    if (!isLast && !isRelayHost) continue
+                    throw AuthException(lastError)
+                }
+                baseUrl = verification.baseUrl
+                accessCookie = verification.cookie
             }
-            baseUrl = verification.baseUrl
-            accessCookie = verification.cookie
-        }
 
-        val anonymousApi = FntvApi(
-            http = http,
-            baseUrl = baseUrl,
-            token = "",
-            accessCookie = accessCookie,
-            trustAll = trustAll,
-        )
-        val result = anonymousApi.login(username, password)
-        if (!result.success) {
-            throw AuthException(result.error.ifBlank { "登录失败，请检查服务器地址和账号密码" })
-        }
-        val resolvedBase = result.baseUrl.ifBlank { baseUrl }.trimEnd('/')
-        val authenticatedApi = FntvApi(
-            http = http,
-            baseUrl = resolvedBase,
-            token = result.token,
-            accessCookie = accessCookie,
-            isFnConnect = resolvedBase.contains("5ddd.com"),
-            trustAll = trustAll,
-        )
-        val sysConfig = runCatching { authenticatedApi.getSysConfig() }.getOrNull()
-        val serverName = sysConfig?.optString("server_name").orEmpty()
-        val account = AccountConfig(
-            account = username,
-            domain = resolvedBase,
-            token = result.token,
-            accessCode = accessCode,
-            accessCookie = accessCookie,
-            useHttps = resolvedBase.startsWith("https://"),
-            isFnConnect = resolvedBase.contains("5ddd.com"),
-            displayName = username,
-            serverName = serverName.ifBlank { result.serverName },
-        )
-        if (trustAll) {
-            configStore.trustHost(resolvedBase)
-        }
-        configStore.saveAccount(account)
-        configStore.addHistory(
-            LoginHistoryItem(
-                domain = rawServer,
+            val anonymousApi = FntvApi(
+                http = http,
+                baseUrl = baseUrl,
+                token = "",
+                accessCookie = accessCookie,
+                isFnConnect = fnId != null || isRelayHost,
+                trustAll = trustAll,
+            )
+            val result = anonymousApi.login(username, password)
+            if (!result.success) {
+                lastError = result.error.ifBlank { "登录失败，请检查服务器地址和账号密码" }
+                // If a LAN candidate had an IP collision on another network, fall through
+                // to the authoritative FN Connect relay candidate before giving up.
+                if (!isLast && fnId != null && !isRelayHost) continue
+                throw AuthException(lastError)
+            }
+
+            val resolvedBase = result.baseUrl.ifBlank { baseUrl }.trimEnd('/')
+            val effectiveFnConnect = fnId != null || isFnConnectHost(resolvedBase)
+            val authenticatedApi = FntvApi(
+                http = http,
+                baseUrl = resolvedBase,
+                token = result.token,
+                accessCookie = accessCookie,
+                isFnConnect = effectiveFnConnect,
+                trustAll = trustAll,
+            )
+            val sysConfig = runCatching { authenticatedApi.getSysConfig() }.getOrNull()
+            val serverName = sysConfig?.optString("server_name").orEmpty()
+            val account = AccountConfig(
                 account = username,
-                password = password,
+                domain = resolvedBase,
+                token = result.token,
                 accessCode = accessCode,
-                useHttps = useHttps,
-            ),
-        )
-        configStore.setLastBaseUrl(rawServer)
-        setAccount(account, authenticatedApi)
-        return account
+                accessCookie = accessCookie,
+                useHttps = resolvedBase.startsWith("https://"),
+                isFnConnect = effectiveFnConnect,
+                displayName = username,
+                serverName = serverName.ifBlank { result.serverName },
+            )
+            if (trustAll) {
+                configStore.trustHost(resolvedBase)
+            }
+            val historyDomain = fnId ?: rawServer
+            configStore.saveAccount(account)
+            configStore.addHistory(
+                LoginHistoryItem(
+                    domain = historyDomain,
+                    account = username,
+                    password = password,
+                    accessCode = accessCode,
+                    useHttps = if (fnId != null) true else useHttps,
+                ),
+            )
+            configStore.setLastBaseUrl(historyDomain)
+            setAccount(account, authenticatedApi)
+            return account
+        }
+        throw AuthException(lastError)
     }
 
     override suspend fun logout() {
@@ -166,13 +186,20 @@ class AuthRepositoryImpl internal constructor(
      * activity runs in the same process, so updating the flow here makes the
      * spatial window switch to the library as soon as it resumes.
      */
-    fun adoptExternalAccount(account: AccountConfig, password: String = "", trustHost: Boolean = false) {
+    fun adoptExternalAccount(
+        account: AccountConfig,
+        password: String = "",
+        trustHost: Boolean = false,
+        preferredHistoryDomain: String = "",
+    ) {
         if (trustHost) configStore.trustHost(account.domain)
         configStore.saveAccount(account)
-        val historyDomain = if (account.isFnConnect) {
-            extractFnId(account.domain) ?: account.domain
-        } else {
-            account.domain
+        val historyDomain = preferredHistoryDomain.trim().ifBlank {
+            if (account.isFnConnect) {
+                extractFnId(account.domain) ?: extractFnIdFromRelayHost(account.domain) ?: account.domain
+            } else {
+                account.domain
+            }
         }
         configStore.addHistory(
             LoginHistoryItem(
@@ -231,6 +258,20 @@ class AuthRepositoryImpl internal constructor(
         }
 
         fun isFnId(value: String): Boolean = extractFnId(value) != null
+
+        fun isFnConnectHost(url: String): Boolean {
+            val host = runCatching { java.net.URI(url).host }.getOrNull().orEmpty().lowercase()
+            return host == "5ddd.com" || host.endsWith(".5ddd.com") || host.endsWith(".fnos.net")
+        }
+
+        fun extractFnIdFromRelayHost(url: String): String? {
+            val host = runCatching { java.net.URI(url).host }.getOrNull().orEmpty()
+            if (host.endsWith(".fnos.net", ignoreCase = true)) {
+                val sub = host.substringBefore(".fnos.net").trim()
+                if (FN_ID_REGEX.matches(sub)) return sub
+            }
+            return extractFnId(url)
+        }
 
         /**
          * Resolves the effective API base URL after FN Connect navigation:

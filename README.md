@@ -17,7 +17,7 @@ PICO Spatial SDK（Android + Kotlin + SpatialUI + Spatial ECS）重写，保留�
   `/v/api/v2/user/loginByPassword`
 - 访问码网关（`/access_code_verify`）与访问码 Cookie 透传
 - 自签名证书信任开关
-- FN Connect / FN ID 网页授权（WebView OAuth 助手）
+- FN Connect / FN ID 登录：支持直接通过 FN Connect 路由解析（优先局域网直连，远程自动回落中继）原生登录，同时保留 WebView 网页授权兜底
 - 多账号 / 服务器历史记录，凭据使用 Android Keystore 加密保存
 - 登录态恢复、退出登录
 
@@ -69,7 +69,7 @@ PICO Spatial SDK（Android + Kotlin + SpatialUI + Spatial ECS）重写，保留�
 - 「亮度调节」里的「影片氛围光」让窗口四周的光色跟随影片变化，默认开启并记住选择。该效果模拟屏幕溢光，支持普通平面、SBS、上下 3D 和 AI 转 3D 播放。MV-HEVC 不提供动态光色
 - 返回按钮位于播放栏最左侧。设置、字幕、选集、播放源等菜单使用 `SpatialPopup` 从播放栏向下展开
 - 设置面板按「2D / 3D 平面」「VR 180° / 360°」分组，并增加「高级设置」：硬解码 / 软解码、显示视频详细信息、杜比视界；解码方式或杜比视界切换后按当前进度重新起播
-- 登录页共用一个登录按钮。输入 IP 或域名时使用账号密码直连，输入 FN ID 或 `5ddd.com/FNID` 时通过 FN Connect 网页授权。
+- 登录页共用一个登录按钮。输入 IP、域名或 FN ID / `5ddd.com/FNID` 并填写账号密码后均可在空间窗口内直接登录；未填密码或需二次验证时可改用 FN Connect 网页授权。
 - GUI 默认窗口 1920x1200，按 3200x2200 请求上限（PICO 系统实际限制为 2700x1800）；播放窗口按视频比例直接开到 2400x1350（16:9），稳定后仍可继续放大；窗口内容按 1440dp 设计宽度整体缩放，文字、Logo、角标与控件一起线性变大
 - 播放状态拆成壳层、视频和工具栏三部分，进度更新只重组进度条区域，避免整页/视频面板每 500ms 重组
 - 首页左上角只保留品牌与「飞牛影视」，不再显示昵称 / IP；右上角「账号」按钮弹出账号、FNID / 地址、服务器与退出登录
@@ -183,8 +183,7 @@ adb shell am start -n com.qiaokes.fntv.spatial/.platform.LaunchActivity `
 - **兼容转码依赖 NAS**：HDR / 10-bit / 8K 源需要飞牛 NAS 的转码能力；
   若 `/play/play` 未返回播放地址，客户端会回退到原始 `/media/range` 流，
   此时 10-bit / Dolby Vision 仍可能无法由 SDK 硬解。
-- **FN ID 登录**：通过独立 WebView Activity 完成 FN Connect OAuth；若目标
-  PICO 系统限制普通 Activity 与 Spatial 窗口并存，可改用服务器域名 + 账号密码。
+- **FN ID 登录**：输入 FN ID 或 `5ddd.com/FNID` 并填写账号密码时，优先通过 FN Connect 路由接口探测局域网/DDNS/中继地址并直接在空间窗口内完成原生登录；若需网页授权或未填密码，也可使用独立 WebView 授权页作为兜底。
 - **运行验证**：PICO SDK 自带的 Emulator 6.3 在 NVIDIA 驱动下会崩溃于
   `nvgpucomp64.dll`（qemu BEX64）。改用独立的 PICO Emulator 包
   （`swan_rls_spaceos_oversea_K_pico_emulator_win64_20261130`），并把

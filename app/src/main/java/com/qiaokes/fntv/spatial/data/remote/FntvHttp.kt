@@ -3,6 +3,9 @@ package com.qiaokes.fntv.spatial.data.remote
 import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.Cookie
 import okhttp3.CookieJar
@@ -324,6 +327,89 @@ class FntvHttp {
         return cookieJar.cookieHeader(url)
     }
 
+    /**
+     * Resolves an FN ID through the official FN Connect routing API
+     * (`POST https://5ddd.com/api/v1/fn/con`) and probes candidate endpoints via
+     * `/trimcon` concurrently, returning reachable base URLs ordered by priority
+     * (LAN IPv4 -> DDNS -> FN Connect relay -> default `<fnId>.fnos.net`).
+     */
+    suspend fun resolveFnConnectUrls(fnId: String, trustAll: Boolean = false): List<String> {
+        val cleanId = fnId.trim()
+        if (cleanId.isBlank()) return emptyList()
+        val data = fetchFnConnectRoutes(cleanId, trustAll)
+        val candidates = parseFnConnectCandidates(cleanId, data)
+        val reachable = coroutineScope {
+            candidates.map { candidate ->
+                async(Dispatchers.IO) {
+                    candidate to probeTrimcon(candidate.baseUrl, trustAll, candidate.probeTimeoutMs)
+                }
+            }.awaitAll()
+        }
+            .filter { it.second }
+            .map { it.first.baseUrl }
+            .distinct()
+        if (reachable.isNotEmpty()) return reachable
+        // Fall back to relay candidates even if /trimcon probe was blocked or slow.
+        val relays = candidates.filter { it.isRelay }.map { it.baseUrl }.distinct()
+        return relays.ifEmpty { listOf("https://$cleanId.fnos.net") }
+    }
+
+    private suspend fun fetchFnConnectRoutes(fnId: String, trustAll: Boolean): JSONObject? {
+        val path = "/api/v1/fn/con"
+        val bodyStr = JSONObject().put("fnId", fnId).toString()
+        val nonce = randomNonce()
+        val timestamp = System.currentTimeMillis()
+        val authx = buildFnConnectAuthx(path, bodyStr, nonce, timestamp)
+        val fnSign = buildFnConnectSign(fnId, timestamp)
+        val request = Request.Builder()
+            .url("https://5ddd.com$path")
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .header("User-Agent", USER_AGENT)
+            .header("authx", authx)
+            .header("fn-sign", fnSign)
+            .post(bodyStr.toRequestBody(jsonMedia))
+            .build()
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                client(trustAll).newBuilder()
+                    .connectTimeout(8, TimeUnit.SECONDS)
+                    .readTimeout(10, TimeUnit.SECONDS)
+                    .build()
+                    .newCall(request)
+                    .execute()
+                    .use { response ->
+                        if (!response.isSuccessful) return@use null
+                        val text = response.body?.string().orEmpty()
+                        val root = JSONObject(text)
+                        if (root.optInt("code", -1) != 0) return@use null
+                        root.optJSONObject("data")
+                    }
+            }.onFailure { err ->
+                Log.w(TAG, "FN Connect route lookup failed for $fnId: ${err.message}")
+            }.getOrNull()
+        }
+    }
+
+    private fun probeTrimcon(baseUrl: String, trustAll: Boolean, timeoutMs: Long): Boolean {
+        val url = "${baseUrl.trimEnd('/')}/trimcon".toHttpUrlOrNull() ?: return false
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", USER_AGENT)
+            .get()
+            .build()
+        return runCatching {
+            client(trustAll).newBuilder()
+                .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .retryOnConnectionFailure(false)
+                .build()
+                .newCall(request)
+                .execute()
+                .use { response -> response.code in 200..299 }
+        }.getOrDefault(false)
+    }
+
     private fun buildCookie(
         url: HttpUrl,
         token: String,
@@ -396,7 +482,121 @@ class FntvHttp {
                 "(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
         private const val API_KEY = "NDzZTVxnRKP8Z0jXg1VAMonaG8akvh"
         private const val API_SECRET = "16CCEB3D-AB42-077D-36A1-F355324E4237"
+        private const val FN_CONNECT_API_KEY = "zIGtkc3dqZnJpd29qZXJqa2w7c"
         private val random = SecureRandom()
+
+        fun buildFnConnectSign(fnId: String, timestampMs: Long): String =
+            sha256("trim_connect`$fnId`$timestampMs`anna")
+
+        fun buildFnConnectAuthx(path: String, body: String, nonce: String, timestampMs: Long): String {
+            val sign = md5(
+                listOf(API_KEY, path, nonce, timestampMs.toString(), md5(body), FN_CONNECT_API_KEY)
+                    .joinToString("_"),
+            )
+            return "nonce=$nonce&timestamp=$timestampMs&sign=$sign"
+        }
+
+        fun parseFnConnectCandidates(fnId: String, data: JSONObject?): List<FnConnectCandidate> {
+            if (data == null) {
+                return buildFnConnectCandidates(fnId = fnId)
+            }
+            val portObj = data.optJSONObject("port")
+            val httpPort = portObj?.optInt("httpPort", 5666)?.takeIf { it > 0 } ?: 5666
+            val httpsPort = portObj?.optInt("httpsPort", 5667)?.takeIf { it > 0 } ?: 5667
+
+            val ipv4List = mutableListOf<String>()
+            data.optJSONArray("ipv4")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    arr.optString(i).trim().takeIf { it.isNotBlank() }?.let(ipv4List::add)
+                }
+            }
+            val ddnsRaw = data.opt("ddns")
+            val ddnsHosts = when (ddnsRaw) {
+                is JSONArray -> (0 until ddnsRaw.length()).mapNotNull { ddnsRaw.optString(it).trim().ifBlank { null } }
+                is String -> listOfNotNull(ddnsRaw.trim().ifBlank { null })
+                else -> emptyList()
+            }
+            val fnHosts = mutableListOf<String>()
+            data.optJSONArray("fn")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    arr.optString(i).trim().takeIf { it.isNotBlank() }?.let(fnHosts::add)
+                }
+            }
+            return buildFnConnectCandidates(
+                fnId = fnId,
+                ipv4 = ipv4List,
+                ddnsHosts = ddnsHosts,
+                fnHosts = fnHosts,
+                httpPort = httpPort,
+                httpsPort = httpsPort,
+            )
+        }
+
+        fun buildFnConnectCandidates(
+            fnId: String,
+            ipv4: List<String> = emptyList(),
+            ddnsHosts: List<String> = emptyList(),
+            fnHosts: List<String> = emptyList(),
+            httpPort: Int = 5666,
+            httpsPort: Int = 5667,
+        ): List<FnConnectCandidate> {
+            val result = mutableListOf<FnConnectCandidate>()
+            val seen = LinkedHashSet<String>()
+            fun add(url: String, isRelay: Boolean, timeoutMs: Long) {
+                val normalized = normalizeCandidateOrigin(url)
+                if (normalized.isNotBlank() && seen.add(normalized)) {
+                    result += FnConnectCandidate(normalized, isRelay = isRelay, probeTimeoutMs = timeoutMs)
+                }
+            }
+
+            // 1. LAN IPv4 direct candidates (fastest when on the same Wi-Fi).
+            ipv4.forEach { raw ->
+                val ip = raw.trim()
+                if (ip.isBlank()) return@forEach
+                add("http://$ip:$httpPort", isRelay = false, timeoutMs = 1500L)
+                add("https://$ip:$httpsPort", isRelay = false, timeoutMs = 1500L)
+            }
+
+            // 2. DDNS candidates (if configured).
+            ddnsHosts.forEach { raw ->
+                val host = raw.trim()
+                if (host.isBlank()) return@forEach
+                val withScheme = if (host.startsWith("http://", true) || host.startsWith("https://", true)) {
+                    host
+                } else if (host.contains(':')) {
+                    "https://$host"
+                } else if (httpsPort != 443) {
+                    "https://$host:$httpsPort"
+                } else {
+                    "https://$host"
+                }
+                add(withScheme, isRelay = false, timeoutMs = 2500L)
+            }
+
+            // 3. Official FN Connect relay domains (e.g. `<fnId>.fnos.net:443`).
+            fnHosts.forEach { raw ->
+                val entry = raw.trim()
+                if (entry.isBlank()) return@forEach
+                val url = if (entry.startsWith("http://", true) || entry.startsWith("https://", true)) {
+                    entry
+                } else {
+                    "https://$entry"
+                }
+                add(url, isRelay = true, timeoutMs = 5000L)
+            }
+
+            // 4. Guaranteed default relay fallback when route lookup is unavailable.
+            val cleanId = fnId.trim()
+            if (cleanId.isNotBlank()) {
+                add("https://$cleanId.fnos.net", isRelay = true, timeoutMs = 5000L)
+            }
+            return result
+        }
+
+        private fun normalizeCandidateOrigin(raw: String): String {
+            val parsed = raw.trim().trimEnd('/').toHttpUrlOrNull() ?: return ""
+            return parsed.originString()
+        }
 
         fun randomNonce(): String = (100000 + random.nextInt(900000)).toString()
 
@@ -478,6 +678,12 @@ private fun HttpUrl.originString(): String {
     val default = (scheme == "http" && port == 80) || (scheme == "https" && port == 443)
     return "$scheme://$host${if (default) "" else ":$port"}"
 }
+
+data class FnConnectCandidate(
+    val baseUrl: String,
+    val isRelay: Boolean,
+    val probeTimeoutMs: Long,
+)
 
 data class HttpOutcome(
     val httpCode: Int = 0,

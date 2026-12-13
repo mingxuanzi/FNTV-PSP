@@ -166,10 +166,10 @@ private fun AccountPanel(account: HomeAccount, onLogout: () -> Unit) {
         .removePrefix("https://")
         .removePrefix("http://")
         .substringBefore('/')
-    val fnId = if (host.contains("5ddd.com")) {
-        host.substringAfter("5ddd.com/").substringBefore('/')
-    } else {
-        ""
+    val fnId = when {
+        host.contains("5ddd.com") -> host.substringAfter("5ddd.com/").substringBefore('/')
+        bareHost.endsWith(".fnos.net", ignoreCase = true) -> bareHost.substringBefore(".fnos.net")
+        else -> ""
     }
     Column(
         Modifier

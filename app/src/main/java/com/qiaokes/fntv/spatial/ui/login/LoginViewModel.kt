@@ -95,13 +95,6 @@ class LoginViewModel(
         _state.value = current.copy(loading = true, error = "", showHistory = false)
         viewModelScope.launch {
             try {
-                if (AuthRepositoryImpl.isFnId(current.server)) {
-                    _state.value = _state.value.copy(
-                        loading = false,
-                        error = "请使用 FN Connect 授权登录该 FN ID。",
-                    )
-                    return@launch
-                }
                 authRepository.login(
                     server = current.server,
                     username = current.username,

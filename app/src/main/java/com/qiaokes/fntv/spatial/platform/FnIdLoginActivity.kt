@@ -289,7 +289,7 @@ class FnIdLoginActivity : Activity() {
                 baseUrl = session.baseUrl,
                 token = token,
                 accessCookie = session.accessCookie,
-                isFnConnect = session.baseUrl.contains("5ddd.com"),
+                isFnConnect = AuthRepositoryImpl.isFnConnectHost(session.baseUrl),
                 trustAll = true,
             )
             val verification = runCatching { api.getUserInfo() }.getOrNull()
@@ -363,7 +363,7 @@ class FnIdLoginActivity : Activity() {
                     http = AppGraph.http,
                     baseUrl = session.baseUrl,
                     accessCookie = session.accessCookie,
-                    isFnConnect = session.baseUrl.contains("5ddd.com"),
+                    isFnConnect = AuthRepositoryImpl.isFnConnectHost(session.baseUrl),
                     trustAll = true,
                 )
                 val token = api.auth(code)
@@ -404,7 +404,7 @@ class FnIdLoginActivity : Activity() {
                     baseUrl = resolvedBase,
                     token = token,
                     accessCookie = finalSession.accessCookie,
-                    isFnConnect = resolvedBase.contains("5ddd.com"),
+                    isFnConnect = AuthRepositoryImpl.isFnConnectHost(resolvedBase),
                     trustAll = true,
                 )
                 val infoData = preloadedUserInfo ?: run {
@@ -429,11 +429,16 @@ class FnIdLoginActivity : Activity() {
                     accessCode = accessCode,
                     accessCookie = finalSession.accessCookie,
                     useHttps = resolvedBase.startsWith("https://"),
-                    isFnConnect = resolvedBase.contains("5ddd.com"),
+                    isFnConnect = AuthRepositoryImpl.isFnConnectHost(resolvedBase),
                     displayName = resolvedName,
                     serverName = serverName,
                 )
-                AppGraph.authRepository.adoptExternalAccount(account, password, trustHost = true)
+                AppGraph.authRepository.adoptExternalAccount(
+                    account = account,
+                    password = password,
+                    trustHost = true,
+                    preferredHistoryDomain = fnId,
+                )
                 setResult(RESULT_OK)
                 finish()
             } catch (error: Throwable) {
@@ -505,7 +510,7 @@ class FnIdLoginActivity : Activity() {
             token = "",
             accessCookie = mergedCookie,
             trustAll = true,
-            isFnConnect = targetBase.contains("5ddd.com"),
+            isFnConnect = AuthRepositoryImpl.isFnConnectHost(targetBase),
         )
         if (outcome.isSuccessful && outcome.body.trimStart().startsWith("{")) {
             handleSysConfigPayload(outcome.body, pageUrl, mergedCookie)

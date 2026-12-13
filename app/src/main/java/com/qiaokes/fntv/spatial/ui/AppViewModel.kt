@@ -56,7 +56,26 @@ internal class AppViewModel(
             }
             val debugFnId = debugIntent?.getStringExtra("debug_fnid").orEmpty()
             if (debugFnId.isNotBlank() && !password.isNullOrBlank()) {
-                launchFnId(debugFnId, username.orEmpty(), password, debugIntent.getStringExtra("debug_access_code").orEmpty())
+                val nativeOk = if (!username.isNullOrBlank()) {
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            auth.login(
+                                server = debugFnId,
+                                username = username,
+                                password = password,
+                                accessCode = debugIntent.getStringExtra("debug_access_code").orEmpty(),
+                                useHttps = true,
+                                trustAll = debugIntent.getBooleanExtra("debug_trust_all", true),
+                            )
+                        }
+                    }.onFailure { Log.w("FntvDebug", "native debug FNID login failed, falling back to WebView", it) }
+                        .isSuccess
+                } else {
+                    false
+                }
+                if (!nativeOk) {
+                    launchFnId(debugFnId, username.orEmpty(), password, debugIntent.getStringExtra("debug_access_code").orEmpty())
+                }
             }
             // Token injection is the fastest way to restore an existing NAS session
             // without an uninstall clearing the encrypted account. Debug builds only.

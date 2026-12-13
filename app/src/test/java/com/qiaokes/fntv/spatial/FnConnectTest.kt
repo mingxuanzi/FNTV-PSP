@@ -98,4 +98,60 @@ class FnConnectTest {
         assertTrue(headers["Cookie"].orEmpty().contains("gate=ok"))
         assertTrue(headers["Authx"].orEmpty().contains("sign="))
     }
+
+    @Test
+    fun buildFnConnectCandidatesOrdersLanDdnsRelayAndNormalizesPort443() {
+        val candidates = FntvHttp.buildFnConnectCandidates(
+            fnId = "myfnid123",
+            ipv4 = listOf("192.0.2.20"),
+            ddnsHosts = listOf("home.example.com"),
+            fnHosts = listOf("myfnid123.fnos.net:443"),
+            httpPort = 5666,
+            httpsPort = 5667,
+        )
+        assertEquals(
+            listOf(
+                "http://192.0.2.20:5666",
+                "https://192.0.2.20:5667",
+                "https://home.example.com:5667",
+                "https://myfnid123.fnos.net",
+            ),
+            candidates.map { it.baseUrl },
+        )
+        assertFalse(candidates[0].isRelay)
+        assertFalse(candidates[2].isRelay)
+        assertTrue(candidates[3].isRelay)
+    }
+
+    @Test
+    fun buildFnConnectCandidatesFallsBackToDefaultRelayWhenEmpty() {
+        val candidates = FntvHttp.buildFnConnectCandidates(fnId = "myfnid123")
+        assertEquals(listOf("https://myfnid123.fnos.net"), candidates.map { it.baseUrl })
+        assertTrue(candidates.single().isRelay)
+    }
+
+    @Test
+    fun fnConnectHostDetectionCovers5dddAndFnosRelay() {
+        assertTrue(AuthRepositoryImpl.isFnConnectHost("https://5ddd.com/myfnid123"))
+        assertTrue(AuthRepositoryImpl.isFnConnectHost("https://myfnid123.fnos.net"))
+        assertFalse(AuthRepositoryImpl.isFnConnectHost("http://192.0.2.20:5666"))
+        assertEquals("myfnid123", AuthRepositoryImpl.extractFnIdFromRelayHost("https://myfnid123.fnos.net"))
+        assertEquals("myfnid123", AuthRepositoryImpl.extractFnIdFromRelayHost("https://5ddd.com/myfnid123"))
+    }
+
+    @Test
+    fun fnConnectSigningProducesExpectedDeterministicHashes() {
+        val sign = FntvHttp.buildFnConnectSign("myfnid123", 1700000000000L)
+        assertEquals(64, sign.length)
+        assertEquals(FntvHttp.sha256("trim_connect`myfnid123`1700000000000`anna"), sign)
+
+        val authx = FntvHttp.buildFnConnectAuthx(
+            path = "/api/v1/fn/con",
+            body = """{"fnId":"myfnid123"}""",
+            nonce = "123456",
+            timestampMs = 1700000000000L,
+        )
+        assertTrue(authx.startsWith("nonce=123456&timestamp=1700000000000&sign="))
+        assertEquals(32, authx.substringAfter("sign=").length)
+    }
 }

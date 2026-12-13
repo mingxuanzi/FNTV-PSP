@@ -73,21 +73,29 @@ fun LoginRoute(preview: Boolean = false) {
 
     val extractedFnId = AuthRepositoryImpl.extractFnId(state.server)
 
+    fun launchWebFnConnect() {
+        val id = extractedFnId ?: return
+        val intent = FnIdLoginActivity.intent(
+            context = context,
+            fnId = id,
+            username = state.username.trim(),
+            password = state.password,
+            accessCode = state.accessCode.trim(),
+        )
+        if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+    }
+
     LoginScreen(
         state = state,
         isFnIdServer = extractedFnId != null,
+        onWebFnConnect = { if (!preview) launchWebFnConnect() },
         onEvent = { event ->
             if (preview && event is LoginEvent.Submit) return@LoginScreen
-            if (event is LoginEvent.Submit && extractedFnId != null) {
-                val intent = FnIdLoginActivity.intent(
-                    context = context,
-                    fnId = extractedFnId,
-                    username = state.username.trim(),
-                    password = state.password,
-                    accessCode = state.accessCode.trim(),
-                )
-                if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(intent)
+            if (event is LoginEvent.Submit && extractedFnId != null &&
+                (state.username.isBlank() || state.password.isBlank())
+            ) {
+                launchWebFnConnect()
             } else {
                 viewModel.dispatch(event)
             }
@@ -100,6 +108,7 @@ fun LoginRoute(preview: Boolean = false) {
 fun LoginScreen(
     state: LoginUiState,
     isFnIdServer: Boolean = false,
+    onWebFnConnect: () -> Unit = {},
     onEvent: (LoginEvent) -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -266,10 +275,22 @@ fun LoginScreen(
                     if (isFnIdServer) {
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = "点击后将打开 FN Connect 授权页，也可以在授权页填写账号和密码。",
+                            text = "填写账号密码后将通过 FN Connect 原生直连登录；未填密码或需二次验证可改用网页授权。",
                             color = AppColors.textTertiary,
                             fontSize = 12.sp,
                             lineHeight = 18.sp,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "改用 FN Connect 网页授权 ›",
+                            color = AppColors.brandBlue,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .spatialHoverEffect()
+                                .clickable(enabled = !state.loading, onClick = onWebFnConnect)
+                                .padding(vertical = 4.dp),
                         )
                     }
                     Spacer(Modifier.height(14.dp))
