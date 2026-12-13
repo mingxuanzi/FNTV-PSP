@@ -135,6 +135,14 @@ APK：
 - 调试包：`app/build/outputs/apk/debug/app-debug.apk`
 - 发布包：`app/build/outputs/apk/release/app-release-unsigned.apk`
 
+### GitHub Releases 自动构建
+
+仓库配置了 [.github/workflows/release-apk.yml](.github/workflows/release-apk.yml)：
+
+- 仅在推送 `v*` 版本标签（例如 `git tag v1.0.0 && git push origin v1.0.0`）或手动触发 `workflow_dispatch` 时运行，普通推送到 `main` 不触发构建。
+- 工作流会在云端自动执行单元测试、`assembleRelease`（自动合并 DA3 模型分片）、APK 资产校验、`zipalign` 与正式签名，并将签名后的 Release APK 与 `SHA256SUMS.txt` 发布到 GitHub Releases。
+- 如需在 Fork 仓库中输出已签名的 Release APK，请在仓库 `Settings -> Secrets and variables -> Actions` 中配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS` 与 `ANDROID_KEY_PASSWORD`；未配置时会降级产出未签名 APK。
+
 安装到已连接设备：
 
 ```powershell

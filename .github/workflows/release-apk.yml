@@ -1,0 +1,298 @@
+name: Build & Release APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '发布标签（需以 v 开头，例如 v1.0.0）'
+        required: true
+        type: string
+      prerelease:
+        description: '标记为预发布（Pre-release）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build Signed Release APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            RELEASE_TAG="$REF_NAME"
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+          else
+            RELEASE_TAG="$INPUT_TAG"
+            IS_PRERELEASE="${INPUT_PRERELEASE:-false}"
+          fi
+
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::release_tag must match ^v[0-9A-Za-z._-]+$ (got: $RELEASE_TAG)"
+            exit 1
+          fi
+
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "Resolved release_tag=$RELEASE_TAG is_prerelease=$IS_PRERELEASE"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Android SDK 35 and Build Tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::Android SDK root not found on runner"
+            exit 1
+          fi
+
+          SDKMANAGER=""
+          if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | head -n 1 || true)"
+          fi
+
+          if [ ! -d "$SDK_ROOT/platforms/android-35" ] || ! ls -d "$SDK_ROOT"/build-tools/35.* >/dev/null 2>&1; then
+            if [ -z "$SDKMANAGER" ]; then
+              echo "::error::sdkmanager not found to install Android SDK 35"
+              exit 1
+            fi
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+          fi
+
+          BUILD_TOOLS_DIR="$(ls -d "$SDK_ROOT"/build-tools/35.* 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$BUILD_TOOLS_DIR" ]; then
+            BUILD_TOOLS_DIR="$(ls -d "$SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -n 1)"
+          fi
+
+          for tool in zipalign apksigner aapt2; do
+            if [ ! -x "$BUILD_TOOLS_DIR/$tool" ]; then
+              echo "::error::Required build tool missing: $BUILD_TOOLS_DIR/$tool"
+              exit 1
+            fi
+          done
+
+          echo "BUILD_TOOLS_DIR=$BUILD_TOOLS_DIR" >> "$GITHUB_ENV"
+          echo "Using build-tools: $BUILD_TOOLS_DIR"
+
+      - name: Run unit tests and assemble Release APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon --stacktrace
+
+      - name: Verify Release APK assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import zipfile
+          from pathlib import Path
+
+          apk = Path("app/build/outputs/apk/release/app-release-unsigned.apk")
+          if not apk.is_file():
+              raise SystemExit(f"Missing unsigned release APK: {apk}")
+
+          expected_da3 = "793530eaa5a8e36f09ed4ce3e3f4c347cf29feb5a51a9521fa4328ce8026ab02"
+          required_stored = [
+              "assets/models/depth_anything_v3/depth_anything_v3.onnx",
+              "assets/models/depth_anything_v3/depth_anything_v3.data",
+              "assets/models/edgepad/zipdepth_wide_512x288.onnx",
+              "assets/models/zipdepth/zipdepth_base_npu.onnx",
+          ]
+          required_any = [
+              "assets/shaders/sr/artcnn_c4f16_0_feat.comp",
+              "assets/shaders/sr/fsrcnnx8_0_feat.comp",
+          ]
+
+          with zipfile.ZipFile(apk) as zf:
+              for name in required_stored:
+                  info = zf.getinfo(name)
+                  if info.compress_type != zipfile.ZIP_STORED:
+                      raise SystemExit(f"Asset must be STORED (uncompressed): {name}")
+              for name in required_any:
+                  zf.getinfo(name)
+
+              digest = hashlib.sha256()
+              with zf.open("assets/models/depth_anything_v3/depth_anything_v3.data") as stream:
+                  for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              actual = digest.hexdigest()
+              if actual != expected_da3:
+                  raise SystemExit(f"DA3 weight SHA-256 mismatch: {actual} != {expected_da3}")
+
+          print(f"Verified APK assets OK ({apk.stat().st_size} bytes, DA3 SHA-256 matched)")
+          PY
+
+      - name: Align, sign, and verify Release APK
+        id: package
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          OUT_DIR="$RUNNER_TEMP/release-out"
+          ALIGNED_APK="$RUNNER_TEMP/app-release-aligned.apk"
+          KEYSTORE_PATH="$RUNNER_TEMP/release-keystore.p12"
+          mkdir -p "$OUT_DIR"
+          trap 'rm -f "$KEYSTORE_PATH" "$ALIGNED_APK"' EXIT
+
+          "$BUILD_TOOLS_DIR/zipalign" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            if [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+              echo "::error::Incomplete signing secrets: ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD are all required when ANDROID_KEYSTORE_BASE64 is set."
+              exit 1
+            fi
+
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_PATH"
+            chmod 600 "$KEYSTORE_PATH"
+
+            APK_NAME="FNTV-PSP-${RELEASE_TAG}-release.apk"
+            FINAL_APK="$OUT_DIR/$APK_NAME"
+
+            "$BUILD_TOOLS_DIR/apksigner" sign \
+              --ks "$KEYSTORE_PATH" \
+              --ks-type PKCS12 \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --key-pass env:ANDROID_KEY_PASSWORD \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out "$FINAL_APK" \
+              "$ALIGNED_APK"
+
+            "$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs "$FINAL_APK"
+            SIGNED="true"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret is not configured; outputting unsigned APK."
+            APK_NAME="FNTV-PSP-${RELEASE_TAG}-release-unsigned.apk"
+            FINAL_APK="$OUT_DIR/$APK_NAME"
+            cp "$ALIGNED_APK" "$FINAL_APK"
+            SIGNED="false"
+          fi
+
+          BADGING="$("$BUILD_TOOLS_DIR/aapt2" dump badging "$FINAL_APK")"
+          echo "$BADGING" | grep -F "package: name='com.qiaokes.fntv.spatial'" >/dev/null
+          echo "$BADGING" | grep -F "application-label:'飞牛影视空间版'" >/dev/null
+          if echo "$BADGING" | grep -F "application-debuggable" >/dev/null; then
+            echo "::error::Release APK must not be debuggable"
+            exit 1
+          fi
+
+          (cd "$OUT_DIR" && sha256sum "$APK_NAME" > SHA256SUMS.txt)
+          cat "$OUT_DIR/SHA256SUMS.txt"
+
+          echo "apk_path=$FINAL_APK" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "sha256_path=$OUT_DIR/SHA256SUMS.txt" >> "$GITHUB_OUTPUT"
+          echo "signed=$SIGNED" >> "$GITHUB_OUTPUT"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FNTV-PSP-${{ steps.meta.outputs.release_tag }}-release
+          path: |
+            ${{ steps.package.outputs.apk_path }}
+            ${{ steps.package.outputs.sha256_path }}
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          APK_PATH: ${{ steps.package.outputs.apk_path }}
+          APK_NAME: ${{ steps.package.outputs.apk_name }}
+          SHA256_PATH: ${{ steps.package.outputs.sha256_path }}
+          SIGNED: ${{ steps.package.outputs.signed }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SHA256_LINE="$(cat "$SHA256_PATH")"
+
+          if [ "$SIGNED" = "true" ]; then
+            SIGN_NOTE="已使用正式发布证书签名（可直接安装/覆盖升级 PICO 头显上的 \`飞牛影视空间版\`）"
+          else
+            SIGN_NOTE="未配置签名 Secrets，产物为未签名 APK（需自行签名后方可安装）"
+          fi
+
+          NOTES="$(cat <<EOF
+          ### 构建产物信息
+          - 应用名称：\`飞牛影视空间版\`
+          - 包名：\`com.qiaokes.fntv.spatial\`
+          - 构建提交：\`${COMMIT_SHA}\`
+          - 签名状态：${SIGN_NOTE}
+          - SHA-256：\`${SHA256_LINE}\`
+          EOF
+          )"
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$APK_PATH" "$SHA256_PATH" --clobber
+            gh release edit "$RELEASE_TAG" --title "飞牛影视空间版 ${RELEASE_TAG}"
+          else
+            CREATE_ARGS=(
+              "$RELEASE_TAG"
+              "$APK_PATH"
+              "$SHA256_PATH"
+              --target "$COMMIT_SHA"
+              --title "飞牛影视空间版 ${RELEASE_TAG}"
+              --notes "$NOTES"
+              --generate-notes
+            )
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            else
+              CREATE_ARGS+=(--latest)
+            fi
+            gh release create "${CREATE_ARGS[@]}"
+          fi
