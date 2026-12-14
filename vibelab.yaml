@@ -1,39 +1,46 @@
 app:
   id: "7718166908519874579"
   name: "飞牛影视空间版"
-  slogan: "戴上头显，从悬浮银幕走进环绕身边的星空"
-  description: "飞牛影视空间版是明玄子基于 QiaoKes 的 fntv-electron 项目，借助 AI 为 PICO Space Pro 移植的第三方客户端。项目免费开源，与飞牛及 PICO 官方无隶属关系。
+  slogan: "戴上头显直连飞牛影视，享 2D/3D/VR 巨幕与实时 AI 2D 转 3D"
+  description: |-
+    飞牛影视空间版是基于 QiaoKes 的 fntv-electron 项目、面向 PICO 空间计算设备移植的开源第三方飞牛影视客户端，与飞牛及 PICO 官方无隶属关系。
 
+    登录你的自有飞牛 NAS（支持局域网 IP / 域名直连，或通过 FN ID 原生直连及网页授权登录），即可在空间悬浮窗中流畅浏览首页推荐、继续观看、多媒体库与文件夹目录、全库搜索及影片详情选集。
 
-    从登录页选择「浏览原创样片」，不用账号也能进入片库。你可以在推荐页浏览海报，切换媒体库，按片名搜索，打开详情查看简介、收藏或播放。四部原创星空短片带有音乐和中英双语字幕。
+    核心体验：
+    - 原生空间观影：2D 影片自动贴合片源宽高比无黑边播放，支持影片氛围光、自动隐藏系统底栏与控制条锁定；原生支持左右/上下 3D、MV-HEVC 以及 VR180 立体半球（可调视角 90°–180° 与观影距离 5–30m）和 VR360 全景球幕，VR 播放栏支持空间自由拖拽。
+    - 端侧实时 AI 画质：内置「AI 画质」统一入口，支持基于端侧 NPU 的实时 2D 转 3D（EdgePad / ZipDepth / DA3 Small）与 GPU 实时 4K 超分辨率（ArtCNN / FSRCNNX）。
+    - 影音与字幕兼容：支持 Media3 直通播放与内置 FFmpeg 多声道音频解码（E-AC-3 / AC-3 / DTS / TrueHD 及头显立体声下混），支持内嵌文本、双对象 PGS 图形字幕及 NAS WebVTT 字幕，支持字号、高度、时延与 3D 字幕深度调节；HDR / 杜比视界与高规格片源支持自动兼容转码。
 
-
-    在悬浮窗口里观看《暮色航线》，调节字幕大小、位置和播放速度。打开《星环漫游》体验左右立体画面。选择《冰蓝星海》或《群星环绕》，进入 180° 立体或 360° 全景影院。
-
-
-    在同一局域网输入 NAS 的 IP 地址和影视账号密码，即可尝试连接原生片库。需要飞牛影视提供兼容服务，默认端口为 8005。输入 FN ID 可打开飞牛网页，在网页内登录和观看。网页播放不使用原生空间播放器。"
-  tags: [ "vibelab_server_vibe_app_tag_media_entertainment" ]
-  category: "application"
-  icon: "assets/icon.jpg"
-  landscape: "assets/landscape.jpg"
-  detail_images: [ "assets/details.jpg", "assets/subtitles.jpg", "assets/stereo.jpg", "assets/vr180.jpg", "assets/vr360.jpg" ]
+    使用提示：本应用为飞牛影视客户端，不内置片源，请使用已开启飞牛影视服务的自有 NAS 账号登录。
+  tags:
+    - vibelab_server_vibe_app_tag_media_entertainment
+  category: application
+  icon: uri:tos-cn-i-1f2op84boi/d65af0c0-6f06-454c-8f1a-9547cdeb218e.jpg
+  landscape: uri:tos-cn-i-1f2op84boi/a3235171-356c-427d-888a-6840ed9cbe2c.jpg
+  detail_images:
+    - uri:tos-cn-i-1f2op84boi/60df5ded-1b13-42b9-9051-b2afcd837065.jpg
+    - uri:tos-cn-i-1f2op84boi/6d1e8b84-c5a2-46de-8733-b0a1d2b92237.jpg
+    - uri:tos-cn-i-1f2op84boi/b922470d-209e-4ded-8329-641f6b5d8b32.jpg
+    - uri:tos-cn-i-1f2op84boi/0a308b2a-9b73-45aa-81c8-db231f6a2d72.jpg
+    - uri:tos-cn-i-1f2op84boi/5c61a523-8d1e-466d-84b3-6a87413fc4fd.jpg
   videos: []
 version:
-  name: "1.0"
-  notes: "新增推荐、媒体库、搜索、影片详情与本机收藏功能。
-
-    提供四部原创样片，支持窗口播放、左右立体、VR180 和 VR360 观影。
-
-    提供双语字幕、字号与位置调节、倍速和选集控制。
-
-    支持通过 IP 登录兼容服务，或通过 FN ID 打开飞牛网页版。"
-  contact_email: ""
-  review_notes: "在登录页选择「浏览原创样片」，无需账号即可测试推荐、搜索、收藏和四种视频格式。连接个人片库请使用已开启影视服务且有片库权限的自有账号。IP 直连使用 Jellyfin 兼容接口，FN ID 使用飞牛网页。"
+  name: "V1.1.0"
+  notes: |-
+    - 全面升级为原生飞牛影视 API，支持局域网 IP/域名直连以及原生 FN ID / FN Connect 路由发现与登录（保留网页授权回退）。
+    - 新增统一「AI 画质」入口，支持端侧 NPU 实时 2D 转 3D（EdgePad / ZipDepth / DA3 Small）与 GPU 实时 4K 超分辨率（ArtCNN / FSRCNNX）。
+    - 升级空间播放体验：平面播放自动贴合视频宽高比并新增影片氛围光与控制条锁定，VR180 支持 FOV/距离调节与空间拖拽播放栏。
+    - 新增 Media3 + FFmpeg 多声道音频解码与立体声下混，支持双对象 PGS 图形字幕、WebVTT 字幕及字号/高度/时延/3D 深度调节。
+    - 完善媒体库文件夹浏览、继续观看、收藏与多画质/音轨切换。
+  review_notes: >-
+    本应用为飞牛影视第三方空间客户端，需连接已开启飞牛影视服务的飞牛 NAS。登录页支持输入局域网 IP / 域名加账号密码直连，或输入 FN ID 进行原生连接与网页授权登录。登录后可体验推荐、媒体库、搜索、平面/3D/VR180/VR360 播放、字幕调节以及播放器工具栏中的「AI 画质」（2D 转 3D 与 4K 超分）功能。
 build:
   repo_url: "https://github.com/mingxuanzi/FNTV-PSP"
-  repo_visibility: "public"
-  tech_stack: "android_spatial"
-  ai_tool: "Codex CLI"
-  ai_model: "GPT-6"
-  features: [ "none" ]
+  repo_visibility: public
+  tech_stack: android_spatial
+  ai_tool: Codex CLI
+  ai_model: GPT-6
+  features:
+    - none
   teammates: []
