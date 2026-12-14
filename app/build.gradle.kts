@@ -20,8 +20,8 @@ android {
         applicationId = "com.qiaokes.fntv.spatial"
         minSdk = 35
         targetSdk = 35
-        versionCode = 3
-        versionName = "V1.1.1"
+        versionCode = 4
+        versionName = "V1.1.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters.add("arm64-v8a") }
