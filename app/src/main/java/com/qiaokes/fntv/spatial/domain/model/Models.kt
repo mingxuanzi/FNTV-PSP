@@ -306,6 +306,53 @@ data class StreamFileInfo(
     val playError: String = "",
 )
 
+/**
+ * Playable file/version entry for a movie or episode (e.g. multiple files grouped under
+ * the same episode in fnOS), combining track metadata with file path and byte size.
+ */
+data class MediaSourceOption(
+    val index: Int,
+    val mediaGuid: String,
+    val videoGuid: String = "",
+    val label: String,
+    val resolutionType: String = "",
+    val colorRangeType: String = "",
+    val codecName: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
+    val bitrate: Long = 0L,
+    val dvProfile: Int = 0,
+    val fileName: String = "",
+    val filePath: String = "",
+    val fileSize: Long = 0L,
+    val canPlay: Boolean = true,
+    val playError: String = "",
+)
+
+/**
+ * Video quality tier shown in the player's quality popup (defaults to [ORIGINAL]).
+ */
+data class PlaybackQualityOption(
+    val id: String,
+    val label: String,
+    val detail: String = "",
+    val isOriginal: Boolean = false,
+    val resolution: String = "",
+    val bitrate: Long = 0L,
+    val directLinkUrl: String? = null,
+    val isM3u8: Boolean = false,
+) {
+    companion object {
+        const val ORIGINAL_ID = "original"
+        val ORIGINAL = PlaybackQualityOption(
+            id = ORIGINAL_ID,
+            label = "原画",
+            detail = "最高画质无损直出",
+            isOriginal = true,
+        )
+    }
+}
+
 data class CloudStorageInfo(
     val type: Int = 0,
     val nickname: String = "",
@@ -313,7 +360,18 @@ data class CloudStorageInfo(
     val disabled: Boolean = false,
     val isVip: Boolean = false,
 ) {
-    val isStrm: Boolean get() = type == 9001
+    val isStrm: Boolean get() = type == TYPE_STRM
+    val isQuark: Boolean get() = type == TYPE_QUARK
+    val is115: Boolean get() = type == TYPE_115
+
+    companion object {
+        const val TYPE_BAIDU = 1
+        const val TYPE_ALIYUN = 2
+        const val TYPE_115 = 3
+        const val TYPE_QUARK = 4
+        const val TYPE_123 = 5
+        const val TYPE_STRM = 9001
+    }
 }
 
 data class DirectLink(
@@ -332,6 +390,7 @@ data class StreamInfo(
     val cloudStorageInfo: CloudStorageInfo? = null,
     val cloudCookie: String = "",
     val userAgent: String = "",
+    val responseHeaders: Map<String, String> = emptyMap(),
     val directLinks: List<DirectLink> = emptyList(),
     val qualities: List<StreamQuality> = emptyList(),
 )

@@ -45,6 +45,31 @@ fun progressFraction(positionMs: Long, durationMs: Long): Float {
     return (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
 }
 
+fun formatFileSize(bytes: Long): String {
+    if (bytes <= 0L) return ""
+    val kb = 1024.0
+    val mb = kb * 1024.0
+    val gb = mb * 1024.0
+    val tb = gb * 1024.0
+    return when {
+        bytes >= tb -> String.format(Locale.US, "%.2f TB", bytes / tb)
+        bytes >= gb -> String.format(Locale.US, "%.2f GB", bytes / gb)
+        bytes >= mb -> String.format(Locale.US, "%.1f MB", bytes / mb)
+        bytes >= kb -> String.format(Locale.US, "%.0f KB", bytes / kb)
+        else -> "$bytes B"
+    }
+}
+
+fun formatBitrate(bps: Long): String {
+    if (bps <= 0L) return ""
+    val mbps = bps / 1_000_000.0
+    return if (mbps >= 1.0) {
+        String.format(Locale.US, "%.1f Mbps", mbps)
+    } else {
+        "${(bps / 1_000L).coerceAtLeast(1L)} Kbps"
+    }
+}
+
 fun relativeTime(timestampSec: Int): String {
     if (timestampSec <= 0) return ""
     val now = System.currentTimeMillis() / 1000

@@ -85,6 +85,7 @@ import com.pico.spatial.ui.foundation.geometry.NormalizedPoint3D
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import com.pico.spatial.ui.foundation.window.Augment
 import com.pico.spatial.ui.foundation.window.AugmentContentAlignment
+import com.qiaokes.fntv.spatial.domain.model.CloudStorageInfo
 import com.qiaokes.fntv.spatial.domain.model.DecoderMode
 import com.qiaokes.fntv.spatial.domain.model.DepthModel
 import com.qiaokes.fntv.spatial.domain.model.Stereo3DLevel
@@ -95,6 +96,7 @@ import com.qiaokes.fntv.spatial.domain.model.VrHudPosition
 import com.qiaokes.fntv.spatial.ui.common.Glyph
 import com.qiaokes.fntv.spatial.ui.common.Glyphs
 import com.qiaokes.fntv.spatial.ui.common.Pill
+import com.qiaokes.fntv.spatial.ui.common.formatFileSize
 import com.qiaokes.fntv.spatial.ui.common.formatPosition
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.DepthAccelerator
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.SrAccelerator
@@ -203,7 +205,17 @@ internal fun PlayerToolbar(
     val hasEpisodes = plan?.episodes?.isNotEmpty() == true
     val hasPrevEpisode = plan != null && plan.currentIndex > 0
     val hasNextEpisode = plan != null && plan.currentIndex + 1 < plan.episodes.size
-    val hasMultipleSources = (plan?.videoTracks?.size ?: 0) > 1
+    val hasMultipleSources = (plan?.sourceOptions?.size ?: plan?.videoTracks?.size ?: 0) > 1
+    val activeQualityLabel = plan?.let { activePlan ->
+        activePlan.qualityOptions
+            .firstOrNull { it.id == activePlan.selectedQualityId }
+            ?.label
+            ?: if (activePlan.isTranscoding && activePlan.transcodeResolution.isNotBlank()) {
+                activePlan.transcodeResolution.uppercase()
+            } else {
+                "原画"
+            }
+    } ?: "原画"
 
     Augment(
         anchor = MovieTopCenter,
@@ -398,14 +410,23 @@ internal fun PlayerToolbar(
                     if (hasMultipleSources) {
                         ToolbarPopupAction(
                             symbol = Glyphs.Source,
-                            label = "片源",
+                            label = "版本",
                             compact = compactDock,
-                            popupWidth = 520.dp,
+                            popupWidth = 540.dp,
                             onOpenChanged = onPopupOpenChanged,
                         ) { close ->
-                            PopupTitle("播放源")
+                            PopupTitle("选择版本")
                             SourceSection(controller, close)
                         }
+                    }
+                    ToolbarPopupAction(
+                        label = activeQualityLabel,
+                        enabled = playEnabled,
+                        popupWidth = 360.dp,
+                        onOpenChanged = onPopupOpenChanged,
+                    ) { close ->
+                        PopupTitle("视频质量")
+                        QualitySection(controller, close)
                     }
                     ToolbarPopupAction(
                         symbol = Glyphs.Settings,
@@ -1580,6 +1601,12 @@ private fun SettingsSection(
         checked = state.dolbyVision,
         onCheckedChange = { controller.setDolbyVision(it) },
     )
+    AdvancedSwitchRow(
+        title = "网盘 / STRM 走 NAS 代理",
+        description = "关闭时优先 302 直连；直连转圈或内网 STRM 不可达时开启",
+        checked = state.useNasLocal,
+        onCheckedChange = { controller.setUseNasLocal(it) },
+    )
 }
 
 @Composable
@@ -1705,10 +1732,15 @@ private fun VideoDetails(state: PlayerUiState, controller: PlayerController) {
         )
         DetailLine(
             "传输",
-            if (!plan.isTranscoding) {
-                "原画直出（无损）"
-            } else {
-                "兼容转码 (${plan.transcodeResolution.ifBlank { "HLS" }})"
+            when {
+                plan.isTranscoding -> "兼容转码 (${plan.transcodeResolution.ifBlank { "HLS" }})"
+                plan.target.isCloudDirect && plan.target.cloudType == CloudStorageInfo.TYPE_STRM ->
+                    if (plan.target.isHlsStream) "STRM 直连 (HLS)" else "STRM 直连"
+                plan.target.isCloudDirect ->
+                    if (plan.target.isHlsStream) "云盘直连 (HLS)" else "云盘直连"
+                plan.target.cloudType == CloudStorageInfo.TYPE_STRM -> "STRM · NAS 代理"
+                plan.target.cloudType > 0 -> "云盘 · NAS 代理"
+                else -> "原画直出（无损）"
             },
         )
     }
@@ -2015,6 +2047,84 @@ private fun EpisodeSection(
     }
 }
 
+@Composable
+private fun QualitySection(
+    controller: PlayerController,
+    close: () -> Unit,
+) {
+    val state by controller.state.collectAsStateWithLifecycle()
+    val plan = state.plan
+    val options = plan?.qualityOptions.orEmpty()
+    if (plan == null || options.isEmpty()) {
+        Text("暂无可选画质", color = AppColors.textTertiary, fontSize = 14.sp)
+        return
+    }
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        options.forEach { option ->
+            val selected = option.id == plan.selectedQualityId
+            val rowShape = RoundedCornerShape(14.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(rowShape)
+                    .background(
+                        if (selected) AppColors.brandBlue.copy(alpha = 0.14f) else AppColors.surfaceElevated,
+                    )
+                    .border(
+                        width = if (selected) 1.5.dp else 1.dp,
+                        color = if (selected) AppColors.brandBlue else AppColors.divider,
+                        shape = rowShape,
+                    )
+                    .spatialHoverEffect()
+                    .clickable {
+                        controller.selectQuality(option)
+                        close()
+                    }
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = option.label,
+                        color = if (selected) AppColors.brandBlue else AppColors.textPrimary,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                        fontSize = 15.sp,
+                    )
+                    if (option.detail.isNotBlank()) {
+                        Text(
+                            text = option.detail,
+                            color = AppColors.textTertiary,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+                if (selected) {
+                    Text(
+                        text = "当前",
+                        color = AppColors.brandBlue,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+    }
+    Text(
+        text = if (options.size == 1) {
+            "当前媒体仅提供原画直出（默认最高画质）。"
+        } else {
+            "默认采用最高画质原画直出；网络波动时可手动切换至其他清晰度。"
+        },
+        color = AppColors.textTertiary,
+        fontSize = 12.sp,
+        lineHeight = 17.sp,
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SourceSection(
@@ -2023,8 +2133,57 @@ private fun SourceSection(
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val plan = state.plan
-    if (plan == null || plan.videoTracks.isEmpty()) {
-        Text("没有可切换的播放源", color = AppColors.textTertiary, fontSize = 14.sp)
+    if (plan == null || (plan.sourceOptions.isEmpty() && plan.videoTracks.isEmpty())) {
+        Text("没有可切换的版本", color = AppColors.textTertiary, fontSize = 14.sp)
+        return
+    }
+    val options = plan.sourceOptions
+    if (options.isNotEmpty()) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            options.forEach { option ->
+                FormatChip(
+                    label = option.label,
+                    selected = option.index == plan.sourceIndex,
+                ) {
+                    controller.selectSource(option.index)
+                    close()
+                }
+            }
+        }
+        val current = options.firstOrNull { it.index == plan.sourceIndex } ?: options.firstOrNull()
+        if (current != null) {
+            val location = current.filePath.ifBlank { current.fileName }
+            val sizeText = formatFileSize(current.fileSize)
+            if (location.isNotBlank() || sizeText.isNotBlank()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(AppColors.surfaceControl)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (location.isNotBlank()) {
+                        Text(
+                            text = "文件：$location",
+                            color = AppColors.textSecondary,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                        )
+                    }
+                    if (sizeText.isNotBlank()) {
+                        Text(
+                            text = "大小：$sizeText",
+                            color = AppColors.textTertiary,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+            }
+        }
         return
     }
     FlowRow(
@@ -2037,7 +2196,7 @@ private fun SourceSection(
                 track.codecName.uppercase(),
             ).filter { it.isNotBlank() }.joinToString(" · ")
             FormatChip(
-                label = label.ifBlank { "片源 ${index + 1}" },
+                label = label.ifBlank { "版本 ${index + 1}" },
                 selected = index == plan.sourceIndex,
             ) {
                 controller.selectSource(index)

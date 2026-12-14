@@ -5,8 +5,10 @@ import com.qiaokes.fntv.spatial.domain.model.Episode
 import com.qiaokes.fntv.spatial.domain.model.ItemListPage
 import com.qiaokes.fntv.spatial.domain.model.MediaItem
 import com.qiaokes.fntv.spatial.domain.model.MediaLibrary
+import com.qiaokes.fntv.spatial.domain.model.MediaSourceOption
 import com.qiaokes.fntv.spatial.domain.model.PlayInfo
 import com.qiaokes.fntv.spatial.domain.model.PlayListItem
+import com.qiaokes.fntv.spatial.domain.model.PlaybackQualityOption
 import com.qiaokes.fntv.spatial.domain.model.Season
 import com.qiaokes.fntv.spatial.domain.model.VideoFormat
 import com.qiaokes.fntv.spatial.domain.model.VrProjectionType
@@ -25,13 +27,14 @@ interface MediaRepository {
     ): ItemListPage
 
     suspend fun detail(guid: String): MediaItem?
+    suspend fun streamSources(itemGuid: String): List<MediaSourceOption>
     suspend fun seasons(tvGuid: String): List<Season>
     suspend fun episodes(seasonGuid: String): List<Episode>
     suspend fun loadEpisodesForPlayback(playInfo: PlayInfo): List<Episode>
     suspend fun search(query: String): List<MediaItem>
     suspend fun resolvePlayback(
         itemGuid: String,
-        sourceIndex: Int,
+        sourceIndex: Int = -1,
         preferredFormat: VideoFormat,
         forceHevcToH264: Boolean = false,
         forceSdr: Boolean = true,
@@ -42,6 +45,8 @@ interface MediaRepository {
         autoSubtitle: Boolean = true,
         forceCompatibleTranscode: Boolean = false,
         startTimestampSec: Int = 0,
+        useNasLocal: Boolean = false,
+        preferredQuality: PlaybackQualityOption? = null,
     ): PlaybackPlan
 
     suspend fun recordProgress(
@@ -95,6 +100,9 @@ data class PlaybackPlan(
     val transcodeBitrate: Long = 0L,
     val isAnimeContentHint: Boolean = false,
     val vrProjection: VrProjectionType = VrProjectionType.ERP,
+    val sourceOptions: List<MediaSourceOption> = emptyList(),
+    val qualityOptions: List<PlaybackQualityOption> = listOf(PlaybackQualityOption.ORIGINAL),
+    val selectedQualityId: String = PlaybackQualityOption.ORIGINAL_ID,
 ) {
     val isDemo: Boolean get() = target.url.startsWith("asset:///demo/") && DemoLibrary.byId(itemGuid)?.uri == target.url
 }

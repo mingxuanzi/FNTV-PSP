@@ -159,12 +159,14 @@ fun AppRoot() {
         itemGuid: String,
         startPositionSec: Int? = null,
         autoSubtitleQuery: String? = null,
+        sourceIndex: Int = -1,
     ) {
         if (itemGuid.isBlank()) return
         stageError = ""
         playerRequested = true
         model.player.play(
-            itemGuid,
+            itemGuid = itemGuid,
+            sourceIndex = sourceIndex,
             startPositionSec = startPositionSec,
             autoSubtitleQuery = autoSubtitleQuery,
         )
@@ -287,7 +289,9 @@ fun AppRoot() {
                     onSelectLibrary = { homeLibraryGuid = it },
                     push = ::push,
                     pop = ::pop,
-                    openPlayer = { guid, start -> openPlayer(guid, start) },
+                    openPlayer = { guid, start, sourceIndex ->
+                        openPlayer(guid, startPositionSec = start, sourceIndex = sourceIndex)
+                    },
                     onBrowseDemos = if (AppGraph.debugBuild && !AppGraph.demoLibraryEnabled) ({ browsingDemos = true }) else null,
                     onLogout = { model.player.stop() },
                 )

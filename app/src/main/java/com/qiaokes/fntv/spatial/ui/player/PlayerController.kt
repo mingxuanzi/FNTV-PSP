@@ -14,6 +14,7 @@ import com.qiaokes.fntv.spatial.data.remote.LocalPlaybackProxy
 import com.qiaokes.fntv.spatial.data.repository.MediaRepository
 import com.qiaokes.fntv.spatial.data.repository.PlaybackPlan
 import com.qiaokes.fntv.spatial.domain.model.DecoderMode
+import com.qiaokes.fntv.spatial.domain.model.PlaybackQualityOption
 import com.qiaokes.fntv.spatial.domain.model.SmartSrProfile
 import com.qiaokes.fntv.spatial.domain.model.DepthModel
 import com.qiaokes.fntv.spatial.domain.model.Stereo3DLevel
@@ -64,6 +65,7 @@ enum class PlayerPanel {
     EPISODES,
     SUBTITLES,
     SOURCES,
+    QUALITY,
 }
 
 /**
@@ -121,6 +123,7 @@ data class PlayerUiState(
     val decoderMode: DecoderMode = DecoderMode.HARDWARE,
     val showVideoDetails: Boolean = false,
     val dolbyVision: Boolean = false,
+    val useNasLocal: Boolean = false,
     val stereo3DLevel: Stereo3DLevel = Stereo3DLevel.OFF,
     val depthModel: DepthModel = DepthModel.DEFAULT,
     val superResolutionMode: SuperResolutionMode = SuperResolutionMode.OFF,
@@ -195,6 +198,7 @@ class PlayerController(
             .getOrDefault(DecoderMode.HARDWARE),
         showVideoDetails = configStore.getShowVideoDetails(),
         dolbyVision = configStore.getDolbyVision(),
+        useNasLocal = configStore.getUseNasLocal(),
         stereo3DLevel = Stereo3DLevel.OFF,
         depthModel = DepthModel.fromStored(configStore.getDepthModel()),
         superResolutionMode = SuperResolutionMode.fromStored(configStore.getSuperResolutionMode()),
@@ -256,6 +260,10 @@ class PlayerController(
     private var pendingSeekTargetMs: Long = -1L
     private var pendingSeekDeadlineMs: Long = 0L
     private var directPlayFallbackAttempted = false
+    private var hlsUpgradeAttempted = false
+    private var lastRequestedItemGuid: String? = null
+    private var lastRequestedSourceIndex: Int = -1
+    private var selectedQuality: PlaybackQualityOption? = null
     private var transcodeRecoveryCount = 0
     private var lastTranscodeRecoveryAtMs = 0L
     private var lastNonZeroVolume = configStore.getPlayerVolume().takeIf { it > 0.02f } ?: 0.7f
@@ -348,7 +356,7 @@ class PlayerController(
 
     fun play(
         itemGuid: String,
-        sourceIndex: Int = 0,
+        sourceIndex: Int = -1,
         startPositionSec: Int? = null,
         preferredFormat: VideoFormat? = null,
         subtitleGuid: String? = null,
@@ -357,12 +365,17 @@ class PlayerController(
         audioGuid: String? = null,
         forceCompatibleTranscode: Boolean = false,
         preserveTranscodeRecovery: Boolean = false,
+        preferredQuality: PlaybackQualityOption? = null,
     ) {
         pendingSubtitleQuery = autoSubtitleQuery
+        lastRequestedItemGuid = itemGuid
+        lastRequestedSourceIndex = sourceIndex
+        selectedQuality = preferredQuality?.takeUnless { it.isOriginal }
         prepareJob?.cancel()
         val currentGeneration = ++generation
         if (!forceCompatibleTranscode) {
             directPlayFallbackAttempted = false
+            hlsUpgradeAttempted = false
         }
         if (!preserveTranscodeRecovery) {
             transcodeRecoveryCount = 0
@@ -415,6 +428,8 @@ class PlayerController(
                         autoSubtitle = autoSubtitle,
                         forceCompatibleTranscode = forceCompatibleTranscode,
                         startTimestampSec = startPositionSec ?: 0,
+                        useNasLocal = _state.value.useNasLocal,
+                        preferredQuality = preferredQuality,
                     )
                 }
                 if (currentGeneration != generation) return@launch
@@ -428,7 +443,7 @@ class PlayerController(
                 }
                 val useExoEngine = resolvedFormat != VideoFormat.MV_HEVC_3D
                 val directVrMode = resolvedFormat.isImmersive
-                val isHls = plan.target.url.contains(".m3u8", ignoreCase = true)
+                val isHls = plan.target.isHlsStream
                 // Direct Play on ExoPlayer connects straight to the NAS/cloud via
                 // pooled Keep-Alive OkHttp (zero loopback hop). HLS transcode and
                 // CypressMediaPlayer (MV-HEVC) use the Keep-Alive loopback proxy.
@@ -974,6 +989,27 @@ class PlayerController(
         restartCurrent()
     }
 
+    fun setUseNasLocal(value: Boolean) {
+        if (_state.value.useNasLocal == value) return
+        configStore.setUseNasLocal(value)
+        _state.value = _state.value.copy(useNasLocal = value)
+        if (_state.value.plan != null) {
+            restartCurrent()
+        } else {
+            val itemGuid = lastRequestedItemGuid
+            if (!itemGuid.isNullOrBlank() &&
+                (_state.value.phase == PlayerPhase.ERROR || _state.value.phase == PlayerPhase.LOADING)
+            ) {
+                play(
+                    itemGuid = itemGuid,
+                    sourceIndex = lastRequestedSourceIndex,
+                    preferredFormat = _state.value.format,
+                    audioGuid = _state.value.selectedAudioGuid,
+                )
+            }
+        }
+    }
+
     private fun restartCurrent() {
         val plan = _state.value.plan ?: return
         val positionSec = (_progress.value.positionMs / 1000L).toInt()
@@ -983,6 +1019,26 @@ class PlayerController(
             startPositionSec = positionSec,
             preferredFormat = _state.value.format,
             audioGuid = _state.value.selectedAudioGuid,
+            preferredQuality = selectedQuality,
+        )
+    }
+
+    fun selectQuality(option: PlaybackQualityOption) {
+        val plan = _state.value.plan ?: return
+        if (plan.selectedQualityId == option.id) {
+            _state.value = _state.value.copy(panel = PlayerPanel.CONTROLS)
+            return
+        }
+        _state.value = _state.value.copy(panel = PlayerPanel.CONTROLS)
+        play(
+            itemGuid = plan.playInfo.guid.ifBlank { plan.itemGuid },
+            sourceIndex = plan.sourceIndex,
+            startPositionSec = (_progress.value.positionMs / 1000L).toInt(),
+            preferredFormat = _state.value.format,
+            subtitleGuid = _state.value.selectedSubtitleGuid,
+            autoSubtitle = !_state.value.subtitlesDisabled,
+            audioGuid = _state.value.selectedAudioGuid,
+            preferredQuality = option,
         )
     }
 
@@ -1001,9 +1057,10 @@ class PlayerController(
         val format = if (plan.isDemo) VideoFormat.AUTO else _state.value.format
         play(
             itemGuid = episode.guid,
-            sourceIndex = plan.sourceIndex,
+            sourceIndex = -1,
             startPositionSec = episode.watchedTs,
             preferredFormat = format,
+            preferredQuality = null,
         )
     }
 
@@ -1029,6 +1086,7 @@ class PlayerController(
             sourceIndex = index,
             startPositionSec = (_progress.value.positionMs / 1000L).toInt(),
             preferredFormat = _state.value.format,
+            preferredQuality = null,
         )
     }
 
@@ -1181,6 +1239,8 @@ class PlayerController(
         reportProgress(force = true)
         generation++
         prepareJob?.cancel()
+        lastRequestedItemGuid = null
+        selectedQuality = null
         synchronized(this) { attachedSurfaces.clear() }
         val keepFormat = _state.value.format
         releasePlayerInternal()
@@ -1219,6 +1279,7 @@ class PlayerController(
         isHls -> null
         else -> FntvOkHttpDataSource.Factory(
             client = proxy.sharedRelayClient(),
+            cloudProbeClient = proxy.cloudProbeClient(),
             primary = plan.target,
             fallback = plan.fallbackTarget,
         )
@@ -1236,7 +1297,7 @@ class PlayerController(
         nativeStereoLayout: StereoMode = plan.format.stereo,
         audioGuid: String = plan.selectedAudioGuid,
     ) {
-        val isHls = plan.target.url.contains(".m3u8", ignoreCase = true)
+        val isHls = plan.target.isHlsStream
         val track = plan.videoTracks.getOrNull(plan.sourceIndex)
         val startPaused = _state.value.phase == PlayerPhase.PAUSED
         val engine = Stereo2D3DPlaybackEngine(
@@ -1469,7 +1530,7 @@ class PlayerController(
         val resumePosMs = _progress.value.positionMs.coerceAtLeast(0L)
         val volume = _state.value.volume
         val nextGen = ++generation
-        val isHls = plan.target.url.contains(".m3u8", ignoreCase = true)
+        val isHls = plan.target.isHlsStream
 
         runCatching { player?.pause() }
         runCatching { player?.unregisterCypressMediaPlayerCallback() }
@@ -1673,6 +1734,28 @@ class PlayerController(
                 "Cinema4K engine error: ${error.message} (kind=${error.kind}, http=${error.httpStatusCode})",
             )
             val activePlan = _state.value.plan
+            if (activePlan != null &&
+                error.kind == PlaybackErrorKind.HLS_MISMATCH &&
+                error.resolvedHlsTarget != null &&
+                !hlsUpgradeAttempted
+            ) {
+                hlsUpgradeAttempted = true
+                Log.i(TAG, "Direct stream resolved to HLS playlist; switching engine to HLS mode in place")
+                val updatedPlan = activePlan.copy(target = error.resolvedHlsTarget)
+                proxyUrl?.let { runCatching { proxy.unregister(it) } }
+                proxyUrl = withContext(Dispatchers.IO) {
+                    proxy.register(updatedPlan.target, updatedPlan.fallbackTarget)
+                }
+                if (currentGeneration != generation) return@launch
+                _state.value = _state.value.copy(plan = updatedPlan, error = null)
+                val effectiveFormat = _state.value.effectiveFormat()
+                switchPlaybackBackendInPlace(
+                    useCinemaEngine = effectiveFormat != VideoFormat.MV_HEVC_3D,
+                    directSurfaceMode = effectiveFormat.isImmersive,
+                    nativeStereoLayout = effectiveFormat.stereo,
+                )
+                return@launch
+            }
             val now = System.currentTimeMillis()
             if (activePlan != null &&
                 lastTranscodeRecoveryAtMs > 0L &&
@@ -1707,6 +1790,7 @@ class PlayerController(
                     audioGuid = _state.value.selectedAudioGuid,
                     forceCompatibleTranscode = true,
                     preserveTranscodeRecovery = true,
+                    preferredQuality = selectedQuality,
                 )
                 return@launch
             }
@@ -1793,7 +1877,7 @@ class PlayerController(
         }
         val track = plan.subtitleTracks.firstOrNull { it.guid == effectiveGuid }
         val gen = ++subtitleGeneration
-        val isHlsTarget = plan.target.url.contains(".m3u8", ignoreCase = true)
+        val isHlsTarget = plan.target.isHlsStream
         Log.i(
             TAG,
             "subtitle load guid=${effectiveGuid.take(8)} tracks=${plan.subtitleTracks.size} " +

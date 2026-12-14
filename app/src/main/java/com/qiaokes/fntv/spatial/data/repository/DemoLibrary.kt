@@ -69,6 +69,8 @@ internal object DemoLibrary {
                 episodes = playlist, currentIndex = films.indexOf(this), format = format, sourceIndex = 0,
                 title = title, subtitle = "原创样片 · ${format.label}", startPositionSec = 0, durationSec = seconds,
                 skipStartSec = null, skipEndSec = null, selectedSubtitleGuid = selected, selectedAudioGuid = audio.guid,
+                sourceOptions = MediaSourceCatalog.buildSourceOptions(listOf(video), listOfNotNull(stream.fileStream)),
+                qualityOptions = MediaSourceCatalog.buildQualityOptions(video, stream),
             )
         }
     }

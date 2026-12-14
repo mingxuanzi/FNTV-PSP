@@ -87,6 +87,15 @@ class TranscodePlaybackRecoveryTest {
         )
         assertEquals(PlaybackErrorKind.DECODE, decoder.kind)
         assertTrue(decoder.message.startsWith("解码播放失败"))
+
+        val unsupportedContainer = classifyPlaybackError(
+            errorCode = PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+            errorCodeName = "ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED",
+            httpStatusCode = null,
+            hasIoCause = true,
+        )
+        assertEquals(PlaybackErrorKind.DECODE, unsupportedContainer.kind)
+        assertTrue(unsupportedContainer.message.contains("封装格式"))
     }
 
     @Test

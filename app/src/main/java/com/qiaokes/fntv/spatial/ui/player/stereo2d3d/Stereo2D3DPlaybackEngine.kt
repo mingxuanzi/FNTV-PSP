@@ -38,8 +38,12 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.text.TextOutput
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
+import com.qiaokes.fntv.spatial.data.remote.StreamTarget
+import com.qiaokes.fntv.spatial.data.remote.UnexpectedHlsStreamException
 import com.qiaokes.fntv.spatial.domain.model.AudioTrack
 import com.qiaokes.fntv.spatial.domain.model.SmartSrProfile
 import com.qiaokes.fntv.spatial.domain.model.DepthModel
@@ -55,6 +59,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal enum class PlaybackErrorKind {
     DECODE,
     SESSION_EXPIRED,
+    HLS_MISMATCH,
     NETWORK,
     OTHER,
 }
@@ -64,10 +69,22 @@ internal data class PlaybackErrorInfo(
     val message: String,
     val httpStatusCode: Int? = null,
     val errorCodeName: String = "",
+    val resolvedHlsTarget: StreamTarget? = null,
 )
 
 @OptIn(UnstableApi::class)
 internal fun classifyPlaybackException(error: PlaybackException): PlaybackErrorInfo {
+    val hlsMismatch = generateSequence<Throwable>(error) { it.cause }
+        .filterIsInstance<UnexpectedHlsStreamException>()
+        .firstOrNull()
+    if (hlsMismatch != null) {
+        return PlaybackErrorInfo(
+            kind = PlaybackErrorKind.HLS_MISMATCH,
+            message = "检测到 HLS 播放列表，正在切换播放模式…",
+            errorCodeName = error.errorCodeName,
+            resolvedHlsTarget = hlsMismatch.resolvedTarget,
+        )
+    }
     val invalidResponse = generateSequence<Throwable>(error) { it.cause }
         .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
         .firstOrNull()
@@ -96,6 +113,16 @@ internal fun classifyPlaybackError(
         kind = PlaybackErrorKind.NETWORK,
         message = "媒体流请求失败（HTTP $httpStatusCode）",
         httpStatusCode = httpStatusCode,
+        errorCodeName = errorCodeName,
+    )
+    errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED -> PlaybackErrorInfo(
+        kind = PlaybackErrorKind.DECODE,
+        message = "当前封装格式暂不支持直出（$errorCodeName）",
+        errorCodeName = errorCodeName,
+    )
+    errorCode in 3000..3999 -> PlaybackErrorInfo(
+        kind = PlaybackErrorKind.DECODE,
+        message = "媒体容器解析失败（$errorCodeName）",
         errorCodeName = errorCodeName,
     )
     errorCode in 2000..2999 || hasIoCause -> PlaybackErrorInfo(
@@ -419,10 +446,24 @@ internal class Stereo2D3DPlaybackEngine(
             },
         )
 
+        val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy() {
+            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                val exception = loadErrorInfo.exception
+                if (exception is UnexpectedHlsStreamException) return C.TIME_UNSET
+                if (exception is HttpDataSource.InvalidResponseCodeException &&
+                    exception.responseCode in setOf(401, 403, 404, 410)
+                ) {
+                    return C.TIME_UNSET
+                }
+                return super.getRetryDelayMsFor(loadErrorInfo)
+            }
+        }
+
         val player = ExoPlayer.Builder(appContext, renderersFactory)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(
                 DefaultMediaSourceFactory(dataSourceFactory)
+                    .setLoadErrorHandlingPolicy(loadErrorPolicy)
                     .setSubtitleParserFactory(CinemaSubtitleParserFactory()),
             )
             .build()

@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.qiaokes.fntv.spatial.data.repository.MediaRepository
+import com.qiaokes.fntv.spatial.data.repository.MediaSourceCatalog
 import com.qiaokes.fntv.spatial.domain.model.MediaType
 import com.qiaokes.fntv.spatial.platform.AppGraph
 import kotlinx.coroutines.CancellationException
@@ -23,6 +24,7 @@ class DetailViewModel(
     val state: StateFlow<DetailUiState> = _state.asStateFlow()
     private var loadJob: Job? = null
     private var seasonJob: Job? = null
+    private var sourceJob: Job? = null
 
     init {
         load()
@@ -32,6 +34,7 @@ class DetailViewModel(
         when (event) {
             DetailEvent.Refresh -> load()
             is DetailEvent.SelectSeason -> selectSeason(event.index)
+            is DetailEvent.SelectSource -> selectSource(event.index)
             DetailEvent.ToggleFavorite -> toggleFavorite()
             DetailEvent.ToggleWatched -> toggleWatched()
             is DetailEvent.Play -> Unit
@@ -41,7 +44,14 @@ class DetailViewModel(
     private fun load() {
         loadJob?.cancel()
         seasonJob?.cancel()
-        _state.value = _state.value.copy(loading = true, error = "")
+        sourceJob?.cancel()
+        _state.value = _state.value.copy(
+            loading = true,
+            error = "",
+            sources = emptyList(),
+            selectedSourceIndex = 0,
+            sourcesTargetGuid = "",
+        )
         loadJob = viewModelScope.launch {
             try {
                 val item = withContext(Dispatchers.IO) { repository.detail(guid) }
@@ -59,7 +69,7 @@ class DetailViewModel(
                 when (item.type) {
                     MediaType.TV -> loadSeasons(item.guid)
                     MediaType.SEASON -> loadEpisodes(item.guid)
-                    else -> Unit
+                    else -> loadSources(item.guid)
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -100,6 +110,7 @@ class DetailViewModel(
                     episodes = episodes,
                     error = "",
                 )
+                episodes.firstOrNull()?.guid?.let { loadSources(it) }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Throwable) {
@@ -116,6 +127,7 @@ class DetailViewModel(
         try {
             val episodes = withContext(Dispatchers.IO) { repository.episodes(seasonGuid) }
             _state.value = _state.value.copy(episodesLoading = false, episodes = episodes)
+            episodes.firstOrNull()?.guid?.let { loadSources(it) }
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Throwable) {
@@ -155,12 +167,45 @@ class DetailViewModel(
         }
     }
 
+    private fun loadSources(targetGuid: String) {
+        if (targetGuid.isBlank()) return
+        sourceJob?.cancel()
+        _state.value = _state.value.copy(sourcesLoading = true, sourcesTargetGuid = targetGuid)
+        sourceJob = viewModelScope.launch {
+            val sources = withContext(Dispatchers.IO) {
+                runCatching { repository.streamSources(targetGuid) }.getOrDefault(emptyList())
+            }
+            if (_state.value.sourcesTargetGuid != targetGuid) return@launch
+            val defaultIndex = MediaSourceCatalog.pickDefaultSourceIndex(sources)
+            _state.value = _state.value.copy(
+                sourcesLoading = false,
+                sources = sources,
+                selectedSourceIndex = defaultIndex,
+            )
+        }
+    }
+
+    private fun selectSource(index: Int) {
+        val current = _state.value
+        if (index !in current.sources.indices) return
+        _state.value = current.copy(selectedSourceIndex = index)
+    }
+
     fun firstPlayableGuid(): String? {
         val state = _state.value
         val item = state.item ?: return null
         return when (item.type) {
             MediaType.TV, MediaType.SEASON -> state.episodes.firstOrNull()?.guid
             else -> item.guid
+        }
+    }
+
+    fun firstPlayableSourceIndex(targetGuid: String): Int {
+        val current = _state.value
+        return if (current.sourcesTargetGuid == targetGuid && current.sources.isNotEmpty()) {
+            current.selectedSourceIndex.coerceIn(0, current.sources.lastIndex)
+        } else {
+            -1
         }
     }
 

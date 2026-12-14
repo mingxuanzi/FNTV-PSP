@@ -2,20 +2,28 @@ package com.qiaokes.fntv.spatial.data.repository
 
 import android.util.Log
 import com.qiaokes.fntv.spatial.data.remote.FntvApi
+import com.qiaokes.fntv.spatial.data.remote.FntvHttp
 import com.qiaokes.fntv.spatial.domain.model.Episode
 import com.qiaokes.fntv.spatial.domain.model.ItemListPage
 import com.qiaokes.fntv.spatial.domain.model.DecoderMode
 import com.qiaokes.fntv.spatial.domain.model.MediaItem
 import com.qiaokes.fntv.spatial.domain.model.MediaLibrary
+import com.qiaokes.fntv.spatial.domain.model.MediaSourceOption
 import com.qiaokes.fntv.spatial.domain.model.MediaType
 import com.qiaokes.fntv.spatial.domain.model.PlayInfo
 import com.qiaokes.fntv.spatial.domain.model.PlayListItem
+import com.qiaokes.fntv.spatial.domain.model.PlaybackQualityOption
 import com.qiaokes.fntv.spatial.domain.model.ProjectionMode
 import com.qiaokes.fntv.spatial.domain.model.Season
 import com.qiaokes.fntv.spatial.domain.model.StereoMode
+import com.qiaokes.fntv.spatial.domain.model.StreamFileInfo
+import com.qiaokes.fntv.spatial.domain.model.StreamInfo
 import com.qiaokes.fntv.spatial.domain.model.VideoFormat
+import com.qiaokes.fntv.spatial.domain.model.VideoTrack
 import com.qiaokes.fntv.spatial.domain.model.VrProjectionType
 import com.qiaokes.fntv.spatial.platform.DeviceCodecCapabilities
+import com.qiaokes.fntv.spatial.ui.common.formatBitrate
+import com.qiaokes.fntv.spatial.ui.common.formatFileSize
 
 class MediaRepositoryImpl(
     private val authRepository: AuthRepositoryImpl,
@@ -25,6 +33,7 @@ class MediaRepositoryImpl(
 ) : MediaRepository {
     private companion object {
         const val TAG = "MediaRepository"
+        val UNSUPPORTED_DIRECT_CONTAINERS = setOf("rmvb", "rm", "wmv", "asf", "vob", "iso")
     }
 
     private val catalog by lazy { DemoCatalog() }
@@ -90,6 +99,16 @@ class MediaRepositoryImpl(
         return api().getItemDetail(guid)
     }
 
+    override suspend fun streamSources(itemGuid: String): List<MediaSourceOption> {
+        if (demo != null) {
+            val film = DemoLibrary.byId(itemGuid) ?: return emptyList()
+            val plan = film.playback(autoSubtitle = false, subtitleGuid = "")
+            return MediaSourceCatalog.buildSourceOptions(plan.videoTracks, listOfNotNull(plan.streamInfo.fileStream))
+        }
+        val streamList = runCatching { api().getStreamList(itemGuid) }.getOrNull() ?: return emptyList()
+        return MediaSourceCatalog.buildSourceOptions(streamList.videoStreams, streamList.files)
+    }
+
     override suspend fun seasons(tvGuid: String): List<Season> =
         if (demo != null) emptyList() else api().getSeasonList(tvGuid)
 
@@ -111,6 +130,8 @@ class MediaRepositoryImpl(
         autoSubtitle: Boolean,
         forceCompatibleTranscode: Boolean,
         startTimestampSec: Int,
+        useNasLocal: Boolean,
+        preferredQuality: PlaybackQualityOption?,
     ): PlaybackPlan {
         if (debugBuild && authRepository.currentAccount() != null) {
             DemoLibrary.byId(itemGuid)?.let { return it.playback(autoSubtitle, subtitleGuid) }
@@ -120,14 +141,54 @@ class MediaRepositoryImpl(
         val playInfo = api.getPlayInfo(itemGuid)
             ?: throw IllegalStateException("无法获取播放信息")
         val streamList = api.getStreamList(playInfo.guid.ifBlank { itemGuid })
-        val videoTracks = streamList.videoStreams
-        if (videoTracks.isEmpty()) {
-            throw IllegalStateException("该媒体没有可播放的视频流")
+        val rawVideoTracks = streamList.videoStreams
+        val catalogOptions = MediaSourceCatalog.buildSourceOptions(rawVideoTracks, streamList.files)
+        val (videoTracks, selectedIndex, streamInfo) = if (rawVideoTracks.isNotEmpty()) {
+            val idx = if (sourceIndex in rawVideoTracks.indices) {
+                sourceIndex
+            } else {
+                MediaSourceCatalog.pickDefaultSourceIndex(catalogOptions).coerceIn(0, rawVideoTracks.lastIndex)
+            }
+            val chosen = rawVideoTracks[idx]
+            val info = api.getStream(chosen.mediaGuid, account.account)
+                ?: throw IllegalStateException("无法获取媒体流地址")
+            Triple(rawVideoTracks, idx, info)
+        } else {
+            // Unprobed STRM items can have an empty video_streams list while still
+            // carrying a playable media_guid on play/info or stream/list.files.
+            val fallbackMediaGuid = playInfo.mediaGuid.ifBlank {
+                streamList.files.firstOrNull { it.guid.isNotBlank() }?.guid.orEmpty()
+            }
+            if (fallbackMediaGuid.isBlank()) {
+                throw IllegalStateException("该媒体没有可播放的视频流")
+            }
+            Log.i("FntvPlayer", "video_streams empty; resolving via fallback media_guid=${fallbackMediaGuid.take(12)}")
+            val info = api.getStream(fallbackMediaGuid, account.account)
+                ?: throw IllegalStateException("无法获取媒体流地址")
+            val synthesized = info.videoStream?.let { track ->
+                if (track.mediaGuid.isBlank()) track.copy(mediaGuid = fallbackMediaGuid) else track
+            } ?: VideoTrack(
+                guid = playInfo.videoGuid,
+                mediaGuid = fallbackMediaGuid,
+                title = playInfo.item?.title.orEmpty(),
+                durationSec = playInfo.durationSec,
+            )
+            Triple(listOf(synthesized), 0, info)
         }
-        val selectedIndex = sourceIndex.coerceIn(0, videoTracks.lastIndex)
         val selected = videoTracks[selectedIndex]
-        val streamInfo = api.getStream(selected.mediaGuid, account.account)
-            ?: throw IllegalStateException("无法获取媒体流地址")
+        val resolvedSourceOptions = if (catalogOptions.isNotEmpty()) {
+            catalogOptions
+        } else {
+            MediaSourceCatalog.buildSourceOptions(videoTracks, listOfNotNull(streamInfo.fileStream))
+        }
+        val selectedSourceFile = streamList.files.firstOrNull { it.guid == selected.mediaGuid }
+            ?: streamList.files.getOrNull(selectedIndex)
+        val qualityOptions = MediaSourceCatalog.buildQualityOptions(selected, streamInfo)
+        val requestedQuality = preferredQuality
+            ?.takeUnless { it.isOriginal }
+            ?.let { chosen ->
+                qualityOptions.firstOrNull { it.id == chosen.id } ?: chosen
+            }
         val resolvedSubtitleTracks = streamList.subtitleStreams.ifEmpty { streamInfo.subtitleStreams }
         // Reuse the NAS-remembered subtitle when autoSubtitle is active, but prefer
         // text subtitles so we never silently force NAS transcoding for a bitmap track.
@@ -144,11 +205,32 @@ class MediaRepositoryImpl(
                 }
             }
         }
-        val (directTarget, directFallback) = api.makeStreamTargets(
+        val (baseDirectTarget, directFallback) = api.makeStreamTargets(
             mediaGuid = selected.mediaGuid,
             stream = streamInfo,
-            files = streamList.files,
-            useNasLocal = false,
+            files = listOfNotNull(selectedSourceFile) + streamList.files,
+            useNasLocal = useNasLocal,
+        )
+        val directTarget = if (requestedQuality?.directLinkUrl != null && !useNasLocal) {
+            baseDirectTarget.copy(
+                url = api.absoluteUrl(requestedQuality.directLinkUrl),
+                isCloudDirect = true,
+                isHls = requestedQuality.isM3u8 || requestedQuality.directLinkUrl.contains(".m3u8", ignoreCase = true),
+            )
+        } else {
+            baseDirectTarget
+        }
+        val firstDirect = streamInfo.directLinks.firstOrNull()
+        Log.i(
+            "FntvPlayer",
+            "stream route cloudDirect=${directTarget.isCloudDirect} cloudType=${directTarget.cloudType} " +
+                "useNasLocal=$useNasLocal hls=${directTarget.isHlsStream} " +
+                "source=$selectedIndex/${videoTracks.size} quality=${requestedQuality?.id ?: PlaybackQualityOption.ORIGINAL_ID} " +
+                "directLinks=${streamInfo.directLinks.size} " +
+                "firstDirect=${firstDirect?.url?.takeIf { it.isNotBlank() }?.let { FntvApi.redactUrlForLog(it) } ?: "empty"} " +
+                "firstExp=${firstDirect?.expiredAt ?: 0L} " +
+                "target=${FntvApi.redactUrlForLog(directTarget.url)} " +
+                "fallback=${directFallback?.let { FntvApi.redactUrlForLog(it.url) } ?: "none"}",
         )
 
         val fileNameHint = directTarget.fileName.ifBlank { playInfo.item?.fileName.orEmpty() }
@@ -213,7 +295,9 @@ class MediaRepositoryImpl(
         // VR180/VR360, 4K/8K HDR10/HLG/DV8.1, MV-HEVC 3D, and PGS subtitles)
         // stream 100% lossless Direct Play; transcoding is only used when hardware
         // cannot decode the format or as an automatic runtime error fallback.
-        val needsCompatibleStream = forceCompatibleTranscode ||
+        val explicitTranscodeQuality = requestedQuality?.takeIf { it.directLinkUrl == null }
+        val needsCompatibleStream = explicitTranscodeQuality != null ||
+            forceCompatibleTranscode ||
             isH264Hi10P ||
             // Software mode must never force HDR/DV/HEVC 10-bit through the
             // NAS transcoder: ExoPlayer still uses hardware HEVC for these.
@@ -283,17 +367,21 @@ class MediaRepositoryImpl(
                         ?: list.maxByOrNull { it.bitrate }
                 }
             }
-            val requestedResolution = quality?.resolution.orEmpty()
-                .ifBlank { if (want4k) "4k" else "1080" }
+            val requestedResolution = explicitTranscodeQuality?.resolution?.takeIf { it.isNotBlank() }
+                ?: quality?.resolution.orEmpty().ifBlank { if (want4k) "4k" else "1080" }
             val requestedBitrate = when {
+                explicitTranscodeQuality != null && explicitTranscodeQuality.bitrate > 0L ->
+                    explicitTranscodeQuality.bitrate
                 mustForceReencode && isH264 && selected.bitrate > 0L &&
                     (quality == null || quality.bitrate >= selected.bitrate) ->
                     (selected.bitrate * 75L / 100L).coerceIn(2_500_000L, 6_000_000L)
-                else -> quality?.bitrate ?: 0L
+                quality != null && quality.bitrate > 0L -> quality.bitrate
+                selected.bitrate > 0L -> selected.bitrate
+                else -> if (want4k) 12_000_000L else 4_000_000L
             }
             val audio = selectedAudio
-            val playLink = runCatching {
-                api.requestPlayLink(
+            val playLinkOutcome = runCatching {
+                api.requestPlayLinkOutcome(
                     itemGuid = playInfo.guid.ifBlank { itemGuid },
                     mediaGuid = selected.mediaGuid,
                     videoGuid = selected.guid,
@@ -308,24 +396,54 @@ class MediaRepositoryImpl(
                     forcedSdr = if (isDolbyVisionProfile5 || isH264Hi10P) true else if (isDolbyVision) !dolbyVision else forceSdr,
                 )
             }.onFailure { Log.w("FntvPlayer", "transcode request failed", it) }.getOrNull()
+            val playLink = playLinkOutcome?.playLink
             if (!playLink.isNullOrBlank()) {
                 compatiblePlayLink = playLink
                 isTranscoding = true
                 transcodeResolution = requestedResolution
                 transcodeBitrate = requestedBitrate
-                val freshHeaders = LinkedHashMap(directTarget.headers)
+                // Always authenticate NAS transcode playlists with NAS credentials even when
+                // the original directTarget was an external cloud/STRM direct link.
+                val freshHeaders = linkedMapOf<String, String>()
+                freshHeaders["User-Agent"] = FntvHttp.USER_AGENT
+                if (api.currentToken.isNotBlank()) freshHeaders["Authorization"] = api.currentToken
                 val cookie = api.buildCookieHeader()
                 if (cookie.isNotBlank()) freshHeaders["Cookie"] = cookie
                 freshHeaders["Referer"] = "${api.normalizedBaseUrl}/v/"
                 target = directTarget.copy(
                     url = api.absoluteUrl(playLink),
                     headers = freshHeaders,
+                    isCloudDirect = false,
+                    isHls = true,
                 )
-                fallbackTarget = directTarget
+                fallbackTarget = directFallback ?: directTarget
                 Log.i(
                     "FntvPlayer",
                     "compatible transcode resolution=$requestedResolution bitrate=$requestedBitrate (hi10p=$isH264Hi10P)",
                 )
+            } else if (forceCompatibleTranscode) {
+                if (directTarget.isCloudDirect && directFallback != null) {
+                    Log.w("FntvPlayer", "transcode unavailable for cloud/STRM; falling back to NAS proxy stream")
+                    target = directFallback
+                    fallbackTarget = null
+                } else {
+                    val fileExt = fileNameHint.substringAfterLast('.', "").lowercase()
+                    val codeDetail = playLinkOutcome?.let { outcome ->
+                        listOfNotNull(
+                            outcome.code.takeIf { it != 0 }?.let { "错误码 $it" },
+                            outcome.message.takeIf { it.isNotBlank() },
+                        ).joinToString(" ")
+                    }.orEmpty().let { if (it.isNotBlank()) "（$it）" else "" }
+                    val reason = when {
+                        fileExt in UNSUPPORTED_DIRECT_CONTAINERS ->
+                            "当前文件 ${fileNameHint.ifBlank { fileExt.uppercase() }} 为 ${fileExt.uppercase()} 封装格式，播放器不支持直出，且飞牛服务端转码失败$codeDetail"
+                        directTarget.isCloudDirect ->
+                            "直连与兼容转码均不可用$codeDetail，请在高级设置中尝试切换 NAS 代理模式"
+                        else ->
+                            "无法直接播放该媒体，且飞牛服务端转码失败$codeDetail"
+                    }
+                    throw IllegalStateException(reason)
+                }
             }
         }
 
@@ -384,6 +502,10 @@ class MediaRepositoryImpl(
                     "${it.guid.take(8)}:${it.title}:${it.format}:${if (it.isExternal) "ext" else "embedded"}:${if (it.isBitmap) "bitmap" else "text"}"
                 },
         )
+        val effectiveQualityId = when {
+            requestedQuality != null && (isTranscoding || requestedQuality.directLinkUrl != null) -> requestedQuality.id
+            else -> PlaybackQualityOption.ORIGINAL_ID
+        }
         return PlaybackPlan(
             itemGuid = playInfo.guid.ifBlank { itemGuid },
             playInfo = playInfo,
@@ -418,6 +540,9 @@ class MediaRepositoryImpl(
                 fileName = effectiveFileName,
             ),
             vrProjection = vrProjection,
+            sourceOptions = resolvedSourceOptions,
+            qualityOptions = qualityOptions,
+            selectedQualityId = effectiveQualityId,
         )
     }
 
@@ -626,6 +751,257 @@ object AnimeContentClassifier {
         val combined = "$ancestorName $ancestorCategory $title $fileName".lowercase()
         if (ANIME_TOKENS.any { combined.contains(it) }) return true
         return ANIME_WORD_REGEX.containsMatchIn(fileName.lowercase())
+    }
+}
+
+/**
+ * Builds user-facing version choices (combining fnOS `video_streams` + `files`)
+ * and video quality tiers (always defaulting to highest-quality Original / 原画).
+ */
+object MediaSourceCatalog {
+    private val UNSUPPORTED_CONTAINERS = setOf("rmvb", "rm", "wmv", "asf", "vob", "iso")
+
+    fun buildSourceOptions(
+        videoTracks: List<VideoTrack>,
+        files: List<StreamFileInfo>,
+    ): List<MediaSourceOption> {
+        val raw = if (videoTracks.isNotEmpty()) {
+            videoTracks.mapIndexed { index, track ->
+                val file = files.firstOrNull { it.guid.isNotBlank() && it.guid == track.mediaGuid }
+                    ?: files.getOrNull(index)
+                val fileName = file?.fileName?.takeIf { it.isNotBlank() }
+                    ?: file?.path?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+                    ?: track.title
+                val baseLabel = formatSourceBaseLabel(track, fileName)
+                MediaSourceOption(
+                    index = index,
+                    mediaGuid = track.mediaGuid.ifBlank { file?.guid.orEmpty() },
+                    videoGuid = track.guid,
+                    label = baseLabel,
+                    resolutionType = track.resolutionType,
+                    colorRangeType = track.colorRangeType,
+                    codecName = track.codecName,
+                    width = track.width,
+                    height = track.height,
+                    bitrate = track.bitrate,
+                    dvProfile = track.dvProfile,
+                    fileName = fileName,
+                    filePath = file?.path.orEmpty().ifBlank { fileName },
+                    fileSize = file?.size ?: 0L,
+                    canPlay = file?.canPlay ?: true,
+                    playError = file?.playError.orEmpty(),
+                )
+            }
+        } else {
+            files.mapIndexed { index, file ->
+                val fileName = file.fileName.ifBlank { file.path.substringAfterLast('/') }
+                val baseLabel = formatSourceBaseLabel(VideoTrack(guid = "", mediaGuid = file.guid), fileName)
+                MediaSourceOption(
+                    index = index,
+                    mediaGuid = file.guid,
+                    label = baseLabel,
+                    fileName = fileName,
+                    filePath = file.path.ifBlank { fileName },
+                    fileSize = file.size,
+                    canPlay = file.canPlay,
+                    playError = file.playError,
+                )
+            }
+        }
+
+        val labelCounts = raw.groupingBy { it.label }.eachCount()
+        return raw.map { option ->
+            if ((labelCounts[option.label] ?: 0) <= 1) {
+                option
+            } else {
+                val suffix = formatFileSize(option.fileSize).ifBlank {
+                    option.fileName.substringAfterLast('.', "").uppercase().takeIf { it.isNotBlank() }
+                        ?: "#${option.index + 1}"
+                }
+                option.copy(label = "${option.label} · $suffix")
+            }
+        }
+    }
+
+    /**
+     * Picks the best default version when the user has not chosen a specific index:
+     * prefers playable, supported containers (MKV/MP4 over RMVB/WMV), highest resolution,
+     * probed metadata, and largest file size.
+     */
+    fun pickDefaultSourceIndex(options: List<MediaSourceOption>): Int {
+        if (options.size <= 1) return 0
+        return options.indices.maxWithOrNull(
+            compareBy<Int> { options[it].canPlay }
+                .thenBy { !isUnsupportedContainer(options[it].fileName) }
+                .thenBy { resolutionRank(options[it]) }
+                .thenBy { options[it].width > 0 && options[it].height > 0 }
+                .thenBy { options[it].fileSize }
+                .thenBy { options[it].bitrate }
+                .thenByDescending { it },
+        ) ?: 0
+    }
+
+    fun buildQualityOptions(
+        videoTrack: VideoTrack,
+        streamInfo: StreamInfo,
+    ): List<PlaybackQualityOption> {
+        val originalDetail = listOfNotNull(
+            formatResolutionLabel(videoTrack.resolutionType, videoTrack.width, videoTrack.height)
+                .takeIf { it.isNotBlank() },
+            formatBitrate(videoTrack.bitrate).takeIf { it.isNotBlank() },
+            "无损直出",
+        ).joinToString(" · ")
+        val original = PlaybackQualityOption(
+            id = PlaybackQualityOption.ORIGINAL_ID,
+            label = "原画",
+            detail = originalDetail.ifBlank { "最高画质无损直出" },
+            isOriginal = true,
+            resolution = videoTrack.resolutionType,
+            bitrate = videoTrack.bitrate,
+        )
+
+        val extras = mutableListOf<PlaybackQualityOption>()
+        val seenKeys = mutableSetOf<String>()
+
+        // Secondary cloud direct-link tiers (if server offers multiple direct resolutions).
+        streamInfo.directLinks.drop(1).forEachIndexed { idx, link ->
+            if (link.url.isBlank()) return@forEachIndexed
+            val resLabel = normalizeQualityLabel(link.resolution)
+            if (resLabel.isBlank() && link.bitrate <= 0L) return@forEachIndexed
+            val key = "direct:${resLabel.lowercase()}:${link.bitrate}"
+            if (!seenKeys.add(key)) return@forEachIndexed
+            val label = resLabel.ifBlank { "清晰度 ${idx + 2}" }
+            val detail = listOfNotNull(
+                formatBitrate(link.bitrate).takeIf { it.isNotBlank() },
+                "直连",
+            ).joinToString(" · ")
+            extras += PlaybackQualityOption(
+                id = "direct_${link.resolution.lowercase()}_${link.bitrate}_$idx",
+                label = label,
+                detail = detail,
+                isOriginal = false,
+                resolution = link.resolution,
+                bitrate = link.bitrate,
+                directLinkUrl = link.url,
+                isM3u8 = link.isM3u8,
+            )
+        }
+
+        // Server transcode quality tiers from `/v/api/v1/stream` `qualities`.
+        streamInfo.qualities.forEach { q ->
+            if (q.resolution.isBlank() && q.bitrate <= 0L) return@forEach
+            val resLabel = normalizeQualityLabel(q.resolution)
+            if (resLabel.isBlank()) return@forEach
+            val key = "tx:${resLabel.lowercase()}:${q.bitrate}"
+            if (!seenKeys.add(key)) return@forEach
+            val detail = listOfNotNull(
+                formatBitrate(q.bitrate).takeIf { it.isNotBlank() },
+                "转码",
+            ).joinToString(" · ")
+            extras += PlaybackQualityOption(
+                id = "tx_${q.resolution.lowercase()}_${q.bitrate}",
+                label = resLabel,
+                detail = detail,
+                isOriginal = false,
+                resolution = q.resolution,
+                bitrate = q.bitrate,
+            )
+        }
+
+        val sortedExtras = extras.sortedWith(
+            compareByDescending<PlaybackQualityOption> { qualityResolutionRank(it.resolution, it.label) }
+                .thenByDescending { it.bitrate },
+        )
+        return listOf(original) + sortedExtras
+    }
+
+    private fun isUnsupportedContainer(fileName: String): Boolean {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        return ext.isNotBlank() && ext in UNSUPPORTED_CONTAINERS
+    }
+
+    private fun formatSourceBaseLabel(track: VideoTrack, fileName: String): String {
+        val res = formatResolutionLabel(track.resolutionType, track.width, track.height)
+            .ifBlank { inferResolutionFromFileName(fileName) }
+        val range = when {
+            track.dvProfile > 0 -> "DV"
+            track.colorRangeType.isNotBlank() -> track.colorRangeType.uppercase()
+            fileName.contains("dovi", ignoreCase = true) ||
+                Regex("(^|[^a-z0-9])dv([^a-z0-9]|$)", RegexOption.IGNORE_CASE).containsMatchIn(fileName) -> "DV"
+            fileName.contains("hdr", ignoreCase = true) -> "HDR"
+            else -> ""
+        }
+        val combined = listOf(res, range).filter { it.isNotBlank() }.joinToString(" ")
+        if (combined.isNotBlank()) return combined
+        val ext = fileName.substringAfterLast('.', "").uppercase()
+        return if (ext.isNotBlank() && ext.length <= 5) "$ext 版本" else "未知版本"
+    }
+
+    private fun formatResolutionLabel(resolutionType: String, width: Int, height: Int): String {
+        val norm = normalizeQualityLabel(resolutionType)
+        if (norm.isNotBlank()) return norm
+        return when {
+            width >= 7000 || height >= 3800 -> "8K"
+            width >= 3600 || height >= 2000 -> "4K"
+            width >= 2400 || height >= 1350 -> "2K"
+            width >= 1800 || height >= 1000 -> "1080P"
+            width >= 1200 || height >= 680 -> "720P"
+            width >= 600 || height >= 420 -> "480P"
+            width > 0 && height > 0 -> "${height}P"
+            else -> ""
+        }
+    }
+
+    private fun inferResolutionFromFileName(fileName: String): String {
+        val lower = fileName.lowercase()
+        return when {
+            lower.contains("4320p") || lower.contains("8k") -> "8K"
+            lower.contains("2160p") || Regex("(^|[^a-z0-9])4k([^a-z0-9]|$)").containsMatchIn(lower) -> "4K"
+            lower.contains("1440p") || Regex("(^|[^a-z0-9])2k([^a-z0-9]|$)").containsMatchIn(lower) -> "2K"
+            lower.contains("1080p") || lower.contains("1080i") -> "1080P"
+            lower.contains("720p") -> "720P"
+            lower.contains("480p") -> "480P"
+            else -> ""
+        }
+    }
+
+    internal fun normalizeQualityLabel(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return ""
+        val lower = trimmed.lowercase()
+        return when {
+            lower == "original" || lower == "原画" -> "原画"
+            lower == "other" || lower == "其他" -> "其他"
+            lower.contains("8k") || lower.contains("4320") -> "8K"
+            lower.contains("4k") || lower.contains("2160") -> "4K"
+            lower.contains("2k") || lower.contains("1440") -> "2K"
+            lower.contains("1080") -> "1080P"
+            lower.contains("720") -> "720P"
+            lower.contains("480") -> "480P"
+            lower.contains("360") -> "360P"
+            else -> trimmed.uppercase()
+        }
+    }
+
+    private fun resolutionRank(option: MediaSourceOption): Int {
+        val res = formatResolutionLabel(option.resolutionType, option.width, option.height)
+            .ifBlank { inferResolutionFromFileName(option.fileName) }
+        return qualityResolutionRank(res, option.label)
+    }
+
+    private fun qualityResolutionRank(resolution: String, label: String): Int {
+        val text = "$resolution $label".lowercase()
+        return when {
+            text.contains("8k") || text.contains("4320") -> 8000
+            text.contains("4k") || text.contains("2160") -> 4000
+            text.contains("2k") || text.contains("1440") -> 2000
+            text.contains("1080") -> 1080
+            text.contains("720") -> 720
+            text.contains("480") -> 480
+            text.contains("360") -> 360
+            text.contains("其他") || text.contains("other") -> 100
+            else -> 0
+        }
     }
 }
 

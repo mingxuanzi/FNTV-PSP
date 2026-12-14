@@ -265,7 +265,8 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
         PlayerPanel.AI -> "AI 画质"
         PlayerPanel.EPISODES -> "选集"
         PlayerPanel.SUBTITLES -> "字幕设置"
-        PlayerPanel.SOURCES -> "播放源"
+        PlayerPanel.SOURCES -> "选择版本"
+        PlayerPanel.QUALITY -> "视频质量"
     }
     val anchorStatus = if (anchorDragging) "正在拖动" else "按住拖动播放栏"
     val subtitleStatus = when {

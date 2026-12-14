@@ -70,6 +70,7 @@ import com.qiaokes.fntv.spatial.domain.model.VideoFormat
 import com.qiaokes.fntv.spatial.domain.model.VrProjectionType
 import com.qiaokes.fntv.spatial.ui.common.Glyph
 import com.qiaokes.fntv.spatial.ui.common.Glyphs
+import com.qiaokes.fntv.spatial.ui.common.formatFileSize
 import com.qiaokes.fntv.spatial.ui.common.formatPosition
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.DepthAccelerator
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.SrAccelerator
@@ -138,6 +139,7 @@ fun PlayerHud(
             PlayerPanel.EPISODES -> Episodes(state, controller)
             PlayerPanel.SUBTITLES -> Subtitles(state, controller)
             PlayerPanel.SOURCES -> Sources(state, controller)
+            PlayerPanel.QUALITY -> QualityPanel(state, controller)
         }
     }
 }
@@ -340,8 +342,14 @@ private fun Controls(
             if (plan?.episodes?.isNotEmpty() == true) {
                 HudButton(Glyphs.Episodes, "选集") { controller.setPanel(PlayerPanel.EPISODES) }
             }
-            if ((plan?.videoTracks?.size ?: 0) > 1) {
-                HudButton(Glyphs.Source, "片源") { controller.setPanel(PlayerPanel.SOURCES) }
+            if ((plan?.sourceOptions?.size ?: plan?.videoTracks?.size ?: 0) > 1) {
+                HudButton(Glyphs.Source, "版本") { controller.setPanel(PlayerPanel.SOURCES) }
+            }
+            if (plan != null) {
+                val qualityLabel = plan.qualityOptions
+                    .firstOrNull { it.id == plan.selectedQualityId }
+                    ?.label ?: "原画"
+                HudTextButton(qualityLabel) { controller.setPanel(PlayerPanel.QUALITY) }
             }
             HudButton(Glyphs.Settings, "设置") { controller.setPanel(PlayerPanel.SETTINGS) }
             if (state.endedWithNext) {
@@ -665,6 +673,37 @@ private fun Subtitles(state: PlayerUiState, controller: PlayerController) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+private fun QualityPanel(state: PlayerUiState, controller: PlayerController) {
+    val plan = state.plan
+    val options = plan?.qualityOptions.orEmpty()
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        PanelHeader("视频质量") { controller.setPanel(PlayerPanel.CONTROLS) }
+        if (plan == null || options.isEmpty()) {
+            Text("暂无可选画质", color = AppColors.textTertiary, fontSize = 14.sp)
+        } else {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                options.forEach { option ->
+                    val label = if (option.detail.isNotBlank()) "${option.label} · ${option.detail}" else option.label
+                    HudChip(
+                        label = label,
+                        selected = option.id == plan.selectedQualityId,
+                    ) { controller.selectQuality(option) }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun Sources(state: PlayerUiState, controller: PlayerController) {
     val plan = state.plan
     Column(
@@ -673,9 +712,31 @@ private fun Sources(state: PlayerUiState, controller: PlayerController) {
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        PanelHeader("播放源") { controller.setPanel(PlayerPanel.CONTROLS) }
-        if (plan == null || plan.videoTracks.isEmpty()) {
-            Text("没有可切换的播放源", color = AppColors.textTertiary, fontSize = 14.sp)
+        PanelHeader("选择版本") { controller.setPanel(PlayerPanel.CONTROLS) }
+        if (plan == null || (plan.sourceOptions.isEmpty() && plan.videoTracks.isEmpty())) {
+            Text("没有可切换的版本", color = AppColors.textTertiary, fontSize = 14.sp)
+        } else if (plan.sourceOptions.isNotEmpty()) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                plan.sourceOptions.forEach { option ->
+                    HudChip(
+                        label = option.label,
+                        selected = option.index == plan.sourceIndex,
+                    ) { controller.selectSource(option.index) }
+                }
+            }
+            val current = plan.sourceOptions.firstOrNull { it.index == plan.sourceIndex }
+            if (current != null) {
+                val info = listOfNotNull(
+                    current.filePath.ifBlank { current.fileName }.takeIf { it.isNotBlank() },
+                    formatFileSize(current.fileSize).takeIf { it.isNotBlank() },
+                ).joinToString(" · ")
+                if (info.isNotBlank()) {
+                    Text(info, color = AppColors.textSecondary, fontSize = 12.sp, lineHeight = 17.sp)
+                }
+            }
         } else {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -687,7 +748,7 @@ private fun Sources(state: PlayerUiState, controller: PlayerController) {
                         track.codecName.uppercase(),
                     ).filter { it.isNotBlank() }.joinToString(" · ")
                     HudChip(
-                        label = label.ifBlank { "片源 ${index + 1}" },
+                        label = label.ifBlank { "版本 ${index + 1}" },
                         selected = index == plan.sourceIndex,
                     ) { controller.selectSource(index) }
                 }
@@ -749,6 +810,24 @@ private fun HudChip(label: String, selected: Boolean, onClick: () -> Unit) {
         ),
     ) {
         Text(label, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+    }
+}
+
+@Composable
+private fun HudTextButton(
+    label: String,
+    primary: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Button(
+        onClick = onClick,
+        size = ButtonDefaults.Regular,
+        colors = ButtonDefaults.buttonColors(
+            containerColor = if (primary) AppColors.brandBlue else AppColors.surfaceElevated,
+            contentColor = if (primary) Color.White else AppColors.textPrimary,
+        ),
+    ) {
+        Text(label, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 

@@ -1,6 +1,7 @@
 package com.qiaokes.fntv.spatial.ui.detail
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -41,6 +42,7 @@ import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.CircularProgressIndicator
 import com.pico.spatial.ui.design.Text
+import com.qiaokes.fntv.spatial.domain.model.MediaSourceOption
 import com.qiaokes.fntv.spatial.domain.model.MediaType
 import com.qiaokes.fntv.spatial.ui.common.BACKDROP_WIDTH
 import com.qiaokes.fntv.spatial.ui.common.ErrorState
@@ -52,7 +54,9 @@ import com.qiaokes.fntv.spatial.ui.common.PageHorizontalPadding
 import com.qiaokes.fntv.spatial.ui.common.Pill
 import com.qiaokes.fntv.spatial.ui.common.PosterImage
 import com.qiaokes.fntv.spatial.ui.common.ScreenTitle
+import com.qiaokes.fntv.spatial.ui.common.formatBitrate
 import com.qiaokes.fntv.spatial.ui.common.formatDurationLong
+import com.qiaokes.fntv.spatial.ui.common.formatFileSize
 import com.qiaokes.fntv.spatial.ui.common.formatRating
 import com.qiaokes.fntv.spatial.ui.common.formatYear
 import com.qiaokes.fntv.spatial.ui.detail.components.EpisodeCard
@@ -70,7 +74,8 @@ private val DetailHeroScrim = Brush.verticalGradient(
 fun DetailRoute(
     guid: String,
     onBack: () -> Unit,
-    onPlay: (String) -> Unit,
+    onOpenDetail: (String) -> Unit,
+    onPlay: (String, Int) -> Unit,
 ) {
     val viewModel: DetailViewModel = viewModel(
         key = "detail-$guid",
@@ -82,11 +87,14 @@ fun DetailRoute(
         onBack = onBack,
         onRetry = { viewModel.dispatch(DetailEvent.Refresh) },
         onSelectSeason = { viewModel.dispatch(DetailEvent.SelectSeason(it)) },
+        onSelectSource = { viewModel.dispatch(DetailEvent.SelectSource(it)) },
         onToggleFavorite = { viewModel.dispatch(DetailEvent.ToggleFavorite) },
         onToggleWatched = { viewModel.dispatch(DetailEvent.ToggleWatched) },
-        onPlay = onPlay,
+        onOpenEpisode = onOpenDetail,
         onPlayFirst = {
-            viewModel.firstPlayableGuid()?.let(onPlay)
+            viewModel.firstPlayableGuid()?.let { targetGuid ->
+                onPlay(targetGuid, viewModel.firstPlayableSourceIndex(targetGuid))
+            }
         },
     )
 }
@@ -98,9 +106,10 @@ fun DetailScreen(
     onBack: () -> Unit,
     onRetry: () -> Unit,
     onSelectSeason: (Int) -> Unit,
+    onSelectSource: (Int) -> Unit,
     onToggleFavorite: () -> Unit,
     onToggleWatched: () -> Unit,
-    onPlay: (String) -> Unit,
+    onOpenEpisode: (String) -> Unit,
     onPlayFirst: () -> Unit,
 ) {
     val item = state.item
@@ -161,6 +170,22 @@ fun DetailScreen(
                                 )
                                 Spacer(Modifier.width(28.dp))
                                 Column(Modifier.weight(1f)) {
+                                    if (item.type == MediaType.EPISODE) {
+                                        val episodeMeta = listOfNotNull(
+                                            item.tvTitle.takeIf { it.isNotBlank() },
+                                            item.seasonNumber.takeIf { it > 0 }?.let { "第 $it 季" },
+                                            item.episodeNumber.takeIf { it > 0 }?.let { "第 $it 集" },
+                                        ).joinToString(" · ")
+                                        if (episodeMeta.isNotBlank()) {
+                                            Text(
+                                                text = episodeMeta,
+                                                color = Color.White.copy(alpha = 0.82f),
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                            Spacer(Modifier.height(4.dp))
+                                        }
+                                    }
                                     Text(
                                         text = item.title,
                                         color = Color.White,
@@ -170,7 +195,10 @@ fun DetailScreen(
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    if (item.tvTitle.isNotBlank() && item.tvTitle != item.title) {
+                                    if (item.type != MediaType.EPISODE &&
+                                        item.tvTitle.isNotBlank() &&
+                                        item.tvTitle != item.title
+                                    ) {
                                         Spacer(Modifier.height(4.dp))
                                         Text(
                                             text = item.tvTitle,
@@ -262,8 +290,54 @@ fun DetailScreen(
                                         Spacer(Modifier.height(10.dp))
                                         Text(state.actionMessage, color = Color(0xFF9DF2BD), fontSize = 13.sp)
                                     }
+                                    val showVersionSelector = state.sources.size > 1 &&
+                                        item.type != MediaType.TV &&
+                                        item.type != MediaType.SEASON
+                                    if (showVersionSelector) {
+                                        Spacer(Modifier.height(16.dp))
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            state.sources.forEachIndexed { index, source ->
+                                                val selected = index == state.selectedSourceIndex
+                                                Button(
+                                                    onClick = { onSelectSource(index) },
+                                                    size = ButtonDefaults.Regular,
+                                                    colors = ButtonDefaults.buttonColors(
+                                                        containerColor = if (selected) {
+                                                            AppColors.brandBlue.copy(alpha = 0.36f)
+                                                        } else {
+                                                            Color.White.copy(alpha = 0.14f)
+                                                        },
+                                                        contentColor = Color.White,
+                                                    ),
+                                                ) {
+                                                    Text(
+                                                        text = source.label,
+                                                        fontSize = 14.sp,
+                                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                        maxLines = 1,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
+                        }
+                    }
+
+                    val selectedSource = state.selectedSource
+                    if (selectedSource != null &&
+                        item.type != MediaType.TV &&
+                        item.type != MediaType.SEASON
+                    ) {
+                        item(key = "file-info") {
+                            DetailFileInfoCard(
+                                source = selectedSource,
+                                totalSources = state.sources.size,
+                            )
                         }
                     }
 
@@ -348,7 +422,7 @@ fun DetailScreen(
                                     EpisodeCard(
                                         episode = episode,
                                         modifier = Modifier.weight(1f),
-                                    ) { onPlay(episode.guid) }
+                                    ) { onOpenEpisode(episode.guid) }
                                 }
                                 repeat(episodeColumns - row.size) {
                                     Spacer(Modifier.weight(1f))
@@ -372,6 +446,90 @@ fun DetailScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DetailFileInfoCard(
+    source: MediaSourceOption,
+    totalSources: Int,
+) {
+    val fileShape = RoundedCornerShape(16.dp)
+    val specText = listOfNotNull(
+        if (source.width > 0 && source.height > 0) "${source.width}×${source.height}" else null,
+        source.codecName.uppercase().takeIf { it.isNotBlank() },
+        source.dvProfile.takeIf { it > 0 }?.let { "杜比视界 P$it" },
+        source.colorRangeType.takeIf { it.isNotBlank() && source.dvProfile == 0 },
+        formatBitrate(source.bitrate).takeIf { it.isNotBlank() },
+    ).joinToString(" · ")
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = PageHorizontalPadding, vertical = 16.dp)
+            .clip(fileShape)
+            .background(AppColors.surfaceElevated)
+            .border(1.dp, AppColors.border, fileShape)
+            .padding(horizontal = 20.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "文件信息",
+                color = AppColors.textPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp,
+            )
+            if (totalSources > 1) {
+                Text(
+                    text = "当前第 ${source.index + 1} / $totalSources 个版本",
+                    color = AppColors.brandBlue,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+        val location = source.filePath.ifBlank { source.fileName }
+        if (location.isNotBlank()) {
+            Text(
+                text = "文件位置：$location",
+                color = AppColors.textSecondary,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+            )
+        }
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(24.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val sizeText = formatFileSize(source.fileSize)
+            if (sizeText.isNotBlank()) {
+                Text(
+                    text = "文件大小：$sizeText",
+                    color = AppColors.textSecondary,
+                    fontSize = 14.sp,
+                )
+            }
+            if (specText.isNotBlank()) {
+                Text(
+                    text = "视频规格：$specText",
+                    color = AppColors.textSecondary,
+                    fontSize = 14.sp,
+                )
+            }
+        }
+        if (!source.canPlay && source.playError.isNotBlank()) {
+            Text(
+                text = "提示：${source.playError}",
+                color = AppColors.danger,
+                fontSize = 13.sp,
+            )
         }
     }
 }

@@ -33,13 +33,23 @@ data class LoginResult(
     val error: String = "",
 )
 
+data class PlayLinkOutcome(
+    val playLink: String? = null,
+    val code: Int = 0,
+    val message: String = "",
+)
+
 data class StreamTarget(
     val url: String,
     val headers: Map<String, String>,
     val isCloudDirect: Boolean,
     val cloudType: Int,
     val fileName: String,
-)
+    val isHls: Boolean = false,
+) {
+    val isHlsStream: Boolean
+        get() = isHls || url.contains(".m3u8", ignoreCase = true)
+}
 
 class FntvApi(
     private val http: FntvHttp,
@@ -335,65 +345,13 @@ class FntvApi(
             .put("level", 1)
             .put(
                 "header",
-                JSONObject().put("User-Agent", JSONArray().put(FntvHttp.USER_AGENT)),
+                // Match official trim_player UA so fnOS signs 115 / cloud / STRM direct
+                // links consistently and returns the matching downstream headers.
+                JSONObject().put("User-Agent", JSONArray().put(STREAM_USER_AGENT)),
             )
         val response = call("/v/api/v1/stream", "POST", body = body)
         val data = response.obj() ?: return null
-        val header = data.obj("header")
-        val cookies = header?.arr("Cookie")
-        val cookieText = buildList {
-            if (cookies != null) {
-                for (index in 0 until cookies.length()) {
-                    val value = cookies.optString(index)
-                    if (value.isNotBlank()) add(value)
-                }
-            }
-        }.joinToString("; ")
-        val agents = header?.arr("User-Agent")
-        val userAgent = buildList {
-            if (agents != null) {
-                for (index in 0 until agents.length()) {
-                    val value = agents.optString(index)
-                    if (value.isNotBlank()) add(value)
-                }
-            }
-        }.firstOrNull().orEmpty()
-        val cloud = data.obj("cloud_storage_info")?.let {
-            CloudStorageInfo(
-                type = it.int("cloud_storage_type"),
-                nickname = it.str("cloud_nick_name"),
-                valid = it.bool("valid"),
-                disabled = it.bool("disabled"),
-                isVip = it.bool("is_vip"),
-            )
-        }
-        val direct = buildList {
-            data.arr("direct_link_qualities")?.let { array ->
-                for (index in 0 until array.length()) {
-                    val json = array.optJSONObject(index) ?: continue
-                    add(
-                        DirectLink(
-                            url = json.str("url"),
-                            resolution = json.str("resolution"),
-                            bitrate = json.long("bitrate"),
-                            isM3u8 = json.bool("is_m3u8"),
-                            expiredAt = json.long("expired_at"),
-                        ),
-                    )
-                }
-            }
-        }
-        return StreamInfo(
-            videoStream = data.obj("video_stream")?.let { parseVideoTrack(it) },
-            audioStreams = parseAudioStreams(data.arr("audio_streams")),
-            subtitleStreams = parseSubtitleStreams(data.arr("subtitle_streams")),
-            fileStream = data.obj("file_stream")?.let { parseFile(it) },
-            cloudStorageInfo = cloud,
-            cloudCookie = cookieText,
-            userAgent = userAgent,
-            directLinks = direct,
-            qualities = parseQualities(data.arr("qualities")),
-        )
+        return parseStreamResponse(data)
     }
 
     /**
@@ -414,7 +372,35 @@ class FntvApi(
         subtitleGuid: String,
         channels: Int,
         forcedSdr: Boolean,
-    ): String? {
+    ): String? = requestPlayLinkOutcome(
+        itemGuid = itemGuid,
+        mediaGuid = mediaGuid,
+        videoGuid = videoGuid,
+        videoEncoder = videoEncoder,
+        resolution = resolution,
+        bitrate = bitrate,
+        startTimestamp = startTimestamp,
+        audioEncoder = audioEncoder,
+        audioGuid = audioGuid,
+        subtitleGuid = subtitleGuid,
+        channels = channels,
+        forcedSdr = forcedSdr,
+    ).playLink
+
+    suspend fun requestPlayLinkOutcome(
+        itemGuid: String,
+        mediaGuid: String,
+        videoGuid: String,
+        videoEncoder: String,
+        resolution: String,
+        bitrate: Long,
+        startTimestamp: Int,
+        audioEncoder: String,
+        audioGuid: String,
+        subtitleGuid: String,
+        channels: Int,
+        forcedSdr: Boolean,
+    ): PlayLinkOutcome {
         val body = JSONObject()
             .put("item_guid", itemGuid)
             .put("media_guid", mediaGuid)
@@ -430,9 +416,13 @@ class FntvApi(
             .put("forced_sdr", if (forcedSdr) 1 else 0)
         val response = call("/v/api/v1/play/play", "POST", body = body)
         val data = response.obj()
-        val link = data?.str("play_link").orEmpty()
-        Log.i("FntvPlayer", "play/play code=${response.code}")
-        return link.takeIf { it.isNotBlank() }
+        val link = data?.str("play_link").orEmpty().takeIf { it.isNotBlank() }
+        Log.i("FntvPlayer", "play/play code=${response.code} msg=${response.message} hasLink=${link != null}")
+        return PlayLinkOutcome(
+            playLink = link,
+            code = response.code,
+            message = response.message,
+        )
     }
 
     fun absoluteUrl(path: String): String {
@@ -475,37 +465,58 @@ class FntvApi(
         files: List<StreamFileInfo>,
         useNasLocal: Boolean,
     ): Pair<StreamTarget, StreamTarget?> {
-        val baseHeaders = linkedMapOf<String, String>()
-        baseHeaders["User-Agent"] = stream.userAgent.ifBlank { FntvHttp.USER_AGENT }
-        val fileName = stream.fileStream?.fileName
-            ?: files.firstOrNull()?.fileName
-            ?: stream.fileStream?.path
+        val fileName = stream.fileStream?.fileName?.takeIf { it.isNotBlank() }
+            ?: files.firstOrNull { it.fileName.isNotBlank() }?.fileName
+            ?: stream.fileStream?.path?.takeIf { it.isNotBlank() }
             ?: ""
-        val nasHeaders = LinkedHashMap(baseHeaders)
+        val nasHeaders = linkedMapOf<String, String>()
+        nasHeaders["User-Agent"] = FntvHttp.USER_AGENT
         if (token.isNotBlank()) nasHeaders["Authorization"] = token
         val cookie = buildCookieHeader()
         if (cookie.isNotBlank()) nasHeaders["Cookie"] = cookie
+        val cloudType = stream.cloudStorageInfo?.type ?: 0
         val nasTarget = StreamTarget(
             url = "$normalizedBaseUrl/v/api/v1/media/range/$mediaGuid",
             headers = nasHeaders,
             isCloudDirect = false,
-            cloudType = stream.cloudStorageInfo?.type ?: 0,
+            cloudType = cloudType,
             fileName = fileName,
+            isHls = false,
         )
-        val direct = stream.directLinks.firstOrNull()
-        if (direct != null && direct.url.isNotBlank() && !useNasLocal) {
-            val notExpired = direct.expiredAt == 0L || direct.expiredAt > System.currentTimeMillis() / 1000
-            if (!direct.url.contains(".m3u8", ignoreCase = true) && notExpired) {
-                val headers = LinkedHashMap(baseHeaders)
-                if (stream.cloudCookie.isNotBlank()) headers["Cookie"] = stream.cloudCookie
-                return StreamTarget(
-                    url = direct.url,
-                    headers = headers,
-                    isCloudDirect = true,
-                    cloudType = stream.cloudStorageInfo?.type ?: 0,
-                    fileName = fileName,
-                ) to nasTarget
+        if (useNasLocal) return nasTarget to null
+
+        val reachableLinks = stream.directLinks.filter { link ->
+            link.url.isNotBlank() && !isDeviceUnreachableLoopback(absoluteUrl(link.url.trim()))
+        }
+        val direct = selectBestDirectLink(reachableLinks)
+        if (direct != null) {
+            val resolvedUrl = absoluteUrl(direct.url.trim())
+            val headers = linkedMapOf<String, String>()
+            stream.responseHeaders.forEach { (key, value) ->
+                if (value.isNotBlank() && !isHopByHopOrControlledHeader(key)) {
+                    headers[key] = value
+                }
             }
+            val defaultDirectUa = if (cloudType == CloudStorageInfo.TYPE_BAIDU) {
+                BAIDU_USER_AGENT
+            } else {
+                STREAM_USER_AGENT
+            }
+            headers["User-Agent"] = stream.userAgent.ifBlank { defaultDirectUa }
+            if (stream.cloudCookie.isNotBlank()) {
+                headers["Cookie"] = stream.cloudCookie
+            } else {
+                headers.keys.removeAll { it.equals("Cookie", ignoreCase = true) }
+            }
+            val isHlsLink = direct.isM3u8 || resolvedUrl.contains(".m3u8", ignoreCase = true)
+            return StreamTarget(
+                url = resolvedUrl,
+                headers = headers,
+                isCloudDirect = true,
+                cloudType = cloudType,
+                fileName = fileName,
+                isHls = isHlsLink,
+            ) to nasTarget
         }
         return nasTarget to null
     }
@@ -737,6 +748,133 @@ class FntvApi(
 
     companion object {
         private const val TAG = "FntvApi"
+        const val STREAM_USER_AGENT = "trim_player"
+        const val BAIDU_USER_AGENT = "pan.baidu.com"
+
+        internal fun parseStreamResponse(data: JSONObject): StreamInfo {
+            val header = data.obj("header")
+            val responseHeaders = linkedMapOf<String, String>()
+            var cookieText = ""
+            var userAgent = ""
+            if (header != null) {
+                val keys = header.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val values = extractHeaderValues(header.opt(key))
+                    if (values.isEmpty()) continue
+                    when {
+                        key.equals("Cookie", ignoreCase = true) -> {
+                            cookieText = values.joinToString("; ")
+                            responseHeaders["Cookie"] = cookieText
+                        }
+                        key.equals("User-Agent", ignoreCase = true) -> {
+                            userAgent = values.first()
+                            responseHeaders["User-Agent"] = userAgent
+                        }
+                        else -> {
+                            responseHeaders[key] = values.first()
+                        }
+                    }
+                }
+            }
+            val cloud = data.obj("cloud_storage_info")?.let {
+                CloudStorageInfo(
+                    type = it.int("cloud_storage_type"),
+                    nickname = it.str("cloud_nick_name"),
+                    valid = it.bool("valid"),
+                    disabled = it.bool("disabled"),
+                    isVip = it.bool("is_vip"),
+                )
+            }
+            val direct = buildList {
+                data.arr("direct_link_qualities")?.let { array ->
+                    for (index in 0 until array.length()) {
+                        val json = array.optJSONObject(index) ?: continue
+                        add(
+                            DirectLink(
+                                url = json.str("url"),
+                                resolution = json.str("resolution"),
+                                bitrate = json.long("bitrate"),
+                                isM3u8 = json.bool("is_m3u8"),
+                                expiredAt = json.long("expired_at"),
+                            ),
+                        )
+                    }
+                }
+            }
+            return StreamInfo(
+                videoStream = data.obj("video_stream")?.let { parseVideoTrack(it) },
+                audioStreams = parseAudioStreams(data.arr("audio_streams")),
+                subtitleStreams = parseSubtitleStreams(data.arr("subtitle_streams")),
+                fileStream = data.obj("file_stream")?.let { parseFile(it) },
+                cloudStorageInfo = cloud,
+                cloudCookie = cookieText,
+                userAgent = userAgent,
+                responseHeaders = responseHeaders,
+                directLinks = direct,
+                qualities = parseQualities(data.arr("qualities")),
+            )
+        }
+
+        private fun extractHeaderValues(raw: Any?): List<String> = when (raw) {
+            is JSONArray -> buildList {
+                for (index in 0 until raw.length()) {
+                    val value = raw.optString(index).trim()
+                    if (value.isNotBlank() && value != "null") add(value)
+                }
+            }
+            is String -> raw.trim().takeIf { it.isNotBlank() && it != "null" }?.let(::listOf).orEmpty()
+            else -> emptyList()
+        }
+
+        /**
+         * Selects the best freshly returned direct link from `/v/api/v1/stream`.
+         * Never compares `expired_at` against the headset's local wall clock:
+         * device clocks can be skewed relative to NAS/cloud servers (or `expired_at`
+         * may be a relative TTL), which would falsely discard valid fresh links.
+         * Truly expired links fail over automatically via HTTP 403/410 fallback.
+         */
+        internal fun selectBestDirectLink(directLinks: List<DirectLink>): DirectLink? {
+            val valid = directLinks.filter { it.url.isNotBlank() }
+            if (valid.isEmpty()) return null
+            // Prefer progressive direct links (instant keyframe seek + lossless codecs),
+            // but accept HLS (.m3u8) direct links when that is the only available STRM source.
+            return valid.firstOrNull { !it.isM3u8 && !it.url.contains(".m3u8", ignoreCase = true) }
+                ?: valid.first()
+        }
+
+        /**
+         * STRM files hosted on the NAS often point to `127.0.0.1` or `localhost`
+         * (e.g., Alist/OpenList/CloudDrive2 running alongside fnOS). On the headset
+         * loopback refers to the headset itself, so skip direct play and use NAS proxy.
+         */
+        internal fun isDeviceUnreachableLoopback(url: String): Boolean {
+            val host = url.toHttpUrlOrNull()?.host?.lowercase()?.trim('[', ']') ?: return false
+            return host == "localhost" ||
+                host == "127.0.0.1" ||
+                host == "::1" ||
+                host == "0.0.0.0" ||
+                host.startsWith("127.")
+        }
+
+        internal fun redactUrlForLog(url: String): String {
+            val parsed = url.toHttpUrlOrNull() ?: return url.substringBefore('?').take(64)
+            val portPart = if ((parsed.scheme == "http" && parsed.port == 80) ||
+                (parsed.scheme == "https" && parsed.port == 443)
+            ) "" else ":${parsed.port}"
+            val lastSeg = parsed.pathSegments.lastOrNull().orEmpty().take(32)
+            return "${parsed.scheme}://${parsed.host}$portPart/.../$lastSeg"
+        }
+
+        private fun isHopByHopOrControlledHeader(name: String): Boolean =
+            name.equals("Host", ignoreCase = true) ||
+                name.equals("Content-Length", ignoreCase = true) ||
+                name.equals("Range", ignoreCase = true) ||
+                name.equals("If-Range", ignoreCase = true) ||
+                name.equals("Connection", ignoreCase = true) ||
+                name.equals("Accept-Encoding", ignoreCase = true) ||
+                name.equals("User-Agent", ignoreCase = true) ||
+                name.equals("Cookie", ignoreCase = true)
 
         internal fun buildRecordPlayStatusFields(
             itemGuid: String,
