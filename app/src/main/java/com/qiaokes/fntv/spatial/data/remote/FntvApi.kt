@@ -528,17 +528,37 @@ class FntvApi(
         tsSec: Int,
         durationSec: Int,
         playbackSpeed: Float = 1f,
+        playLink: String? = null,
+        resolution: String = "",
+        bitrate: Long = 0L,
     ): Boolean {
-        val body = JSONObject()
-            .put("item_guid", itemGuid)
-            .put("media_guid", mediaGuid)
-            .put("video_guid", videoGuid)
-            .put("audio_guid", audioGuid)
-            .put("subtitle_guid", subtitleGuid)
-            .put("ts", tsSec)
-            .put("duration", durationSec)
-            .put("playback_speed", playbackSpeed)
-        val response = call("/v/api/v1/play/record", "POST", body = body)
+        val body = JSONObject(
+            buildRecordPlayStatusFields(
+                itemGuid = itemGuid,
+                mediaGuid = mediaGuid,
+                videoGuid = videoGuid,
+                audioGuid = audioGuid,
+                subtitleGuid = subtitleGuid,
+                tsSec = tsSec,
+                durationSec = durationSec,
+                playbackSpeed = playbackSpeed,
+                playLink = playLink,
+                resolution = resolution,
+                bitrate = bitrate,
+            ),
+        )
+        val extraHeaders = if (itemGuid.isNotBlank() && mediaGuid.isNotBlank()) {
+            mapOf("Referer" to "$normalizedBaseUrl/v/video/$itemGuid?media_guid=$mediaGuid")
+        } else {
+            emptyMap()
+        }
+        val response = call("/v/api/v1/play/record", "POST", body = body, extraHeaders = extraHeaders)
+        if (!playLink.isNullOrBlank()) {
+            Log.i(
+                "FntvPlayer",
+                "transcode heartbeat ok=${response.success} code=${response.code} ts=$tsSec res=$resolution bps=$bitrate",
+            )
+        }
         return response.success
     }
 
@@ -606,10 +626,13 @@ class FntvApi(
     }
 
     /** Fetch an HLS playlist / segment with the same media auth headers. */
-    suspend fun fetchText(url: String, headers: Map<String, String>): String? {
-        val bytes = withContext(Dispatchers.IO) {
-            http.fetchBytes(url, headers, trustAll)
-        } ?: return null
+    suspend fun fetchText(url: String, headers: Map<String, String>, readTimeoutSeconds: Long = 12L): String? {
+        val bytes = http.fetchBytesCancellable(
+            url = url,
+            headers = headers,
+            trustAll = trustAll,
+            readTimeoutSeconds = readTimeoutSeconds,
+        ) ?: return null
         return bytes.toString(Charsets.UTF_8)
     }
 
@@ -691,6 +714,7 @@ class FntvApi(
         method: String,
         body: JSONObject? = null,
         query: Map<String, String> = emptyMap(),
+        extraHeaders: Map<String, String> = emptyMap(),
         allowApiRedirect: Boolean = true,
         timeoutSeconds: Long = 30,
     ): ApiEnvelope {
@@ -702,6 +726,7 @@ class FntvApi(
             accessCookie = accessCookie,
             body = body,
             query = query,
+            extraHeaders = extraHeaders,
             trustAll = trustAll,
             isFnConnect = isFnConnect,
             allowApiRedirect = allowApiRedirect,
@@ -712,6 +737,33 @@ class FntvApi(
 
     companion object {
         private const val TAG = "FntvApi"
+
+        internal fun buildRecordPlayStatusFields(
+            itemGuid: String,
+            mediaGuid: String,
+            videoGuid: String,
+            audioGuid: String,
+            subtitleGuid: String,
+            tsSec: Int,
+            durationSec: Int,
+            playbackSpeed: Float = 1f,
+            playLink: String? = null,
+            resolution: String = "",
+            bitrate: Long = 0L,
+        ): Map<String, Any> = linkedMapOf<String, Any>(
+            "item_guid" to itemGuid,
+            "media_guid" to mediaGuid,
+            "video_guid" to videoGuid,
+            "audio_guid" to audioGuid,
+            "subtitle_guid" to subtitleGuid,
+            "ts" to tsSec,
+            "duration" to durationSec,
+            "playback_speed" to playbackSpeed,
+        ).apply {
+            if (resolution.isNotBlank()) put("resolution", resolution)
+            if (bitrate > 0L) put("bitrate", bitrate)
+            if (!playLink.isNullOrBlank()) put("play_link", playLink)
+        }
 
         fun accountToUuid(account: String): String {
             if (account.isBlank()) return "00000000-0000-0000-0000-000000000000"

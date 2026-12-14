@@ -28,6 +28,8 @@ import com.qiaokes.fntv.spatial.domain.model.VrProjectionType
 import com.qiaokes.fntv.spatial.domain.usecase.SubtitleParser
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.AmbientLightSample
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.DepthTelemetry
+import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.PlaybackErrorInfo
+import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.PlaybackErrorKind
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.SrTelemetry
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.Stereo2D3DPlaybackEngine
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.Stereo2D3DPlaybackListener
@@ -245,12 +247,17 @@ class PlayerController(
     private var subtitleSegments: List<HlsSubtitleSegment> = emptyList()
     private val subtitleSegmentCues = mutableMapOf<Long, List<SubtitleCue>>()
     private val subtitlePending = mutableSetOf<Long>()
+    private val subtitleRetryAfterMs = mutableMapOf<Long, Long>()
+    private val subtitleSegmentJobs = mutableMapOf<Long, Job>()
+    private var subtitleLoadJob: Job? = null
     private var staticSubtitleCues: List<SubtitleCue> = emptyList()
     private var embeddedSubtitleActive = false
     private var subtitleGeneration = 0
     private var pendingSeekTargetMs: Long = -1L
     private var pendingSeekDeadlineMs: Long = 0L
     private var directPlayFallbackAttempted = false
+    private var transcodeRecoveryCount = 0
+    private var lastTranscodeRecoveryAtMs = 0L
     private var lastNonZeroVolume = configStore.getPlayerVolume().takeIf { it > 0.02f } ?: 0.7f
     private val releasing = AtomicBoolean(false)
     private var subtitleBitmapJob: Job? = null
@@ -349,12 +356,17 @@ class PlayerController(
         autoSubtitle: Boolean = true,
         audioGuid: String? = null,
         forceCompatibleTranscode: Boolean = false,
+        preserveTranscodeRecovery: Boolean = false,
     ) {
         pendingSubtitleQuery = autoSubtitleQuery
         prepareJob?.cancel()
         val currentGeneration = ++generation
         if (!forceCompatibleTranscode) {
             directPlayFallbackAttempted = false
+        }
+        if (!preserveTranscodeRecovery) {
+            transcodeRecoveryCount = 0
+            lastTranscodeRecoveryAtMs = 0L
         }
         releasePlayer()
         // Opening a new item must always re-detect its format. The previous
@@ -437,7 +449,7 @@ class PlayerController(
                 val requestedStart = startPositionSec ?: plan.startPositionSec
                 // Treat the last 5% (at least 30 seconds) as finished and start from 0.
                 val finishedThreshold = max(30, plan.durationSec / 20)
-                val effectiveStart = if (!plan.isDemo && plan.durationSec > 0 &&
+                val effectiveStart = if (!preserveTranscodeRecovery && !plan.isDemo && plan.durationSec > 0 &&
                     requestedStart >= plan.durationSec - finishedThreshold
                 ) {
                     0
@@ -625,6 +637,9 @@ class PlayerController(
         if (_state.value.endedWithNext) {
             _state.value = _state.value.copy(endedWithNext = false)
         }
+        // Abort in-flight HLS subtitle segment fetches from the old position so
+        // ungenerated pre-seek segments never hang NAS sockets for 12-30s.
+        cancelSubtitleSegmentFetches()
         updateSubtitle(target)
     }
 
@@ -1242,6 +1257,9 @@ class PlayerController(
                             videoWidth = if (videoWidth > 0) videoWidth else _state.value.videoWidth,
                             videoHeight = if (videoHeight > 0) videoHeight else _state.value.videoHeight,
                         )
+                        if (plan.isTranscoding && !plan.playLink.isNullOrBlank()) {
+                            reportProgress(force = false, keepAlive = true)
+                        }
                     }
                 }
 
@@ -1297,33 +1315,17 @@ class PlayerController(
                 }
 
                 override fun onError(message: String) {
-                    scope.launch {
-                        if (currentGeneration != generation) return@launch
-                        Log.e(TAG, "Cinema4K engine error: $message")
-                        val activePlan = _state.value.plan
-                        // Automatic lossless-to-4K-compatible fallback on exotic codecs/containers.
-                        if (activePlan != null && !activePlan.isDemo && !activePlan.isTranscoding && !directPlayFallbackAttempted) {
-                            directPlayFallbackAttempted = true
-                            Log.w(TAG, "Direct play failed ($message); retrying with 4K compatible transcode")
-                            val resumeSec = (_progress.value.positionMs / 1000L).toInt()
-                            play(
-                                itemGuid = activePlan.itemGuid,
-                                sourceIndex = activePlan.sourceIndex,
-                                startPositionSec = resumeSec,
-                                preferredFormat = _state.value.format,
-                                subtitleGuid = _state.value.selectedSubtitleGuid,
-                                autoSubtitle = !_state.value.subtitlesDisabled,
-                                audioGuid = _state.value.selectedAudioGuid,
-                                forceCompatibleTranscode = true,
-                            )
-                            return@launch
-                        }
-                        _state.value = _state.value.copy(
-                            phase = PlayerPhase.ERROR,
-                            playing = false,
-                            error = message,
-                        )
-                    }
+                    handleCinemaError(
+                        currentGeneration = currentGeneration,
+                        error = PlaybackErrorInfo(PlaybackErrorKind.OTHER, message),
+                    )
+                }
+
+                override fun onError(error: PlaybackErrorInfo) {
+                    handleCinemaError(
+                        currentGeneration = currentGeneration,
+                        error = error,
+                    )
                 }
 
                 override fun onTelemetry(telemetry: DepthTelemetry) {
@@ -1565,6 +1567,9 @@ class PlayerController(
                         videoWidth = if (vw > 0) vw else _state.value.videoWidth,
                         videoHeight = if (vh > 0) vh else _state.value.videoHeight,
                     )
+                    if (_state.value.plan?.let { it.isTranscoding && !it.playLink.isNullOrBlank() } == true) {
+                        reportProgress(force = false, keepAlive = true)
+                    }
                     maybeStart()
                     if (!hasAttachedSurface() && startPositionMs > 0L) {
                         runCatching { current.seekTo(startPositionMs) }
@@ -1660,11 +1665,94 @@ class PlayerController(
         })
     }
 
+    private fun handleCinemaError(currentGeneration: Int, error: PlaybackErrorInfo) {
+        scope.launch {
+            if (currentGeneration != generation) return@launch
+            Log.e(
+                TAG,
+                "Cinema4K engine error: ${error.message} (kind=${error.kind}, http=${error.httpStatusCode})",
+            )
+            val activePlan = _state.value.plan
+            val now = System.currentTimeMillis()
+            if (activePlan != null &&
+                lastTranscodeRecoveryAtMs > 0L &&
+                now - lastTranscodeRecoveryAtMs >= TRANSCODE_RECOVERY_RESET_MS
+            ) {
+                transcodeRecoveryCount = 0
+            }
+            if (activePlan != null &&
+                shouldRecoverTranscodeSession(
+                    isTranscoding = activePlan.isTranscoding,
+                    isDemo = activePlan.isDemo,
+                    errorKind = error.kind,
+                    recentRecoveries = transcodeRecoveryCount,
+                    maxRecoveries = MAX_TRANSCODE_RECOVERIES,
+                )
+            ) {
+                transcodeRecoveryCount++
+                lastTranscodeRecoveryAtMs = now
+                val resumeSec = (_progress.value.positionMs / 1000L).toInt()
+                Log.w(
+                    TAG,
+                    "Transcode session expired (HTTP ${error.httpStatusCode}); " +
+                        "reopening play_link at ${resumeSec}s (attempt $transcodeRecoveryCount/$MAX_TRANSCODE_RECOVERIES)",
+                )
+                play(
+                    itemGuid = activePlan.itemGuid,
+                    sourceIndex = activePlan.sourceIndex,
+                    startPositionSec = resumeSec,
+                    preferredFormat = _state.value.format,
+                    subtitleGuid = _state.value.selectedSubtitleGuid,
+                    autoSubtitle = !_state.value.subtitlesDisabled,
+                    audioGuid = _state.value.selectedAudioGuid,
+                    forceCompatibleTranscode = true,
+                    preserveTranscodeRecovery = true,
+                )
+                return@launch
+            }
+            // Automatic lossless-to-4K-compatible fallback on exotic codecs/containers.
+            if (activePlan != null && !activePlan.isDemo && !activePlan.isTranscoding && !directPlayFallbackAttempted) {
+                directPlayFallbackAttempted = true
+                Log.w(TAG, "Direct play failed (${error.message}); retrying with 4K compatible transcode")
+                val resumeSec = (_progress.value.positionMs / 1000L).toInt()
+                play(
+                    itemGuid = activePlan.itemGuid,
+                    sourceIndex = activePlan.sourceIndex,
+                    startPositionSec = resumeSec,
+                    preferredFormat = _state.value.format,
+                    subtitleGuid = _state.value.selectedSubtitleGuid,
+                    autoSubtitle = !_state.value.subtitlesDisabled,
+                    audioGuid = _state.value.selectedAudioGuid,
+                    forceCompatibleTranscode = true,
+                )
+                return@launch
+            }
+            _state.value = _state.value.copy(
+                phase = PlayerPhase.ERROR,
+                playing = false,
+                error = error.message,
+            )
+        }
+    }
+
+    private fun cancelSubtitleSegmentFetches() {
+        subtitleSegmentJobs.values.forEach { it.cancel() }
+        subtitleSegmentJobs.clear()
+        subtitlePending.clear()
+    }
+
+    private fun cancelAllSubtitleJobs() {
+        subtitleLoadJob?.cancel()
+        subtitleLoadJob = null
+        cancelSubtitleSegmentFetches()
+        subtitleRetryAfterMs.clear()
+    }
+
     private fun clearSubtitlesInPlace() {
         subtitleGeneration++
+        cancelAllSubtitleJobs()
         subtitleSegments = emptyList()
         subtitleSegmentCues.clear()
-        subtitlePending.clear()
         staticSubtitleCues = emptyList()
         embeddedSubtitleActive = false
         _state.value = _state.value.copy(
@@ -1678,10 +1766,10 @@ class PlayerController(
     }
 
     private fun startSubtitleLoader(plan: PlaybackPlan, guid: String) {
+        cancelAllSubtitleJobs()
         subtitlePlan = plan
         subtitleSegments = emptyList()
         subtitleSegmentCues.clear()
-        subtitlePending.clear()
         staticSubtitleCues = emptyList()
         embeddedSubtitleActive = false
         _state.value = _state.value.copy(
@@ -1713,7 +1801,7 @@ class PlayerController(
                 "hls=$isHlsTarget",
         )
 
-        scope.launch {
+        subtitleLoadJob = scope.launch {
             // 1. Only inspect the HLS master playlist for embedded tracks. An
             //    external VTT/ASS sidecar is always more reliable than the NAS
             //    transcode session's subtitle.m3u8 (whose segments can expire).
@@ -1831,26 +1919,35 @@ class PlayerController(
         if (index !in subtitleSegments.indices) return
         val segment = subtitleSegments[index]
         val key = segment.startMs
-        if (subtitleSegmentCues.containsKey(key) || !subtitlePending.add(key)) return
+        if (subtitleSegmentCues.containsKey(key)) return
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (nowElapsed < (subtitleRetryAfterMs[key] ?: 0L)) return
+        if (!subtitlePending.add(key)) return
         val gen = subtitleGeneration
-        scope.launch {
-            val text = withContext(Dispatchers.IO) {
-                repository.fetchText(segment.url, plan.target.headers)
-            }
+        val job = scope.launch {
+            val text = repository.fetchText(segment.url, plan.target.headers)
             if (gen != subtitleGeneration) return@launch
             subtitlePending.remove(key)
-            subtitleSegmentCues[key] = text
-                ?.takeIf { it.isNotBlank() }
-                ?.toByteArray(Charsets.UTF_8)
-                ?.let { SubtitleParser.parse(it) }
-                .orEmpty()
-            Log.i(
-                TAG,
-                "subtitle segment index=$index len=${text?.length ?: 0} " +
-                    "cues=${subtitleSegmentCues[key]?.size}",
-            )
-            updateSubtitle(_progress.value.positionMs)
+            subtitleSegmentJobs.remove(key)
+            if (text != null) {
+                subtitleRetryAfterMs.remove(key)
+                subtitleSegmentCues[key] = text
+                    .takeIf { it.isNotBlank() }
+                    ?.toByteArray(Charsets.UTF_8)
+                    ?.let { SubtitleParser.parse(it) }
+                    .orEmpty()
+                Log.i(
+                    TAG,
+                    "subtitle segment index=$index len=${text.length} " +
+                        "cues=${subtitleSegmentCues[key]?.size}",
+                )
+                updateSubtitle(_progress.value.positionMs)
+            } else {
+                subtitleRetryAfterMs[key] = SystemClock.elapsedRealtime() + SUBTITLE_RETRY_COOLDOWN_MS
+                Log.w(TAG, "subtitle segment index=$index fetch failed; will retry after cooldown")
+            }
         }
+        subtitleSegmentJobs[key] = job
     }
 
     private fun updateSubtitle(mediaTimeMs: Long) {
@@ -1864,9 +1961,12 @@ class PlayerController(
         if (segments.isEmpty()) return
         val match = segments.binarySearchBy(positionMs) { it.startMs }
         val index = if (match >= 0) match else (-match - 2).coerceAtLeast(0)
-        ensureSubtitleSegment(plan, index - 1)
-        ensureSubtitleSegment(plan, index)
-        ensureSubtitleSegment(plan, index + 1)
+        // Never proactively fetch `index - 1`: after a seek, fnOS transcodes
+        // forward from `index`, so `index - 1` does not exist and hangs until
+        // timeout. Sequential playback already caches `index - 1` beforehand.
+        for (fetchIdx in nextHlsSubtitlePrefetchIndices(index, segments.size)) {
+            ensureSubtitleSegment(plan, fetchIdx)
+        }
         fun cuesIn(i: Int) = segments.getOrNull(i)?.let { subtitleSegmentCues[it.startMs] }.orEmpty()
         setSubtitleText(SubtitleParser.cueAt(cuesIn(index), positionMs, cuesIn(index - 1), cuesIn(index + 1)))
     }
@@ -1907,7 +2007,17 @@ class PlayerController(
                 val value = _state.value
                 if (value.phase == PlayerPhase.IDLE || value.phase == PlayerPhase.ERROR) continue
                 val currentProgress = _progress.value
+                val activePlan = value.plan
+                val needsTranscodeHeartbeat = activePlan != null &&
+                    !activePlan.isDemo &&
+                    activePlan.isTranscoding &&
+                    !activePlan.playLink.isNullOrBlank()
                 if (value.phase == PlayerPhase.PAUSED && currentProgress.durationMs > 0L) {
+                    if (needsTranscodeHeartbeat &&
+                        System.currentTimeMillis() - lastReportAt >= TRANSCODE_HEARTBEAT_INTERVAL_MS
+                    ) {
+                        reportProgress(force = false, keepAlive = true)
+                    }
                     continue
                 }
                 val rawPosition = if (cinema != null) {
@@ -1961,37 +2071,58 @@ class PlayerController(
                 }
                 updateSubtitle(position)
                 if (value.phase == PlayerPhase.PLAYING) {
-                    if (now - lastReportAt > 15_000L && (position / 1000L).toInt() != lastReportedSec) {
-                        lastReportAt = now
-                        reportProgress(force = false)
+                    val elapsedSinceReport = now - lastReportAt
+                    val positionChanged = (position / 1000L).toInt() != lastReportedSec
+                    if (elapsedSinceReport >= TRANSCODE_HEARTBEAT_INTERVAL_MS &&
+                        (needsTranscodeHeartbeat || positionChanged)
+                    ) {
+                        reportProgress(force = false, keepAlive = needsTranscodeHeartbeat)
                     }
                 }
             }
         }
     }
 
-    private fun reportProgress(force: Boolean) {
+    private fun reportProgress(force: Boolean, keepAlive: Boolean = false) {
         val plan = _state.value.plan ?: return
         if (plan.isDemo) return
         val currentProgress = _progress.value
         val positionSec = (currentProgress.positionMs / 1000L).toInt()
-        if (positionSec < 2) return
-        if (!force && positionSec == lastReportedSec) return
+        val isTranscodeKeepAlive = keepAlive && plan.isTranscoding && !plan.playLink.isNullOrBlank()
+        if (isTranscodeKeepAlive && !prepared && !force) return
+        if (positionSec < 2 && !isTranscodeKeepAlive) return
+        if (!force && !isTranscodeKeepAlive && positionSec == lastReportedSec) return
         lastReportedSec = positionSec
         lastReportAt = System.currentTimeMillis()
         val durationSec = (currentProgress.durationMs / 1000L).toInt().takeIf { it > 0 }
             ?: plan.durationSec
         val subtitlesDisabled = _state.value.subtitlesDisabled
         val selectedSubtitleGuid = _state.value.selectedSubtitleGuid
+        val selectedVideo = plan.videoTracks.getOrNull(plan.sourceIndex)
+        val mediaGuid = selectedVideo?.mediaGuid?.ifBlank { null } ?: plan.playInfo.mediaGuid
+        val videoGuid = selectedVideo?.guid?.ifBlank { null } ?: plan.playInfo.videoGuid
+        val audioGuid = _state.value.selectedAudioGuid?.ifBlank { null }
+            ?: plan.selectedAudioGuid.ifBlank { plan.playInfo.audioGuid }
+        val resolution = if (plan.isTranscoding) {
+            plan.transcodeResolution
+        } else {
+            selectedVideo?.resolutionType.orEmpty()
+        }
+        val bitrate = if (plan.isTranscoding) {
+            plan.transcodeBitrate
+        } else {
+            selectedVideo?.bitrate ?: 0L
+        }
+        val playLink = plan.playLink?.takeIf { plan.isTranscoding && it.isNotBlank() }
         val speed = _state.value.speed
         scope.launch {
             runCatching {
                 withContext(Dispatchers.IO) {
                     repository.recordProgress(
                         itemGuid = plan.playInfo.guid,
-                        mediaGuid = plan.playInfo.mediaGuid,
-                        videoGuid = plan.playInfo.videoGuid,
-                        audioGuid = plan.playInfo.audioGuid,
+                        mediaGuid = mediaGuid,
+                        videoGuid = videoGuid,
+                        audioGuid = audioGuid,
                         subtitleGuid = if (subtitlesDisabled) {
                             "no_display"
                         } else {
@@ -2000,6 +2131,9 @@ class PlayerController(
                         positionSec = positionSec,
                         durationSec = durationSec,
                         speed = speed,
+                        playLink = playLink,
+                        resolution = resolution,
+                        bitrate = bitrate,
                     )
                 }
             }
@@ -2028,10 +2162,10 @@ class PlayerController(
         proxyUrl?.let { runCatching { proxy.unregister(it) } }
         proxyUrl = null
         subtitleGeneration++
+        cancelAllSubtitleJobs()
         subtitlePlan = null
         subtitleSegments = emptyList()
         subtitleSegmentCues.clear()
-        subtitlePending.clear()
         staticSubtitleCues = emptyList()
         embeddedSubtitleActive = false
         if (!keepError) {
@@ -2064,7 +2198,27 @@ class PlayerController(
     companion object {
         private const val TAG = "FntvPlayer"
         private const val SEEK_HOLD_MS = 5000L
+        private const val TRANSCODE_HEARTBEAT_INTERVAL_MS = 15_000L
+        private const val MAX_TRANSCODE_RECOVERIES = 2
+        private const val TRANSCODE_RECOVERY_RESET_MS = 60_000L
+        private const val SUBTITLE_RETRY_COOLDOWN_MS = 5_000L
         const val MIN_SCREEN_SCALE = 0.6f
         const val MAX_SCREEN_SCALE = 2.2f
+
+        internal fun shouldRecoverTranscodeSession(
+            isTranscoding: Boolean,
+            isDemo: Boolean,
+            errorKind: PlaybackErrorKind,
+            recentRecoveries: Int,
+            maxRecoveries: Int = MAX_TRANSCODE_RECOVERIES,
+        ): Boolean = isTranscoding &&
+            !isDemo &&
+            errorKind == PlaybackErrorKind.SESSION_EXPIRED &&
+            recentRecoveries < maxRecoveries
+
+        internal fun nextHlsSubtitlePrefetchIndices(index: Int, segmentCount: Int): List<Int> {
+            if (segmentCount <= 0) return emptyList()
+            return listOf(index, index + 1).filter { it in 0 until segmentCount }
+        }
     }
 }

@@ -250,6 +250,9 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
                     }
 
                     val contentType = result.header("Content-Type") ?: "application/octet-stream"
+                    if (result.code >= 400) {
+                        Log.w(TAG, "upstream HTTP ${result.code} for $url (sub=$subResource)")
+                    }
                     val contentLength = result.header("Content-Length")
                     val contentRange = result.header("Content-Range")
                     val acceptRanges = result.header("Accept-Ranges") ?: "bytes"

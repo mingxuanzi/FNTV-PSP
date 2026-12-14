@@ -22,6 +22,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -46,9 +47,73 @@ import com.qiaokes.fntv.spatial.domain.model.Stereo3DLevel
 import com.qiaokes.fntv.spatial.domain.model.StereoMode
 import com.qiaokes.fntv.spatial.domain.model.SubtitleSettings
 import com.qiaokes.fntv.spatial.domain.model.SuperResolutionMode
+import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+
+internal enum class PlaybackErrorKind {
+    DECODE,
+    SESSION_EXPIRED,
+    NETWORK,
+    OTHER,
+}
+
+internal data class PlaybackErrorInfo(
+    val kind: PlaybackErrorKind,
+    val message: String,
+    val httpStatusCode: Int? = null,
+    val errorCodeName: String = "",
+)
+
+@OptIn(UnstableApi::class)
+internal fun classifyPlaybackException(error: PlaybackException): PlaybackErrorInfo {
+    val invalidResponse = generateSequence<Throwable>(error) { it.cause }
+        .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+        .firstOrNull()
+    val hasIoCause = generateSequence<Throwable>(error) { it.cause }.any { it is IOException }
+    return classifyPlaybackError(
+        errorCode = error.errorCode,
+        errorCodeName = error.errorCodeName,
+        httpStatusCode = invalidResponse?.responseCode,
+        hasIoCause = hasIoCause,
+    )
+}
+
+internal fun classifyPlaybackError(
+    errorCode: Int,
+    errorCodeName: String,
+    httpStatusCode: Int?,
+    hasIoCause: Boolean,
+): PlaybackErrorInfo = when {
+    httpStatusCode == 410 -> PlaybackErrorInfo(
+        kind = PlaybackErrorKind.SESSION_EXPIRED,
+        message = "转码播放会话已失效（HTTP 410）",
+        httpStatusCode = 410,
+        errorCodeName = errorCodeName,
+    )
+    httpStatusCode != null -> PlaybackErrorInfo(
+        kind = PlaybackErrorKind.NETWORK,
+        message = "媒体流请求失败（HTTP $httpStatusCode）",
+        httpStatusCode = httpStatusCode,
+        errorCodeName = errorCodeName,
+    )
+    errorCode in 2000..2999 || hasIoCause -> PlaybackErrorInfo(
+        kind = PlaybackErrorKind.NETWORK,
+        message = "媒体流读取失败（$errorCodeName）",
+        errorCodeName = errorCodeName,
+    )
+    errorCode in 4000..5999 -> PlaybackErrorInfo(
+        kind = PlaybackErrorKind.DECODE,
+        message = "解码播放失败：$errorCodeName",
+        errorCodeName = errorCodeName,
+    )
+    else -> PlaybackErrorInfo(
+        kind = PlaybackErrorKind.OTHER,
+        message = "播放失败：$errorCodeName",
+        errorCodeName = errorCodeName,
+    )
+}
 
 internal interface Stereo2D3DPlaybackListener {
     fun onPrepared(durationMs: Long, videoWidth: Int, videoHeight: Int)
@@ -58,6 +123,9 @@ internal interface Stereo2D3DPlaybackListener {
     fun onSeekCompleted()
     fun onVideoSizeChanged(width: Int, height: Int)
     fun onError(message: String)
+    fun onError(error: PlaybackErrorInfo) {
+        onError(error.message)
+    }
     fun onTelemetry(telemetry: DepthTelemetry)
     fun onSrTelemetry(telemetry: SrTelemetry)
     fun onColorPipelineChanged(description: String)
@@ -287,7 +355,12 @@ internal class Stereo2D3DPlaybackEngine(
                 Log.e(TAG, "Cinema GL init failed", error)
                 mainHandler.post {
                     if (!released.get()) {
-                        listener.onError("视频渲染引擎初始化失败：${error.message}")
+                        listener.onError(
+                            PlaybackErrorInfo(
+                                kind = PlaybackErrorKind.DECODE,
+                                message = "视频渲染引擎初始化失败：${error.message}",
+                            ),
+                        )
                     }
                 }
             },
@@ -444,8 +517,13 @@ internal class Stereo2D3DPlaybackEngine(
 
             override fun onPlayerError(error: PlaybackException) {
                 if (released.get()) return
-                Log.e(TAG, "Cinema ExoPlayer error: ${error.errorCodeName}", error)
-                listener.onError("解码播放失败：${error.errorCodeName}")
+                val info = classifyPlaybackException(error)
+                Log.e(
+                    TAG,
+                    "Cinema ExoPlayer error: ${error.errorCodeName} kind=${info.kind} http=${info.httpStatusCode}",
+                    error,
+                )
+                listener.onError(info)
             }
         })
 

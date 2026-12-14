@@ -239,6 +239,7 @@ class MediaRepositoryImpl(
         var compatiblePlayLink: String? = null
         var isTranscoding = false
         var transcodeResolution = ""
+        var transcodeBitrate = 0L
         if (needsCompatibleStream) {
             val want4k = selected.width >= 2560 || selected.height >= 1440 ||
                 fileNameHint.contains("vr", true) ||
@@ -311,6 +312,7 @@ class MediaRepositoryImpl(
                 compatiblePlayLink = playLink
                 isTranscoding = true
                 transcodeResolution = requestedResolution
+                transcodeBitrate = requestedBitrate
                 val freshHeaders = LinkedHashMap(directTarget.headers)
                 val cookie = api.buildCookieHeader()
                 if (cookie.isNotBlank()) freshHeaders["Cookie"] = cookie
@@ -408,6 +410,7 @@ class MediaRepositoryImpl(
             selectedSubtitleGuid = preferredSubtitleGuid,
             isTranscoding = isTranscoding,
             transcodeResolution = transcodeResolution,
+            transcodeBitrate = transcodeBitrate,
             isAnimeContentHint = AnimeContentClassifier.isLikelyAnime(
                 ancestorName = currentMedia?.ancestorName.orEmpty(),
                 ancestorCategory = currentMedia?.ancestorCategory.orEmpty(),
@@ -464,6 +467,9 @@ class MediaRepositoryImpl(
         positionSec: Int,
         durationSec: Int,
         speed: Float,
+        playLink: String?,
+        resolution: String,
+        bitrate: Long,
     ): Boolean = demo?.recordPosition(itemGuid, positionSec) ?: api().recordPlayStatus(
         itemGuid = itemGuid,
         mediaGuid = mediaGuid,
@@ -473,6 +479,9 @@ class MediaRepositoryImpl(
         tsSec = positionSec,
         durationSec = durationSec,
         playbackSpeed = speed,
+        playLink = playLink,
+        resolution = resolution,
+        bitrate = bitrate,
     )
 
     override suspend fun setSkip(itemGuid: String, skipStart: Int, skipEnd: Int): Boolean =

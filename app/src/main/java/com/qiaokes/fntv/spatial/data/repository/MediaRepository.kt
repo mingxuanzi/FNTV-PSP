@@ -53,6 +53,9 @@ interface MediaRepository {
         positionSec: Int,
         durationSec: Int,
         speed: Float,
+        playLink: String? = null,
+        resolution: String = "",
+        bitrate: Long = 0L,
     ): Boolean
 
     suspend fun setSkip(itemGuid: String, skipStart: Int, skipEnd: Int): Boolean
@@ -89,6 +92,7 @@ data class PlaybackPlan(
     val selectedAudioGuid: String = "",
     val isTranscoding: Boolean = false,
     val transcodeResolution: String = "",
+    val transcodeBitrate: Long = 0L,
     val isAnimeContentHint: Boolean = false,
     val vrProjection: VrProjectionType = VrProjectionType.ERP,
 ) {

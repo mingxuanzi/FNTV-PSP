@@ -6,7 +6,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
@@ -18,7 +21,9 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.net.URLEncoder
+import kotlin.coroutines.resume
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
@@ -302,16 +307,26 @@ class FntvHttp {
         headers: Map<String, String>,
         trustAll: Boolean = false,
         maxBytes: Long = 24L * 1024 * 1024,
+        readTimeoutSeconds: Long? = null,
     ): ByteArray? {
         val parsed = url.toHttpUrlOrNull() ?: return null
         val builder = Request.Builder().url(parsed).header("User-Agent", USER_AGENT)
         headers.forEach { (key, value) -> builder.header(key, value) }
+        val baseClient = redirectClient(trustAll)
+        val client = if (readTimeoutSeconds != null && readTimeoutSeconds > 0L) {
+            baseClient.newBuilder().readTimeout(readTimeoutSeconds, TimeUnit.SECONDS).build()
+        } else {
+            baseClient
+        }
         return try {
-            redirectClient(trustAll)
+            client
                 .newCall(builder.get().build())
                 .execute()
                 .use { response ->
-                    if (!response.isSuccessful) return null
+                    if (!response.isSuccessful) {
+                        Log.w(TAG, "fetchBytes HTTP ${response.code}: $url")
+                        return null
+                    }
                     val body = response.body ?: return null
                     if (body.contentLength() > maxBytes) return null
                     body.bytes()
@@ -319,6 +334,61 @@ class FntvHttp {
         } catch (error: Throwable) {
             Log.w(TAG, "fetchBytes failed: $url", error)
             null
+        }
+    }
+
+    /** Coroutine-cancellable byte fetch so seeking/exiting immediately aborts NAS sockets. */
+    suspend fun fetchBytesCancellable(
+        url: String,
+        headers: Map<String, String>,
+        trustAll: Boolean = false,
+        maxBytes: Long = 24L * 1024 * 1024,
+        readTimeoutSeconds: Long? = null,
+    ): ByteArray? {
+        val parsed = url.toHttpUrlOrNull() ?: return null
+        val builder = Request.Builder().url(parsed).header("User-Agent", USER_AGENT)
+        headers.forEach { (key, value) -> builder.header(key, value) }
+        val baseClient = redirectClient(trustAll)
+        val client = if (readTimeoutSeconds != null && readTimeoutSeconds > 0L) {
+            baseClient.newBuilder().readTimeout(readTimeoutSeconds, TimeUnit.SECONDS).build()
+        } else {
+            baseClient
+        }
+        val call = client.newCall(builder.get().build())
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!call.isCanceled()) {
+                        Log.w(TAG, "fetchBytes failed: $url", e)
+                    }
+                    if (cont.isActive) cont.resume(null)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val bytes = try {
+                        response.use { res ->
+                            if (!res.isSuccessful) {
+                                Log.w(TAG, "fetchBytes HTTP ${res.code}: $url")
+                                null
+                            } else {
+                                val body = res.body
+                                if (body == null || body.contentLength() > maxBytes) {
+                                    null
+                                } else {
+                                    body.bytes()
+                                }
+                            }
+                        }
+                    } catch (error: Throwable) {
+                        if (!call.isCanceled()) {
+                            Log.w(TAG, "fetchBytes read failed: $url", error)
+                        }
+                        null
+                    }
+                    if (cont.isActive) cont.resume(bytes)
+                }
+            })
         }
     }
 
