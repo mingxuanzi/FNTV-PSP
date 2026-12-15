@@ -3,6 +3,7 @@ package com.qiaokes.fntv.spatial.data.repository
 import android.util.Log
 import com.qiaokes.fntv.spatial.data.remote.FntvApi
 import com.qiaokes.fntv.spatial.data.remote.FntvHttp
+import com.qiaokes.fntv.spatial.domain.model.AudioTrack
 import com.qiaokes.fntv.spatial.domain.model.Episode
 import com.qiaokes.fntv.spatial.domain.model.ItemListPage
 import com.qiaokes.fntv.spatial.domain.model.DecoderMode
@@ -282,7 +283,11 @@ class MediaRepositoryImpl(
         // CypressMediaPlayer needs server-side bitmap burn-in.
         val needsBitmapBurnIn = usesCypressBackend && explicitSelectedSubtitle?.isBitmap == true
 
-        val resolvedAudioTracks = streamList.audioStreams.ifEmpty { streamInfo.audioStreams }
+        val resolvedAudioTracks = resolveAudioTracksForVersion(
+            streamListAudio = streamList.audioStreams,
+            streamInfoAudio = streamInfo.audioStreams,
+            selectedMediaGuid = selected.mediaGuid,
+        )
         val selectedAudio = audioGuid.takeIf { it.isNotBlank() }
             ?.let { guid -> resolvedAudioTracks.firstOrNull { it.guid == guid } }
             // Prefer a stereo track for the direct 3D path. Picking a 5.1 track
@@ -495,7 +500,7 @@ class MediaRepositoryImpl(
         val resolvedSubtitles = resolvedSubtitleTracks
         Log.i(
             "FntvPlayer",
-            "tracks video=${videoTracks.size} audio=${streamList.audioStreams.ifEmpty { streamInfo.audioStreams }.size} " +
+            "tracks video=${videoTracks.size} audio=${resolvedAudioTracks.size} " +
                 "subtitle=${resolvedSubtitles.size} requested=$subtitleGuid effective=$preferredSubtitleGuid " +
                 "playInfoSub=${playInfo.subtitleGuid} " +
                 "subs=" + resolvedSubtitles.joinToString("|") {
@@ -510,7 +515,7 @@ class MediaRepositoryImpl(
             itemGuid = playInfo.guid.ifBlank { itemGuid },
             playInfo = playInfo,
             videoTracks = videoTracks,
-            audioTracks = streamList.audioStreams.ifEmpty { streamInfo.audioStreams },
+            audioTracks = resolvedAudioTracks,
             selectedAudioGuid = selectedAudio?.guid.orEmpty(),
             subtitleTracks = resolvedSubtitles,
             streamInfo = streamInfo,
@@ -1002,6 +1007,24 @@ object MediaSourceCatalog {
             text.contains("其他") || text.contains("other") -> 100
             else -> 0
         }
+    }
+}
+
+internal fun resolveAudioTracksForVersion(
+    streamListAudio: List<AudioTrack>,
+    streamInfoAudio: List<AudioTrack>,
+    selectedMediaGuid: String,
+): List<AudioTrack> {
+    val versionFiltered = if (selectedMediaGuid.isNotBlank()) {
+        streamListAudio.filter { it.mediaGuid.isBlank() || it.mediaGuid == selectedMediaGuid }
+    } else {
+        streamListAudio
+    }
+    return when {
+        versionFiltered.size > streamInfoAudio.size -> versionFiltered
+        streamInfoAudio.isNotEmpty() -> streamInfoAudio
+        versionFiltered.isNotEmpty() -> versionFiltered
+        else -> streamListAudio
     }
 }
 

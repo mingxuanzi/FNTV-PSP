@@ -338,7 +338,7 @@ private fun Controls(
             HudButton(Glyphs.ThreeD, state.effectiveFormat().label) {
                 controller.setPanel(PlayerPanel.SETTINGS)
             }
-            HudButton(Glyphs.Subtitles, "字幕") { controller.setPanel(PlayerPanel.SUBTITLES) }
+            HudButton(Glyphs.Subtitles, "字幕/音轨") { controller.setPanel(PlayerPanel.SUBTITLES) }
             if (plan?.episodes?.isNotEmpty() == true) {
                 HudButton(Glyphs.Episodes, "选集") { controller.setPanel(PlayerPanel.EPISODES) }
             }
@@ -630,19 +630,63 @@ private fun Episodes(state: PlayerUiState, controller: PlayerController) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Subtitles(state: PlayerUiState, controller: PlayerController) {
+    val subtitlesEnabled = !state.subtitlesDisabled && !state.selectedSubtitleGuid.isNullOrBlank()
     Column(
         Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        PanelHeader("字幕") { controller.setPanel(PlayerPanel.CONTROLS) }
-        SubtitleAdjustments(state.subtitleSettings, controller)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            HudChip(
-                label = "关闭字幕",
-                selected = state.selectedSubtitleGuid == null,
-            ) { controller.selectSubtitle(null) }
+        PanelHeader("音轨与字幕") { controller.setPanel(PlayerPanel.CONTROLS) }
+        Text(
+            "音轨",
+            color = AppColors.textPrimary,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        if (state.audioTracks.isEmpty()) {
+            Text(
+                "当前媒体未检测到可选音轨。",
+                color = AppColors.textSecondary,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+            )
+        } else {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                state.audioTracks.forEach { track ->
+                    HudChip(
+                        label = formatAudioTrackLabel(track),
+                        selected = state.selectedAudioGuid == track.guid || state.audioTracks.size == 1,
+                    ) {
+                        if (state.audioTracks.size > 1) {
+                            controller.selectAudio(track)
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(4.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                "字幕",
+                color = AppColors.textPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Switch(
+                checked = subtitlesEnabled,
+                enabled = state.subtitleTracks.isNotEmpty(),
+                onCheckedChange = { controller.setSubtitlesEnabled(it) },
+                modifier = Modifier.semantics { contentDescription = "字幕开关" },
+            )
         }
         if (state.subtitleTracks.isEmpty()) {
             Text(
@@ -663,11 +707,14 @@ private fun Subtitles(state: PlayerUiState, controller: PlayerController) {
                     ).joinToString(" · ")
                     HudChip(
                         label = label.ifBlank { "字幕" },
-                        selected = state.selectedSubtitleGuid == track.guid,
+                        selected = subtitlesEnabled && state.selectedSubtitleGuid == track.guid,
                     ) { controller.selectSubtitle(track) }
                 }
             }
         }
+
+        Spacer(Modifier.height(4.dp))
+        SubtitleAdjustments(state.subtitleSettings, controller)
     }
 }
 

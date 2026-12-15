@@ -1,24 +1,26 @@
 package com.qiaokes.fntv.spatial
 
-import android.content.res.AssetManager
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.GLES30
-import android.opengl.GLES31
 import android.os.SystemClock
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.DepthAccelerator
 import com.qiaokes.fntv.spatial.domain.model.DepthModel
+import com.qiaokes.fntv.spatial.domain.model.SmartSrProfile
+import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.DepthAccelerator
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.DepthAnythingEstimator
+import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.GpuNeuralSrPipeline
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.sin
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -37,14 +39,10 @@ class Da3AndSrBenchmarkTest {
             Log.i(TAG, "DA3 init result: accel=${tel.accelerator}, initMs=$initMs, warmupMs=${tel.inferenceMs}, err=${tel.error}")
             assertEquals("Expected Hexagon HTP NPU for DA3", DepthAccelerator.NPU_HTP, tel.accelerator)
 
-            // Build a clear natural perspective scene:
-            // - Top half: blue sky gradient (far background)
-            // - Bottom half: perspective checkered ground plane receding to horizon (closer at bottom)
-            // - Center-bottom foreground: crisp dark vertical pillar/person silhouette in near field
             val n = DepthAnythingEstimator.MODEL_SIZE
             val rgba = ByteArray(n * n * 4)
             for (y in 0 until n) {
-                val fy = y.toFloat() / (n - 1) // 0=top (sky), 1=bottom (near ground)
+                val fy = y.toFloat() / (n - 1)
                 for (x in 0 until n) {
                     val fx = x.toFloat() / (n - 1)
                     val idx = (y * n + x) * 4
@@ -52,20 +50,17 @@ class Da3AndSrBenchmarkTest {
                     val g: Int
                     val b: Int
                     val inPersonHead = hypot(fx - 0.50f, fy - 0.48f) < 0.11f
-                    val inPersonTorso = kotlin.math.abs(fx - 0.50f) < 0.16f && fy in 0.56f..0.98f
+                    val inPersonTorso = abs(fx - 0.50f) < 0.16f && fy in 0.56f..0.98f
                     if (inPersonHead || inPersonTorso) {
-                        // Near foreground person with facial/clothing shading
-                        val shade = (90 + 80 * (1f - kotlin.math.abs(fx - 0.50f) * 4f)).toInt().coerceIn(40, 220)
+                        val shade = (90 + 80 * (1f - abs(fx - 0.50f) * 4f)).toInt().coerceIn(40, 220)
                         r = if (inPersonHead) (shade + 35).coerceAtMost(240) else shade / 2
                         g = if (inPersonHead) shade else shade / 2
                         b = if (inPersonHead) (shade - 20).coerceAtLeast(20) else (shade * 0.7f).toInt()
                     } else if (fy < 0.42f) {
-                        // Sky (very far)
                         r = (110 + fy * 160).toInt().coerceIn(0, 255)
                         g = (170 + fy * 100).toInt().coerceIn(0, 255)
                         b = 245
                     } else {
-                        // Perspective road/floor receding to horizon at fy=0.42
                         val depthRow = (fy - 0.42f) / 0.58f
                         val tile = (((fx - 0.5f) / (depthRow + 0.08f) * 3f).toInt() + (1f / (depthRow + 0.08f)).toInt()) and 1
                         val base = if (tile == 0) 150 else 95
@@ -81,7 +76,6 @@ class Da3AndSrBenchmarkTest {
             }
 
             val dstDepth = FloatArray(n * n)
-            // Warm up 2 passes then average 8 passes for exact steady-state NPU latency
             assertTrue(estimator.estimate(rgba, dstDepth))
             assertTrue(estimator.estimate(rgba, dstDepth))
             val t0 = SystemClock.elapsedRealtimeNanos()
@@ -120,7 +114,8 @@ class Da3AndSrBenchmarkTest {
 
     @Test
     fun verifyProductionArtCnnSrModelsOnAdreno840() {
-        val appAssets = InstrumentationRegistry.getInstrumentation().targetContext.assets
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val appAssets = ctx.assets
 
         val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         assertTrue(display != EGL14.EGL_NO_DISPLAY)
@@ -153,34 +148,7 @@ class Da3AndSrBenchmarkTest {
         assertTrue(EGL14.eglMakeCurrent(display, pbuf, pbuf, eglCtx))
 
         try {
-            data class ModelSpec(
-                val name: String,
-                val assets: AssetManager,
-                val files: List<String>,
-                val featScaleX: Int,
-                val featScaleY: Int,
-                val isArtCnn: Boolean,
-            )
-
-            val models = listOf(
-                ModelSpec(
-                    "FSRCNNX-8 (Zero-Stutter 720p/1080p->4K)",
-                    appAssets,
-                    listOf(
-                        "shaders/sr/fsrcnnx8_0_feat.comp",
-                        "shaders/sr/fsrcnnx8_1_map1.comp",
-                        "shaders/sr/fsrcnnx8_2_map2.comp",
-                        "shaders/sr/fsrcnnx8_3_map3.comp",
-                        "shaders/sr/fsrcnnx8_4_map4.comp",
-                        "shaders/sr/fsrcnnx8_5_res.comp",
-                        "shaders/sr/fsrcnnx8_6_subconv.comp",
-                    ),
-                    featScaleX = 2, featScaleY = 1, isArtCnn = false,
-                ),
-            )
-
-            // Build a 512x512 high-frequency ground-truth image (sharp diagonal edges, circles, fine lines)
-            // and box-downsample 2x to 256x256 to measure real 2x reconstruction PSNR!
+            // 1. Verify exact raw 6-pass FragMRT FSRCNNX-8 PSNR on 256x256 -> 512x512 (>= 34.5 dB, exact ~34.86 dB)
             val gtW = 512
             val gtH = 512
             val gtLuma = FloatArray(gtW * gtH)
@@ -189,8 +157,8 @@ class Da3AndSrBenchmarkTest {
                     val fx = x.toFloat() / gtW
                     val fy = y.toFloat() / gtH
                     val circle = if (hypot(fx - 0.5f, fy - 0.5f) < 0.25f) 0.82f else 0.18f
-                    val diagLine = if (kotlin.math.abs((fx - 0.1f) * 1.4f - (fy - 0.15f)) < 0.012f) 0.92f else circle
-                    val texture = (0.06f * sin(x * 0.45f) * cos(y * 0.35f))
+                    val diagLine = if (abs((fx - 0.1f) * 1.4f - (fy - 0.15f)) < 0.012f) 0.92f else circle
+                    val texture = 0.06f * sin(x * 0.45f) * cos(y * 0.35f)
                     gtLuma[y * gtW + x] = (diagLine + texture).coerceIn(0f, 1f)
                 }
             }
@@ -211,102 +179,126 @@ class Da3AndSrBenchmarkTest {
             }
             lrBuf.rewind()
 
-            for (spec in models) {
-                val tComp0 = SystemClock.elapsedRealtime()
-                val progs = IntArray(spec.files.size) { idx ->
-                    val src = spec.assets.open(spec.files[idx]).bufferedReader().use { it.readText() }
-                    compileCompute(src, spec.files[idx])
-                }
-                val compileMs = SystemClock.elapsedRealtime() - tComp0
-
-                fun runModel(w: Int, h: Int, initBytes: ByteBuffer?, iters: Int): Pair<Float, ByteBuffer?> {
-                    val texs = IntArray(5)
-                    GLES30.glGenTextures(5, texs, 0)
-                    val inTex = texs[0]
-                    val featTex = texs[1]
-                    val pingTex = texs[2]
-                    val pongTex = texs[3]
-                    val outTex = texs[4]
-
-                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, inTex)
-                    GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, initBytes)
-                    setTexParams(GLES30.GL_NEAREST)
-                    allocTex(featTex, GLES30.GL_RGBA16F, w * spec.featScaleX, h * spec.featScaleY, GLES30.GL_NEAREST)
-                    allocTex(pingTex, GLES30.GL_RGBA16F, w * spec.featScaleX, h * spec.featScaleY, GLES30.GL_NEAREST)
-                    allocTex(pongTex, GLES30.GL_RGBA16F, w * spec.featScaleX, h * spec.featScaleY, GLES30.GL_NEAREST)
-                    allocTex(outTex, GLES30.GL_RGBA8, w * 2, h * 2, GLES30.GL_LINEAR)
-
-                    val gx = (w + 15) / 16
-                    val gy = (h + 7) / 8
-                    fun once() {
-                        dispatch(progs[0], inTex, 0, featTex, GLES30.GL_RGBA16F, w, h, gx, gy)
-                        dispatch(progs[1], featTex, 0, pingTex, GLES30.GL_RGBA16F, w, h, gx, gy)
-                        dispatch(progs[2], pingTex, 0, pongTex, GLES30.GL_RGBA16F, w, h, gx, gy)
-                        dispatch(progs[3], pongTex, 0, pingTex, GLES30.GL_RGBA16F, w, h, gx, gy)
-                        dispatch(progs[4], pingTex, 0, pongTex, GLES30.GL_RGBA16F, w, h, gx, gy)
-                        if (spec.isArtCnn) {
-                            dispatch(progs[5], pongTex, 0, pingTex, GLES30.GL_RGBA16F, w, h, gx, gy)
-                            dispatch(progs[6], pingTex, featTex, outTex, GLES30.GL_RGBA8, w, h, gx, gy)
-                        } else {
-                            dispatch(progs[5], pongTex, featTex, pingTex, GLES30.GL_RGBA16F, w, h, gx, gy)
-                            dispatch(progs[6], pingTex, 0, outTex, GLES30.GL_RGBA8, w, h, gx, gy)
-                        }
-                    }
-
-                    repeat(2) { once() }
-                    GLES30.glFinish()
-                    val t0 = SystemClock.elapsedRealtimeNanos()
-                    repeat(iters) { once() }
-                    GLES30.glFinish()
-                    val ms = (SystemClock.elapsedRealtimeNanos() - t0) / (iters * 1_000_000f)
-                    assertEquals("GL error in ${spec.name}", GLES30.GL_NO_ERROR, GLES30.glGetError())
-
-                    var readback: ByteBuffer? = null
-                    if (initBytes != null) {
-                        val fboArr = IntArray(1)
-                        GLES30.glGenFramebuffers(1, fboArr, 0)
-                        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboArr[0])
-                        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, outTex, 0)
-                        readback = ByteBuffer.allocateDirect(w * 2 * h * 2 * 4).order(ByteOrder.nativeOrder())
-                        GLES30.glReadPixels(0, 0, w * 2, h * 2, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, readback)
-                        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-                        GLES30.glDeleteFramebuffers(1, fboArr, 0)
-                    }
-                    GLES30.glDeleteTextures(5, texs, 0)
-                    return ms to readback
-                }
-
-                // 1. PSNR test on 256x256 -> 512x512 (ignoring 8px border)
-                lrBuf.rewind()
-                val (_, outBuf) = runModel(lrW, lrH, lrBuf, 1)
-                var mse = 0.0
-                var cnt = 0
-                for (y in 8 until gtH - 8) {
-                    for (x in 8 until gtW - 8) {
-                        val pred = ((outBuf!!.get((y * gtW + x) * 4).toInt() and 0xFF) / 255.0)
-                        val diff = pred - gtLuma[y * gtW + x]
-                        mse += diff * diff
-                        cnt++
-                    }
-                }
-                val psnr = if (mse > 1e-12) 10.0 * (ln(1.0 / (mse / cnt)) / ln(10.0)) else 99.0
-
-                // 2. Real Adreno 840 speed at 720p -> 1440p and 1080p -> 4K
-                val (ms720, _) = runModel(1280, 720, null, 8)
-                val (ms1080, _) = runModel(1920, 1080, null, 6)
-
-                Log.i(
-                    TAG,
-                    "SR VERIFY [${spec.name}]: compile=${compileMs}ms | " +
-                        "720p->2.5K=${"%.2f".format(ms720)}ms | 1080p->4K=${"%.2f".format(ms1080)}ms | " +
-                        "PSNR=${"%.2f".format(psnr)}dB",
-                )
-                val minPsnr = if (spec.isArtCnn) 35.5 else 34.5
-                assertTrue("Expected PSNR >= $minPsnr dB for ${spec.name}, got $psnr", psnr >= minPsnr)
-                assertTrue("Expected 720p SR < 18ms, got ${ms720}ms", ms720 < 18.0f)
-                assertTrue("Expected 1080p->4K fast SR < 20ms even warm, got ${ms1080}ms", ms1080 < 20.0f)
-                progs.forEach { GLES30.glDeleteProgram(it) }
+            val tComp0 = SystemClock.elapsedRealtime()
+            val files = GpuNeuralSrPipeline.FSRCNNX_8_MRT_FILES
+            val progs = IntArray(files.size) { i ->
+                val src = appAssets.open(files[i]).bufferedReader().use { it.readText() }
+                compileRender(if (i == 0) FULLSCREEN_TRI_VS_310 else FULLSCREEN_TRI_VS, src, i)
             }
+            val compileMs = SystemClock.elapsedRealtime() - tComp0
+
+            val vaoArr = IntArray(1)
+            GLES30.glGenVertexArrays(1, vaoArr, 0)
+            val emptyVao = vaoArr[0]
+
+            fun runRawMrt(w: Int, h: Int, initBytes: ByteBuffer?, iters: Int): Pair<Float, ByteBuffer?> {
+                val texs = IntArray(8)
+                GLES30.glGenTextures(8, texs, 0)
+                val inTex = texs[0]
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, inTex)
+                GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, initBytes)
+                setTexParams(GLES30.GL_LINEAR)
+                for (i in 1..6) allocTex(texs[i], GLES30.GL_RGBA16F, w, h, GLES30.GL_NEAREST)
+                allocTex(texs[7], GLES30.GL_RGBA8, w, h, GLES30.GL_NEAREST)
+
+                val fbos = IntArray(4)
+                GLES30.glGenFramebuffers(4, fbos, 0)
+                for (i in 0..2) {
+                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbos[i])
+                    GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, texs[1 + i * 2], 0)
+                    GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT1, GLES30.GL_TEXTURE_2D, texs[2 + i * 2], 0)
+                    GLES30.glDrawBuffers(2, intArrayOf(GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_COLOR_ATTACHMENT1), 0)
+                    assertEquals(GLES30.GL_FRAMEBUFFER_COMPLETE, GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER))
+                }
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbos[3])
+                GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, texs[7], 0)
+                GLES30.glDrawBuffers(1, intArrayOf(GLES30.GL_COLOR_ATTACHMENT0), 0)
+                assertEquals(GLES30.GL_FRAMEBUFFER_COMPLETE, GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER))
+
+                fun pass(p: Int, fbo: Int, a: Int, b: Int = 0, c: Int = 0, d: Int = 0) {
+                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
+                    GLES30.glViewport(0, 0, w, h)
+                    GLES30.glUseProgram(p)
+                    GLES30.glActiveTexture(GLES30.GL_TEXTURE0); GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, a)
+                    if (b != 0) { GLES30.glActiveTexture(GLES30.GL_TEXTURE1); GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, b) }
+                    if (c != 0) { GLES30.glActiveTexture(GLES30.GL_TEXTURE2); GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, c) }
+                    if (d != 0) { GLES30.glActiveTexture(GLES30.GL_TEXTURE3); GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, d) }
+                    val locInv = GLES30.glGetUniformLocation(p, "uInvSize")
+                    if (locInv >= 0) GLES30.glUniform2f(locInv, 1f / w, 1f / h)
+                    val locSz = GLES30.glGetUniformLocation(p, "uInputSize")
+                    if (locSz >= 0) GLES30.glUniform2i(locSz, w, h)
+                    GLES30.glBindVertexArray(emptyVao)
+                    GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+                    GLES30.glBindVertexArray(0)
+                    GLES30.glFlush()
+                }
+
+                fun once() {
+                    pass(progs[0], fbos[0], inTex)
+                    pass(progs[1], fbos[1], texs[1], texs[2])
+                    pass(progs[2], fbos[2], texs[3], texs[4])
+                    pass(progs[3], fbos[1], texs[5], texs[6])
+                    pass(progs[4], fbos[2], texs[3], texs[4], texs[1], texs[2])
+                    pass(progs[5], fbos[3], texs[5], texs[6])
+                }
+
+                repeat(if (initBytes != null) 1 else 30) { once() }
+                GLES30.glFinish()
+                val t0 = SystemClock.elapsedRealtimeNanos()
+                repeat(iters) { once() }
+                GLES30.glFinish()
+                val ms = (SystemClock.elapsedRealtimeNanos() - t0) / (iters * 1_000_000f)
+                assertEquals("GL error in FragMRT FSRCNNX-8", GLES30.GL_NO_ERROR, GLES30.glGetError())
+
+                var readback: ByteBuffer? = null
+                if (initBytes != null) {
+                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbos[3])
+                    readback = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
+                    GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, readback)
+                    readback.rewind()
+                }
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+                GLES30.glDeleteFramebuffers(4, fbos, 0)
+                GLES30.glDeleteTextures(8, texs, 0)
+                return ms to readback
+            }
+
+            val (_, packedBuf) = runRawMrt(lrW, lrH, lrBuf, 1)
+            var mse = 0.0
+            var cnt = 0
+            for (y in 8 until gtH - 8) {
+                for (x in 8 until gtW - 8) {
+                    val bx = x shr 1
+                    val by = y shr 1
+                    val ch = (x and 1) * 2 + (y and 1)
+                    val pred = (packedBuf!!.get((by * lrW + bx) * 4 + ch).toInt() and 0xFF) / 255.0
+                    val diff = pred - gtLuma[y * gtW + x]
+                    mse += diff * diff
+                    cnt++
+                }
+            }
+            val psnr = if (mse > 1e-12) 10.0 * (ln(1.0 / (mse / cnt)) / ln(10.0)) else 99.0
+
+            val (ms720Dense, _) = runRawMrt(1280, 720, null, 20)
+            val (ms1080Dense, _) = runRawMrt(1920, 1080, null, 20)
+            Log.i(
+                TAG,
+                "SR VERIFY [FSRCNNX-8 FragMRT V2]: compile=${compileMs}ms | " +
+                    "720p->2.5K=${"%.2f".format(ms720Dense)}ms | 1080p->4K=${"%.2f".format(ms1080Dense)}ms | " +
+                    "PSNR=${"%.2f".format(psnr)}dB",
+            )
+            assertTrue("Expected PSNR >= 34.5 dB, got $psnr", psnr >= 34.5)
+            assertTrue("Expected 720p FragMRT CNN < 4.5ms, got ${ms720Dense}ms", ms720Dense < 4.5f)
+            assertTrue("Expected 1080p->4K FragMRT CNN < 7.0ms, got ${ms1080Dense}ms", ms1080Dense < 7.0f)
+
+            progs.forEach { GLES30.glDeleteProgram(it) }
+            GLES30.glDeleteVertexArrays(1, vaoArr, 0)
+
+            // 2. End-to-end production GpuNeuralSrPipeline verification:
+            //    - Poisoned-FBO tiled vs dense seam check (proves 0 stale pixels ever leak into COMPOSITE_4K!)
+            //    - Adaptive SSBO Tiled <-> Dense switcher check
+            //    - Non-2x (720p -> 4K), Exact-2x (1080p -> 4K), SBS/OU stereo, and Anime/Cinema benchmarks!
+            verifyEndToEndProductionPipeline(ctx)
         } finally {
             EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
             EGL14.eglDestroySurface(display, pbuf)
@@ -315,18 +307,164 @@ class Da3AndSrBenchmarkTest {
         }
     }
 
-    private fun dispatch(prog: Int, in0: Int, in1: Int, outImg: Int, outFmt: Int, w: Int, h: Int, gx: Int, gy: Int) {
-        GLES30.glUseProgram(prog)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, in0)
-        if (in1 != 0) {
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, in1)
+    private fun verifyEndToEndProductionPipeline(ctx: android.content.Context) {
+        val pipeline = GpuNeuralSrPipeline(ctx) {}
+        val texs = IntArray(6)
+        val fbos = IntArray(3)
+        GLES30.glGenTextures(texs.size, texs, 0)
+        GLES30.glGenFramebuffers(fbos.size, fbos, 0)
+        try {
+            val animeTex512 = texs[0]
+            val out512DenseTex = texs[1]
+            val out512TiledTex = texs[2]
+            val anime1080Tex = texs[3]
+            val busy1080Tex = texs[4]
+            val out4kTex = texs[5]
+
+            uploadSyntheticScene(animeTex512, 512, 512, busy = false)
+            allocTex(out512DenseTex, GLES30.GL_RGBA8, 1024, 1024, GLES30.GL_LINEAR)
+            allocTex(out512TiledTex, GLES30.GL_RGBA8, 1024, 1024, GLES30.GL_LINEAR)
+
+            uploadSyntheticScene(anime1080Tex, 1920, 1080, busy = false)
+            uploadSyntheticScene(busy1080Tex, 1920, 1080, busy = true)
+            allocTex(out4kTex, GLES30.GL_RGBA8, 3840, 2160, GLES30.GL_LINEAR)
+
+            fun bindFbo(fbo: Int, tex: Int) {
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
+                GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, tex, 0)
+                assertEquals(GLES30.GL_FRAMEBUFFER_COMPLETE, GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER))
+            }
+            bindFbo(fbos[0], out512DenseTex)
+            bindFbo(fbos[1], out512TiledTex)
+            bindFbo(fbos[2], out4kTex)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+
+            // 2a. Exact 2x seam test: poison all work FBOs to bright magenta (1,0,1,1) before tiled run!
+            assertTrue(pipeline.runFromRgba2DForTest(animeTex512, 512, 512, fbos[0], 1024, 1024, SmartSrProfile.ANIME, forceTiled = false))
+            assertTrue(pipeline.runFromRgba2DForTest(animeTex512, 512, 512, fbos[1], 1024, 1024, SmartSrProfile.ANIME, forceTiled = true, clearWorkFbos = true))
+            GLES30.glFinish()
+            assertEquals(GLES30.GL_NO_ERROR, GLES30.glGetError())
+
+            val denseImg = readFbo(fbos[0], 1024, 1024)
+            val tiledImg = readFbo(fbos[1], 1024, 1024)
+            var mse = 0.0
+            var maxChannelDiff = 0
+            for (i in 0 until 1024 * 1024 * 4) {
+                if ((i and 3) == 3) continue
+                val d = abs((denseImg.get(i).toInt() and 0xFF) - (tiledImg.get(i).toInt() and 0xFF))
+                if (d > maxChannelDiff) maxChannelDiff = d
+                val f = d / 255.0
+                mse += f * f
+            }
+            val seamPsnr = if (mse > 1e-12) 10.0 * (ln(1.0 / (mse / (1024 * 1024 * 3))) / ln(10.0)) else 99.0
+            Log.i(TAG, "E2E SEAM CHECK (poisoned FBOs, 512->1024 ANIME): PSNR_vs_Dense=${"%.2f".format(seamPsnr)}dB | maxDiff=$maxChannelDiff/255")
+            assertTrue("Expected tiled vs dense PSNR >= 45 dB, got $seamPsnr", seamPsnr >= 45.0)
+            // Any leaked magenta poison texel would produce diff >= 120/255!
+            assertTrue("Stale FBO leak detected! maxDiff=$maxChannelDiff/255", maxChannelDiff <= 32)
+
+            // 2b. Non-2x (720p -> 4K) & SBS/OU stereo smoke checks (zero GL errors)
+            assertTrue(pipeline.runFromRgba2DForTest(animeTex512, 512, 512, fbos[2], 3840, 2160, SmartSrProfile.CINEMA, stereoLayout = 1, forceTiled = true, clearWorkFbos = true))
+            assertTrue(pipeline.runFromRgba2DForTest(animeTex512, 512, 512, fbos[2], 3840, 2160, SmartSrProfile.ANIME, stereoLayout = 2, forceTiled = false))
+            GLES30.glFinish()
+            assertEquals(GLES30.GL_NO_ERROR, GLES30.glGetError())
+
+            // 2c. Adaptive Tiled <-> Dense SSBO switcher verification on 1080p -> 4K
+            // Start with anime (~21% active) -> stays tiled
+            repeat(3) {
+                assertTrue(pipeline.runFromRgba2DForTest(anime1080Tex, 1920, 1080, fbos[2], 3840, 2160, SmartSrProfile.ANIME))
+                GLES30.glFinish()
+            }
+            assertTrue("Expected adaptive SR to use TILED on anime scene (ratio=${pipeline.lastMeasuredActiveTileRatio})", pipeline.isUsingTiledPath)
+
+            // Switch to 100% busy frame -> auto-switches to DENSE
+            repeat(3) {
+                assertTrue(pipeline.runFromRgba2DForTest(busy1080Tex, 1920, 1080, fbos[2], 3840, 2160, SmartSrProfile.CINEMA))
+                GLES30.glFinish()
+            }
+            assertFalse("Expected adaptive SR to switch to DENSE on 100% busy scene (ratio=${pipeline.lastMeasuredActiveTileRatio})", pipeline.isUsingTiledPath)
+
+            // Switch back to anime -> probes T0 and auto-returns to TILED
+            repeat(8) {
+                assertTrue(pipeline.runFromRgba2DForTest(anime1080Tex, 1920, 1080, fbos[2], 3840, 2160, SmartSrProfile.ANIME))
+                GLES30.glFinish()
+            }
+            assertTrue("Expected adaptive SR to return to TILED on anime scene (ratio=${pipeline.lastMeasuredActiveTileRatio})", pipeline.isUsingTiledPath)
+
+            // 2d. Full End-to-End 1080p -> 4K & 720p -> 4K steady-state latency (PREP + T0 + 6-pass FragMRT + 4K COMPOSITE)
+            fun benchE2e(srcTex: Int, srcW: Int, srcH: Int, profile: SmartSrProfile, iters: Int = 25): Pair<Float, Boolean> {
+                // Warm up Adreno KGSL DVFS governor (~250ms) and settle the adaptive SSBO fence before timing.
+                repeat(35) { pipeline.runFromRgba2DForTest(srcTex, srcW, srcH, fbos[2], 3840, 2160, profile) }
+                GLES30.glFinish()
+                // One extra frame so pollActiveTileCounterNonBlocking() consumes the signaled fence before timed loop.
+                pipeline.runFromRgba2DForTest(srcTex, srcW, srcH, fbos[2], 3840, 2160, profile)
+                GLES30.glFinish()
+                val t0 = SystemClock.elapsedRealtimeNanos()
+                repeat(iters) { pipeline.runFromRgba2DForTest(srcTex, srcW, srcH, fbos[2], 3840, 2160, profile) }
+                GLES30.glFinish()
+                assertEquals(GLES30.GL_NO_ERROR, GLES30.glGetError())
+                val ms = (SystemClock.elapsedRealtimeNanos() - t0) / (iters * 1_000_000f)
+                return ms to pipeline.isUsingTiledPath
+            }
+            val (e2eBusyMs, busyTiled) = benchE2e(busy1080Tex, 1920, 1080, SmartSrProfile.CINEMA)
+            val (e2eAnimeMs, animeTiled) = benchE2e(anime1080Tex, 1920, 1080, SmartSrProfile.ANIME)
+            Log.i(
+                TAG,
+                "E2E 1080p->4K TOTAL (PREP+T0+CNN+COMPOSITE): animeTiled=${"%.2f".format(e2eAnimeMs)}ms (tiled=$animeTiled) | " +
+                    "busy100%Dense=${"%.2f".format(e2eBusyMs)}ms (tiled=$busyTiled)",
+            )
+            assertTrue("Expected anime E2E to use tiled path", animeTiled)
+            assertFalse("Expected 100% busy E2E to use dense path", busyTiled)
+            assertTrue("Expected E2E 1080p->4K anime tiled < 4.5ms, got ${e2eAnimeMs}ms", e2eAnimeMs < 4.5f)
+            assertTrue("Expected E2E 1080p->4K 100% busy dense < 7.5ms, got ${e2eBusyMs}ms", e2eBusyMs < 7.5f)
+        } finally {
+            pipeline.release()
+            GLES30.glDeleteFramebuffers(fbos.size, fbos, 0)
+            GLES30.glDeleteTextures(texs.size, texs, 0)
         }
-        GLES31.glBindImageTexture(0, outImg, 0, false, 0, GLES31.GL_WRITE_ONLY, outFmt)
-        GLES30.glUniform2i(GLES30.glGetUniformLocation(prog, "uInputSize"), w, h)
-        GLES31.glDispatchCompute(gx, gy, 1)
-        GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT)
+    }
+
+    private fun uploadSyntheticScene(tex: Int, w: Int, h: Int, busy: Boolean) {
+        val buf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
+        for (y in 0 until h) {
+            val fy = y.toFloat() / h
+            for (x in 0 until w) {
+                val fx = x.toFloat() / w
+                val l = if (busy) {
+                    (0.5f + 0.35f * sin(x * 0.6f) * cos(y * 0.5f) + 0.1f * ((x xor y) and 1)).coerceIn(0f, 1f)
+                } else {
+                    when {
+                        fy < 0.12f || fy > 0.88f -> 0.0f
+                        fy < 0.45f -> {
+                            val sky = 0.55f + 0.22f * ((fy - 0.12f) / 0.33f) + 0.04f * fx
+                            if (fx > 0.65f && abs((fx - 0.65f) * 1.2f - (fy - 0.20f)) < 0.0025f) 0.08f else sky
+                        }
+                        else -> {
+                            val d = hypot(fx - 0.5f, fy - 0.66f)
+                            when {
+                                abs(d - 0.15f) < 0.003f -> 0.05f
+                                d < 0.15f -> (0.76f + 0.08f * sin(x * 0.4f) * cos(y * 0.35f)).coerceIn(0f, 1f)
+                                else -> 0.18f + 0.03f * (fy - 0.45f)
+                            }
+                        }
+                    }
+                }
+                val b = (l * 255f + 0.5f).toInt().coerceIn(0, 255).toByte()
+                buf.put(b).put(b).put(b).put(255.toByte())
+            }
+        }
+        buf.rewind()
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex)
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
+        setTexParams(GLES30.GL_LINEAR)
+    }
+
+    private fun readFbo(fbo: Int, w: Int, h: Int): ByteBuffer {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
+        val buf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
+        GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        buf.rewind()
+        return buf
     }
 
     private fun allocTex(id: Int, fmt: Int, w: Int, h: Int, filter: Int) {
@@ -342,23 +480,50 @@ class Da3AndSrBenchmarkTest {
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
     }
 
-    private fun compileCompute(src: String, label: String): Int {
-        val cs = GLES30.glCreateShader(GLES31.GL_COMPUTE_SHADER)
-        GLES30.glShaderSource(cs, src)
-        GLES30.glCompileShader(cs)
+    private fun compileRender(vsSrc: String, fsSrc: String, passIndex: Int): Int {
+        val vs = GLES30.glCreateShader(GLES30.GL_VERTEX_SHADER)
+        GLES30.glShaderSource(vs, vsSrc)
+        GLES30.glCompileShader(vs)
         val st = IntArray(1)
-        GLES30.glGetShaderiv(cs, GLES30.GL_COMPILE_STATUS, st, 0)
-        check(st[0] != 0) { "Compile $label failed: ${GLES30.glGetShaderInfoLog(cs)}" }
+        GLES30.glGetShaderiv(vs, GLES30.GL_COMPILE_STATUS, st, 0)
+        check(st[0] != 0) { "VS $passIndex failed: ${GLES30.glGetShaderInfoLog(vs)}" }
+        val fs = GLES30.glCreateShader(GLES30.GL_FRAGMENT_SHADER)
+        GLES30.glShaderSource(fs, fsSrc)
+        GLES30.glCompileShader(fs)
+        GLES30.glGetShaderiv(fs, GLES30.GL_COMPILE_STATUS, st, 0)
+        check(st[0] != 0) { "FS $passIndex failed: ${GLES30.glGetShaderInfoLog(fs)}" }
         val prog = GLES30.glCreateProgram()
-        GLES30.glAttachShader(prog, cs)
+        GLES30.glAttachShader(prog, vs)
+        GLES30.glAttachShader(prog, fs)
         GLES30.glLinkProgram(prog)
         GLES30.glGetProgramiv(prog, GLES30.GL_LINK_STATUS, st, 0)
-        GLES30.glDeleteShader(cs)
-        check(st[0] != 0) { "Link $label failed: ${GLES30.glGetProgramInfoLog(prog)}" }
+        GLES30.glDeleteShader(vs)
+        GLES30.glDeleteShader(fs)
+        check(st[0] != 0) { "Link $passIndex failed: ${GLES30.glGetProgramInfoLog(prog)}" }
+        GLES30.glUseProgram(prog)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(prog, "uIn0"), 0)
+        if (passIndex > 0) GLES30.glUniform1i(GLES30.glGetUniformLocation(prog, "uIn1"), 1)
+        if (passIndex == 4) {
+            GLES30.glUniform1i(GLES30.glGetUniformLocation(prog, "uSkip0"), 2)
+            GLES30.glUniform1i(GLES30.glGetUniformLocation(prog, "uSkip1"), 3)
+        }
         return prog
     }
 
     companion object {
         private const val TAG = "Da3SrBench"
+
+        private const val FULLSCREEN_TRI_VS = """#version 300 es
+void main() {
+    vec2 p = vec2((gl_VertexID & 1) * 4 - 1, (gl_VertexID & 2) * 2 - 1);
+    gl_Position = vec4(p, 0.0, 1.0);
+}
+"""
+        private const val FULLSCREEN_TRI_VS_310 = """#version 310 es
+void main() {
+    vec2 p = vec2((gl_VertexID & 1) * 4 - 1, (gl_VertexID & 2) * 2 - 1);
+    gl_Position = vec4(p, 0.0, 1.0);
+}
+"""
     }
 }

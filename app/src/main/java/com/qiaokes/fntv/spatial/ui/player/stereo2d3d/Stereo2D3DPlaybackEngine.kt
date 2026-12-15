@@ -165,6 +165,7 @@ internal interface Stereo2D3DPlaybackListener {
     ) {}
     fun onAmbientLight(sample: AmbientLightSample)
     fun onSmartSrProfile(profile: SmartSrProfile)
+    fun onAudioTracksDiscovered(tracks: List<AudioTrack>, selectedIndex: Int) {}
 }
 
 @OptIn(UnstableApi::class)
@@ -203,6 +204,29 @@ internal fun matchAudioTrack(formats: List<Format?>, index: Int, track: AudioTra
             .thenBy { it == index },
     )
 }
+
+internal fun formatAudioCodecLabel(sampleMimeType: String?, codecs: String? = null): String {
+    val mime = sampleMimeType.orEmpty().lowercase()
+    return when {
+        mime.contains("eac3-joc") -> "EAC3 Atmos"
+        mime.contains("eac3") -> "EAC3"
+        mime.contains("ac3") || mime.contains("ac-3") -> "AC3"
+        mime.contains("ac4") -> "AC4"
+        mime.contains("true-hd") || mime.contains("truehd") -> "TrueHD"
+        mime.contains("dts.hd") || mime.contains("dts-hd") -> "DTS-HD"
+        mime.contains("dts") -> "DTS"
+        mime.contains("mp4a") || mime.contains("aac") -> "AAC"
+        mime.contains("opus") -> "Opus"
+        mime.contains("flac") -> "FLAC"
+        mime.contains("vorbis") -> "Vorbis"
+        mime.contains("mpeg") -> "MP3"
+        mime.startsWith("audio/") -> mime.removePrefix("audio/").removePrefix("vnd.").uppercase()
+        !codecs.isNullOrBlank() -> codecs.substringBefore('.').uppercase()
+        else -> ""
+    }
+}
+
+internal const val LOCAL_AUDIO_GUID_PREFIX = "local-audio-"
 
 /**
  * Unified 4K Cinema playback engine backed by Media3 ExoPlayer (Qualcomm SM8850P
@@ -501,6 +525,7 @@ internal class Stereo2D3DPlaybackEngine(
             override fun onTracksChanged(tracks: Tracks) {
                 if (released.get()) return
                 applyPendingAudioTrack(player, tracks)
+                notifyDiscoveredAudioTracks(tracks)
                 applyEmbeddedSubtitleSelection(player, tracks, embeddedSubtitleRequest)
             }
 
@@ -799,6 +824,40 @@ internal class Stereo2D3DPlaybackEngine(
             .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, listOf(i)))
             .build()
         Log.i(TAG, "Selected audio track idx=$chosen channels=${group.getTrackFormat(i).channelCount}")
+    }
+
+    private fun notifyDiscoveredAudioTracks(tracks: Tracks) {
+        var flatIndex = 0
+        var selectedPosition = -1
+        val discovered = buildList {
+            for (group in tracks.groups) {
+                if (group.type != C.TRACK_TYPE_AUDIO) continue
+                for (i in 0 until group.length) {
+                    val idx = flatIndex++
+                    if (!group.isTrackSupported(i)) continue
+                    val fmt = group.getTrackFormat(i)
+                    val lang = fmt.language?.takeUnless { it.isBlank() || it.equals("und", ignoreCase = true) }.orEmpty()
+                    val title = fmt.label?.takeIf { it.isNotBlank() }
+                        ?: lang.takeIf { it.isNotBlank() }
+                        ?: "音轨 ${size + 1}"
+                    val selected = group.isTrackSelected(i)
+                    if (selected && selectedPosition < 0) selectedPosition = size
+                    add(
+                        AudioTrack(
+                            guid = "$LOCAL_AUDIO_GUID_PREFIX$idx",
+                            title = title,
+                            language = lang,
+                            codecName = formatAudioCodecLabel(fmt.sampleMimeType, fmt.codecs),
+                            channels = fmt.channelCount.takeIf { it > 0 } ?: 0,
+                            isDefault = selected,
+                        ),
+                    )
+                }
+            }
+        }
+        if (discovered.isNotEmpty()) {
+            listener.onAudioTracksDiscovered(discovered, selectedPosition.coerceAtLeast(0))
+        }
     }
 
     private fun applyEmbeddedSubtitleSelection(

@@ -268,6 +268,7 @@ data class AudioTrack(
     val codecName: String = "",
     val channels: Int = 0,
     val isDefault: Boolean = false,
+    val mediaGuid: String = "",
 )
 
 data class VideoTrack(

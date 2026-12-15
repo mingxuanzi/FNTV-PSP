@@ -244,6 +244,7 @@ class PlayerController(
     private var prepareJob: Job? = null
     private var lastReportedSec = 0
     private var lastReportAt = 0L
+    private var lastEnabledSubtitleGuid: String? = null
     private var proxyUrl: String? = null
     private var generation = 0
     private var pendingSubtitleQuery: String? = null
@@ -368,6 +369,9 @@ class PlayerController(
         preferredQuality: PlaybackQualityOption? = null,
     ) {
         pendingSubtitleQuery = autoSubtitleQuery
+        if (lastRequestedItemGuid != itemGuid) {
+            lastEnabledSubtitleGuid = null
+        }
         lastRequestedItemGuid = itemGuid
         lastRequestedSourceIndex = sourceIndex
         selectedQuality = preferredQuality?.takeUnless { it.isOriginal }
@@ -404,6 +408,8 @@ class PlayerController(
             subtitleTracks = emptyList(),
             selectedSubtitleGuid = subtitleGuid,
             subtitlesDisabled = !autoSubtitle && subtitleGuid.isNullOrBlank(),
+            audioTracks = emptyList(),
+            selectedAudioGuid = audioGuid.orEmpty(),
             panel = PlayerPanel.CONTROLS,
             locked = false,
             endedWithNext = false,
@@ -1090,16 +1096,33 @@ class PlayerController(
         )
     }
 
-    fun selectSubtitle(track: SubtitleTrack?) {
+    fun setSubtitlesEnabled(enabled: Boolean) {
+        val state = _state.value
+        if (!enabled) {
+            state.selectedSubtitleGuid?.takeIf { it.isNotBlank() }?.let { lastEnabledSubtitleGuid = it }
+            selectSubtitle(null, closePanel = false)
+            return
+        }
+        val tracks = state.subtitleTracks
+        if (tracks.isEmpty()) return
+        val restored = lastEnabledSubtitleGuid
+            ?.let { guid -> tracks.firstOrNull { it.guid == guid } }
+            ?: tracks.firstOrNull { !it.isBitmap }
+            ?: tracks.first()
+        selectSubtitle(restored, closePanel = false)
+    }
+
+    fun selectSubtitle(track: SubtitleTrack?, closePanel: Boolean = true) {
         val plan = _state.value.plan ?: return
         val onDirectCinemaEngine = stereoEngine != null && !plan.isTranscoding
 
         if (track == null) {
+            _state.value.selectedSubtitleGuid?.takeIf { it.isNotBlank() }?.let { lastEnabledSubtitleGuid = it }
             _state.value = _state.value.copy(
                 selectedSubtitleGuid = null,
                 subtitlesDisabled = true,
                 subtitleText = "",
-                panel = PlayerPanel.CONTROLS,
+                panel = if (closePanel) PlayerPanel.CONTROLS else _state.value.panel,
             )
             if (onDirectCinemaEngine) {
                 clearSubtitlesInPlace()
@@ -1111,11 +1134,13 @@ class PlayerController(
                     preferredFormat = _state.value.format,
                     autoSubtitle = false,
                     audioGuid = _state.value.selectedAudioGuid,
+                    preferredQuality = selectedQuality,
                 )
             }
             return
         }
 
+        lastEnabledSubtitleGuid = track.guid
         Log.i(
             TAG,
             "subtitle select ${track.title} guid=${track.guid.take(8)} " +
@@ -1127,7 +1152,7 @@ class PlayerController(
             subtitlesDisabled = false,
             subtitleText = "",
             subtitleBitmap = null,
-            panel = PlayerPanel.CONTROLS,
+            panel = if (closePanel) PlayerPanel.CONTROLS else _state.value.panel,
         )
 
         // Direct Play: Media3 exposes both text and PGS bitmap tracks. Switch
@@ -1147,13 +1172,19 @@ class PlayerController(
             subtitleGuid = track.guid,
             autoSubtitle = false,
             audioGuid = _state.value.selectedAudioGuid,
+            preferredQuality = selectedQuality,
         )
     }
 
     fun selectAudio(track: com.qiaokes.fntv.spatial.domain.model.AudioTrack) {
         val plan = _state.value.plan ?: return
         if (_state.value.selectedAudioGuid == track.guid) return
-        val index = plan.audioTracks.indexOfFirst { it.guid == track.guid }
+        val stateTracks = _state.value.audioTracks.ifEmpty { plan.audioTracks }
+        val localFlatIndex = track.guid
+            .takeIf { it.startsWith(com.qiaokes.fntv.spatial.ui.player.stereo2d3d.LOCAL_AUDIO_GUID_PREFIX) }
+            ?.removePrefix(com.qiaokes.fntv.spatial.ui.player.stereo2d3d.LOCAL_AUDIO_GUID_PREFIX)
+            ?.toIntOrNull()
+        val index = localFlatIndex ?: stateTracks.indexOfFirst { it.guid == track.guid }
         _state.value = _state.value.copy(
             selectedAudioGuid = track.guid,
             panel = PlayerPanel.CONTROLS,
@@ -1178,6 +1209,7 @@ class PlayerController(
             autoSubtitle = !_state.value.subtitlesDisabled,
             audioGuid = track.guid,
             forceCompatibleTranscode = plan.isTranscoding,
+            preferredQuality = selectedQuality,
         )
     }
 
@@ -1474,6 +1506,29 @@ class PlayerController(
                         if (currentGeneration != generation) return@launch
                         if (_state.value.smartSrProfile != profile) {
                             _state.value = _state.value.copy(smartSrProfile = profile)
+                        }
+                    }
+                }
+
+                override fun onAudioTracksDiscovered(
+                    tracks: List<com.qiaokes.fntv.spatial.domain.model.AudioTrack>,
+                    selectedIndex: Int,
+                ) {
+                    scope.launch {
+                        if (currentGeneration != generation) return@launch
+                        val currentPlan = _state.value.plan ?: return@launch
+                        if (currentPlan.isTranscoding) return@launch
+                        // For unprobed STRM/cloud direct links where fnOS API returned 0 (or fewer)
+                        // audio tracks, populate live Media3 tracks so the user can switch dubs in-place.
+                        if (_state.value.audioTracks.size < tracks.size) {
+                            val activeGuid = tracks.getOrNull(selectedIndex)?.guid
+                                ?: tracks.firstOrNull()?.guid.orEmpty()
+                            _state.value = _state.value.copy(
+                                plan = currentPlan.copy(audioTracks = tracks),
+                                audioTracks = tracks,
+                                selectedAudioGuid = activeGuid,
+                            )
+                            Log.i(TAG, "Adopted ${tracks.size} Media3 audio tracks (active=$activeGuid)")
                         }
                     }
                 }

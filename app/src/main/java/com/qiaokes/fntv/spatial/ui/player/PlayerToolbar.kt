@@ -201,7 +201,7 @@ internal fun PlayerToolbar(
     val playEnabled = plan != null &&
         state.phase != PlayerPhase.LOADING &&
         state.phase != PlayerPhase.ERROR
-    val compactDock = dockWidth < 1160.dp
+    val compactDock = dockWidth < 1200.dp
     val hasEpisodes = plan?.episodes?.isNotEmpty() == true
     val hasPrevEpisode = plan != null && plan.currentIndex > 0
     val hasNextEpisode = plan != null && plan.currentIndex + 1 < plan.episodes.size
@@ -387,12 +387,12 @@ internal fun PlayerToolbar(
                     }
                     ToolbarPopupAction(
                         symbol = Glyphs.Subtitles,
-                        label = "字幕",
+                        label = "字幕/音轨",
                         compact = compactDock,
                         popupWidth = 540.dp,
                         onOpenChanged = onPopupOpenChanged,
                     ) { close ->
-                        PopupTitle("字幕")
+                        PopupTitle("音轨与字幕")
                         SubtitleSection(controller, close)
                     }
                     if (hasEpisodes) {
@@ -1903,14 +1903,68 @@ private fun SubtitleSection(
     close: () -> Unit,
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FormatChip(
-            label = "关闭字幕",
-            selected = state.selectedSubtitleGuid == null,
+    val subtitlesEnabled = !state.subtitlesDisabled && !state.selectedSubtitleGuid.isNullOrBlank()
+
+    Text(
+        "音轨",
+        color = AppColors.textPrimary,
+        fontSize = 15.sp,
+        fontWeight = FontWeight.SemiBold,
+    )
+    if (state.audioTracks.isEmpty()) {
+        Text(
+            "当前媒体未检测到可选音轨。",
+            color = AppColors.textSecondary,
+            fontSize = 14.sp,
+            lineHeight = 20.sp,
+        )
+    } else {
+        Text(
+            if (state.audioTracks.size > 1) {
+                "切换配音或音轨语言（转码播放会自动重新起播并保留进度）。"
+            } else {
+                "当前媒体仅有 1 条音轨。"
+            },
+            color = AppColors.textTertiary,
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            controller.selectSubtitle(null)
-            close()
+            state.audioTracks.forEach { track ->
+                FormatChip(
+                    label = formatAudioTrackLabel(track),
+                    selected = state.selectedAudioGuid == track.guid || state.audioTracks.size == 1,
+                ) {
+                    if (state.audioTracks.size > 1) {
+                        controller.selectAudio(track)
+                        close()
+                    }
+                }
+            }
         }
+    }
+
+    Spacer(Modifier.height(6.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            "字幕",
+            color = AppColors.textPrimary,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Switch(
+            checked = subtitlesEnabled,
+            enabled = state.subtitleTracks.isNotEmpty(),
+            onCheckedChange = { controller.setSubtitlesEnabled(it) },
+            modifier = Modifier.semantics { contentDescription = "字幕开关" },
+        )
     }
     if (state.subtitleTracks.isEmpty()) {
         Text(
@@ -1938,7 +1992,7 @@ private fun SubtitleSection(
                 ).joinToString(" · ")
                 FormatChip(
                     label = label.ifBlank { "字幕" },
-                    selected = state.selectedSubtitleGuid == track.guid,
+                    selected = subtitlesEnabled && state.selectedSubtitleGuid == track.guid,
                 ) {
                     controller.selectSubtitle(track)
                     close()
@@ -1970,42 +2024,16 @@ private fun SubtitleSection(
         fontSize = 12.sp,
         lineHeight = 17.sp,
     )
+}
 
-    if (state.audioTracks.size > 1) {
-        Spacer(Modifier.height(10.dp))
-        Text(
-            "音轨",
-            color = AppColors.textPrimary,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
-        Text(
-            "切换配音或音轨语言（转码播放会自动重新起播并保留进度）。",
-            color = AppColors.textTertiary,
-            fontSize = 13.sp,
-            lineHeight = 18.sp,
-        )
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            state.audioTracks.forEach { track ->
-                val label = listOfNotNull(
-                    track.title.takeIf { it.isNotBlank() },
-                    track.codecName.uppercase().takeIf { it.isNotBlank() },
-                    track.channels.takeIf { it > 0 }?.let { "${it}ch" },
-                    if (track.isDefault) "默认" else null,
-                ).joinToString(" · ")
-                FormatChip(
-                    label = label.ifBlank { "音轨" },
-                    selected = state.selectedAudioGuid == track.guid,
-                ) {
-                    controller.selectAudio(track)
-                    close()
-                }
-            }
-        }
-    }
+internal fun formatAudioTrackLabel(track: com.qiaokes.fntv.spatial.domain.model.AudioTrack): String {
+    val label = listOfNotNull(
+        track.title.takeIf { it.isNotBlank() },
+        track.codecName.uppercase().takeIf { it.isNotBlank() },
+        track.channels.takeIf { it > 0 }?.let { "${it}ch" },
+        if (track.isDefault) "默认" else null,
+    ).joinToString(" · ")
+    return label.ifBlank { "音轨" }
 }
 
 @OptIn(ExperimentalLayoutApi::class)

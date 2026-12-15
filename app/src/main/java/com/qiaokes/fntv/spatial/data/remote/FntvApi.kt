@@ -1111,6 +1111,7 @@ private fun parseAudioStreams(array: JSONArray?): List<AudioTrack> {
                     codecName = json.str("codec_name"),
                     channels = json.int("channels"),
                     isDefault = json.int("is_default") == 1 || json.bool("is_default"),
+                    mediaGuid = json.str("media_guid"),
                 ),
             )
         }

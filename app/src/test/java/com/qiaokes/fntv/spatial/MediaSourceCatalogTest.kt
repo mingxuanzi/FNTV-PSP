@@ -1,12 +1,16 @@
 package com.qiaokes.fntv.spatial
 
 import com.qiaokes.fntv.spatial.data.repository.MediaSourceCatalog
+import com.qiaokes.fntv.spatial.data.repository.resolveAudioTracksForVersion
+import com.qiaokes.fntv.spatial.domain.model.AudioTrack
 import com.qiaokes.fntv.spatial.domain.model.DirectLink
 import com.qiaokes.fntv.spatial.domain.model.PlaybackQualityOption
 import com.qiaokes.fntv.spatial.domain.model.StreamFileInfo
 import com.qiaokes.fntv.spatial.domain.model.StreamInfo
 import com.qiaokes.fntv.spatial.domain.model.StreamQuality
 import com.qiaokes.fntv.spatial.domain.model.VideoTrack
+import com.qiaokes.fntv.spatial.ui.player.formatAudioTrackLabel
+import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.formatAudioCodecLabel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -111,5 +115,40 @@ class MediaSourceCatalogTest {
         assertEquals(1, options.size)
         assertEquals(PlaybackQualityOption.ORIGINAL_ID, options[0].id)
         assertEquals("原画", options[0].label)
+    }
+
+    @Test
+    fun resolveAudioTracksPrefersSelectedVersionAndFallsBackCleanly() {
+        val v1Tracks = listOf(
+            AudioTrack(guid = "a1", title = "国语", mediaGuid = "m1"),
+        )
+        val v2Tracks = listOf(
+            AudioTrack(guid = "a2", title = "日语原声", codecName = "eac3", channels = 6, mediaGuid = "m2"),
+            AudioTrack(guid = "a3", title = "国语配音", codecName = "aac", channels = 2, mediaGuid = "m2"),
+        )
+        // Multi-version stream/list has tracks from both m1 and m2 -> filters to selected m2.
+        val resolved = resolveAudioTracksForVersion(
+            streamListAudio = v1Tracks + v2Tracks,
+            streamInfoAudio = emptyList(),
+            selectedMediaGuid = "m2",
+        )
+        assertEquals(listOf("a2", "a3"), resolved.map { it.guid })
+
+        // Unprobed STRM where stream/list is empty but /stream returned tracks -> uses streamInfo.
+        val fromStreamInfo = resolveAudioTracksForVersion(
+            streamListAudio = emptyList(),
+            streamInfoAudio = v2Tracks,
+            selectedMediaGuid = "m2",
+        )
+        assertEquals(listOf("a2", "a3"), fromStreamInfo.map { it.guid })
+
+        // Codec & UI label formatting.
+        assertEquals("EAC3 Atmos", formatAudioCodecLabel("audio/eac3-joc"))
+        assertEquals("AAC", formatAudioCodecLabel("audio/mp4a-latm"))
+        assertEquals("DTS", formatAudioCodecLabel("audio/vnd.dts"))
+        assertEquals(
+            "日语原声 · EAC3 · 6ch",
+            formatAudioTrackLabel(v2Tracks[0]),
+        )
     }
 }
