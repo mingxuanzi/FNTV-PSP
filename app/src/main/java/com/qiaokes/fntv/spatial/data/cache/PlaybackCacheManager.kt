@@ -96,9 +96,15 @@ class PlaybackCacheManager internal constructor(
         rootDir = rootDir,
     )
 
+    @Volatile
+    private var enabledValue: Boolean = readEnabled()
+
+    @Volatile
+    private var capacityGbValue: Int = readCapacityGb().coerceIn(MIN_CAPACITY_GB, MAX_CAPACITY_GB)
+
     internal val disk: PlaybackDiskCache = PlaybackDiskCache(
         rootDir = rootDir,
-        maxBytes = readCapacityGb().toLong() * GIB,
+        maxBytes = capacityGbValue.toLong() * GIB,
         blockSize = blockSize,
     )
 
@@ -113,10 +119,10 @@ class PlaybackCacheManager internal constructor(
     val stats: StateFlow<PlaybackCacheStats> = _stats.asStateFlow()
 
     val enabled: Boolean
-        get() = readEnabled()
+        get() = enabledValue
 
     val capacityGb: Int
-        get() = readCapacityGb()
+        get() = capacityGbValue
 
     init {
         disk.onChanged = { publishStats() }
@@ -124,8 +130,8 @@ class PlaybackCacheManager internal constructor(
     }
 
     fun setEnabled(enabled: Boolean) {
-        val previous = readEnabled()
-        if (previous == enabled) return
+        if (enabledValue == enabled) return
+        enabledValue = enabled
         writeEnabled(enabled)
         if (!enabled) {
             clearGeneration++
@@ -136,6 +142,7 @@ class PlaybackCacheManager internal constructor(
 
     fun setCapacityGb(gb: Int) {
         val bounded = gb.coerceIn(MIN_CAPACITY_GB, MAX_CAPACITY_GB)
+        capacityGbValue = bounded
         writeCapacityGb(bounded)
         disk.setMaxBytes(bounded.toLong() * GIB)
         publishStats()
@@ -521,7 +528,10 @@ internal class PlaybackCacheSession(
                 val available = min(fileLength - offsetInBlock, endInclusive - position + 1L)
                 if (available <= 0L) return false
                 FileInputStream(file).use { input ->
-                    skipFully(input, offsetInBlock)
+                    if (offsetInBlock > 0L) {
+                        if (offsetInBlock >= input.channel.size()) return false
+                        input.channel.position(offsetInBlock)
+                    }
                     var remaining = available
                     while (remaining > 0L) {
                         val read = input.read(buffer, 0, min(remaining, buffer.size.toLong()).toInt())
@@ -568,25 +578,10 @@ internal class PlaybackCacheSession(
 
     private fun progressiveMetaKey(): String = "$progressiveKey|meta"
 
-    private fun skipFully(input: FileInputStream, bytesToSkip: Long) {
-        var remaining = bytesToSkip
-        val scratch = ByteArray(16 * 1024)
-        while (remaining > 0L) {
-            val skipped = input.skip(remaining)
-            if (skipped > 0L) {
-                remaining -= skipped
-                continue
-            }
-            val read = input.read(scratch, 0, min(remaining, scratch.size.toLong()).toInt())
-            if (read <= 0) throw IOException("Unexpected EOF while seeking cache block")
-            remaining -= read
-        }
-    }
-
     fun onPlayhead(positionBytes: Long) {
-        if (closed || !manager.enabled) return
         val block = positionBytes.coerceAtLeast(0L) / blockSize.toLong()
         if (block == lastNotifiedBlock) return
+        if (closed || !manager.enabled) return
         lastNotifiedBlock = block
         playheadBlock = block
         if (prefetchThroughputOk()) ensurePrefetch()
@@ -885,9 +880,13 @@ internal class InFlightBlock(
     val activeReaders = AtomicInteger(0)
     private val buffer = ByteArray(expectedLength)
     private val monitor = Object()
+
+    @Volatile
     private var downloaded = 0
     private var finished = false
     private var reachedEof = false
+
+    @Volatile
     private var failure: Throwable? = null
 
     @Volatile
@@ -963,6 +962,14 @@ internal class InFlightBlock(
     fun readAt(offsetInBlock: Int, target: ByteArray, targetOffset: Int, maxLength: Int): Int {
         if (maxLength <= 0) return 0
         if (offsetInBlock < 0 || offsetInBlock >= expectedLength) return BLOCK_BOUNDARY_REACHED
+        if (!cancelled && failure == null) {
+            val availableFast = downloaded - offsetInBlock
+            if (availableFast > 0) {
+                val count = min(maxLength, availableFast)
+                System.arraycopy(buffer, offsetInBlock, target, targetOffset, count)
+                return count
+            }
+        }
         activeReaders.incrementAndGet()
         try {
             synchronized(monitor) {

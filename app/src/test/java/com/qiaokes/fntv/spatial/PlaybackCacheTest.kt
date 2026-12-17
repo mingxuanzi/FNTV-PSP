@@ -20,6 +20,7 @@ import com.qiaokes.fntv.spatial.data.remote.StreamTarget
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.FastStartMatroskaExtractor
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -332,5 +333,157 @@ class PlaybackCacheTest {
         assertEquals(52L + 2_000_000L, chunkIndex.offsets[1])
         assertEquals(5_000_000L, chunkIndex.getSeekPoints(6_000_000L).first.timeUs)
         assertEquals(52L + 2_000_000L, chunkIndex.getSeekPoints(6_000_000L).first.position)
+    }
+
+    @Test
+    fun hotReadsDoNotRequeryPersistedEnabledFlagAndBufferDiskBlocks() {
+        val content = ByteArray(10_000) { ((it * 31 + 7) and 0xFF).toByte() }
+        val upstreamFactory = DataSource.Factory {
+            object : BaseDataSource(/* isNetwork = */ false) {
+                private var pos = 0
+                private var end = 0
+
+                override fun open(dataSpec: DataSpec): Long {
+                    pos = dataSpec.position.toInt()
+                    val len = if (dataSpec.length == C.LENGTH_UNSET.toLong()) {
+                        content.size - pos
+                    } else {
+                        min(dataSpec.length.toInt(), content.size - pos)
+                    }
+                    end = pos + len.coerceAtLeast(0)
+                    return len.toLong()
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    if (pos >= end) return C.RESULT_END_OF_INPUT
+                    val take = min(length, end - pos)
+                    System.arraycopy(content, pos, buffer, offset, take)
+                    pos += take
+                    return take
+                }
+
+                override fun getUri(): Uri? = null
+                override fun close() = Unit
+            }
+        }
+        var cacheEnabled = true
+        var capGb = 5
+        val readEnabledCalls = AtomicInteger(0)
+        val readCapacityCalls = AtomicInteger(0)
+        val manager = PlaybackCacheManager(
+            readEnabled = {
+                readEnabledCalls.incrementAndGet()
+                cacheEnabled
+            },
+            writeEnabled = { cacheEnabled = it },
+            readCapacityGb = {
+                readCapacityCalls.incrementAndGet()
+                capGb
+            },
+            writeCapacityGb = { capGb = it },
+            rootDir = File(folder.root, "hot_read_cache"),
+            blockSize = 4096,
+        )
+        val target = StreamTarget(
+            url = "http://192.168.0.40:5666/v/api/v1/media/range/hot",
+            headers = emptyMap(),
+            isCloudDirect = false,
+            cloudType = 0,
+            fileName = "episode.mkv",
+        )
+        val session = manager.createSession("ep_hot", target, null, upstreamFactory)
+        session.blockSpecBuilder = { _, _, pos, len -> testDataSpec(pos, len) }
+        try {
+            session.noteProgressiveTotalLength(content.size.toLong())
+            val ds = PlaybackCacheDataSource(upstreamFactory, session)
+
+            // 1. Read entire stream 1 byte at a time (simulates MatroskaExtractor VarintReader on Cues).
+            val firstPass = ByteArray(content.size)
+            assertEquals(content.size.toLong(), ds.open(testDataSpec(0L, C.LENGTH_UNSET.toLong())))
+            val single = ByteArray(1)
+            for (i in content.indices) {
+                assertEquals(1, ds.read(single, 0, 1))
+                firstPass[i] = single[0]
+            }
+            assertEquals(C.RESULT_END_OF_INPUT, ds.read(single, 0, 1))
+            ds.close()
+            assertArrayEquals(content, firstPass)
+
+            // Wait briefly for async disk commit of block 0.
+            val deadline = System.currentTimeMillis() + 1_500L
+            while (!session.hasBlock(0L) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10L)
+            }
+            assertTrue("Block 0 should be committed to disk", session.hasBlock(0L))
+
+            // 2. Re-open mid-block from disk cache (BufferedInputStream + FileChannel.position path).
+            val offset = 513
+            val sliceLen = 3_000
+            val diskPass = ByteArray(sliceLen)
+            assertEquals(sliceLen.toLong(), ds.open(testDataSpec(offset.toLong(), sliceLen.toLong())))
+            for (i in 0 until sliceLen) {
+                assertEquals(1, ds.read(single, 0, 1))
+                diskPass[i] = single[0]
+            }
+            assertEquals(C.RESULT_END_OF_INPUT, ds.read(single, 0, 1))
+            ds.close()
+            assertArrayEquals(content.copyOfRange(offset, offset + sliceLen), diskPass)
+
+            // Persisted settings must only be read once on initialization, never inside read() loops.
+            assertEquals(1, readEnabledCalls.get())
+            assertEquals(1, readCapacityCalls.get())
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun setEnabledFalseDisablesSessionsEvenWhenBackingStoreAlreadyUpdated() {
+        var cacheEnabled = true
+        var capGb = 5
+        val manager = PlaybackCacheManager(
+            readEnabled = { cacheEnabled },
+            writeEnabled = { cacheEnabled = it },
+            readCapacityGb = { capGb },
+            writeCapacityGb = { capGb = it },
+            rootDir = File(folder.root, "toggle_cache"),
+            blockSize = 1024,
+        )
+        val dummyFactory = DataSource.Factory {
+            object : BaseDataSource(false) {
+                override fun open(dataSpec: DataSpec): Long = 0L
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int = C.RESULT_END_OF_INPUT
+                override fun getUri(): Uri? = null
+                override fun close() = Unit
+            }
+        }
+        val target = StreamTarget(
+            url = "http://192.168.0.40:5666/v/api/v1/media/range/toggle",
+            headers = emptyMap(),
+            isCloudDirect = false,
+            cloudType = 0,
+            fileName = "episode.mkv",
+        )
+        val session = manager.createSession("ep_toggle", target, null, dummyFactory)
+        try {
+            assertTrue(manager.enabled)
+            assertTrue(session.cacheEnabled())
+            assertEquals(0L, manager.clearGeneration)
+
+            // Even if backing storage already reflects false, setEnabled(false) must still update state
+            // and bump clearGeneration to stop active sessions.
+            cacheEnabled = false
+            manager.setEnabled(false)
+            assertFalse(manager.enabled)
+            assertFalse(session.cacheEnabled())
+            assertEquals(1L, manager.clearGeneration)
+
+            manager.setEnabled(true)
+            assertTrue(manager.enabled)
+            assertTrue(session.cacheEnabled())
+            assertTrue(cacheEnabled)
+        } finally {
+            session.close()
+        }
     }
 }

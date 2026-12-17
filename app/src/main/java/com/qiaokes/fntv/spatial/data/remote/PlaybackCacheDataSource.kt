@@ -12,6 +12,7 @@ import com.qiaokes.fntv.spatial.data.cache.CacheBlockTee
 import com.qiaokes.fntv.spatial.data.cache.InFlightBlock
 import com.qiaokes.fntv.spatial.data.cache.PlaybackCacheSession
 import com.qiaokes.fntv.spatial.data.cache.progressiveCacheRangeLength
+import java.io.BufferedInputStream
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -79,7 +80,7 @@ internal class PlaybackCacheDataSource(
         upstreamOpenedAtNanos = 0L
         upstreamBytesRead = 0L
         opened = true
-        if (session.cacheEnabled()) session.onPlayhead(position)
+        session.onPlayhead(position)
         transferStarted(dataSpec)
         return resolvedLength
     }
@@ -112,7 +113,7 @@ internal class PlaybackCacheDataSource(
                         position += read
                         if (bytesRemaining != C.LENGTH_UNSET.toLong()) bytesRemaining -= read
                         bytesTransferred(read)
-                        if (session.cacheEnabled()) session.onPlayhead(position)
+                        session.onPlayhead(position)
                         if (cacheInputAvailable <= 0L) closeCacheInput()
                         return read
                     }
@@ -136,7 +137,7 @@ internal class PlaybackCacheDataSource(
                         position += read
                         if (bytesRemaining != C.LENGTH_UNSET.toLong()) bytesRemaining -= read
                         bytesTransferred(read)
-                        if (session.cacheEnabled()) session.onPlayhead(position)
+                        session.onPlayhead(position)
                         if (position / blockSize != inFlight.blockIndex) {
                             currentInFlight = null
                         }
@@ -187,7 +188,7 @@ internal class PlaybackCacheDataSource(
                     upstreamBytesRead += read
                     tee?.write(buffer, offset, read)
                     bytesTransferred(read)
-                    if (session.cacheEnabled()) session.onPlayhead(position)
+                    session.onPlayhead(position)
                     if (upstreamRemainingInBlock != C.LENGTH_UNSET.toLong() && upstreamRemainingInBlock <= 0L) {
                         closeUpstream(commitTee = true, recordThroughput = true)
                     }
@@ -204,35 +205,35 @@ internal class PlaybackCacheDataSource(
             if (session.cacheEnabled()) {
                 val file = session.readBlockFile(blockIndex)
                 if (file != null) {
-                    val fileLength = file.length()
-                    if (offsetInBlock < fileLength) {
-                        var inputStream: InputStream? = null
-                        try {
-                            val stream = FileInputStream(file)
-                            skipFully(stream, offsetInBlock)
-                            inputStream = stream
-                        } catch (_: IOException) {
-                            runCatching { inputStream?.close() }
-                            inputStream = null
+                    var openedFis: FileInputStream? = null
+                    try {
+                        val fis = FileInputStream(file)
+                        openedFis = fis
+                        val channel = fis.channel
+                        val fileLength = channel.size()
+                        val blockAvailable = min(
+                            fileLength - offsetInBlock,
+                            blockSize - offsetInBlock,
+                        )
+                        val allowed = if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
+                            min(blockAvailable, bytesRemaining)
+                        } else {
+                            blockAvailable
                         }
-                        if (inputStream != null) {
-                            val blockAvailable = min(
-                                fileLength - offsetInBlock,
-                                blockSize - offsetInBlock,
-                            )
-                            val allowed = if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
-                                min(blockAvailable, bytesRemaining)
-                            } else {
-                                blockAvailable
+                        if (offsetInBlock < fileLength && allowed > 0L) {
+                            if (offsetInBlock > 0L) {
+                                channel.position(offsetInBlock)
                             }
-                            if (allowed > 0L) {
-                                cacheInput = inputStream
-                                cacheInputAvailable = allowed
-                                continue
-                            } else {
-                                runCatching { inputStream.close() }
-                            }
+                            val bufSize = min(allowed, DISK_READ_BUFFER_BYTES.toLong()).toInt().coerceAtLeast(1)
+                            cacheInput = BufferedInputStream(fis, bufSize)
+                            cacheInputAvailable = allowed
+                            openedFis = null
+                            continue
                         }
+                    } catch (_: IOException) {
+                        // Fall through to in-flight / upstream if cached block disappeared mid-open.
+                    } finally {
+                        runCatching { openedFis?.close() }
                     }
                 }
 
@@ -361,18 +362,7 @@ internal class PlaybackCacheDataSource(
 
     override fun getUri(): Uri? = upstream?.uri ?: dataSpec?.uri
 
-    private fun skipFully(input: InputStream, bytesToSkip: Long) {
-        var remaining = bytesToSkip
-        val scratch = ByteArray(16 * 1024)
-        while (remaining > 0L) {
-            val skipped = input.skip(remaining)
-            if (skipped > 0L) {
-                remaining -= skipped
-                continue
-            }
-            val read = input.read(scratch, 0, min(remaining, scratch.size.toLong()).toInt())
-            if (read <= 0) throw IOException("Unexpected EOF while seeking cache block")
-            remaining -= read
-        }
+    private companion object {
+        const val DISK_READ_BUFFER_BYTES = 64 * 1024
     }
 }

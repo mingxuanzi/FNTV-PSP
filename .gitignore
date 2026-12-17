@@ -88,3 +88,4 @@ google-services.json
 /.pico/
 /.pico-setup-resources.*.tmp/
 # <<< pico-cli managed <<<
+.vibelab/

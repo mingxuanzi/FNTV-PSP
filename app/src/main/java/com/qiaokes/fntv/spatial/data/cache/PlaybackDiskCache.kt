@@ -9,6 +9,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -40,6 +41,7 @@ internal class PlaybackDiskCache(
     )
 
     private val lock = Any()
+    private val keyHashCache = ConcurrentHashMap<String, String>()
     private val objectsDir = File(rootDir, "objects")
     private val blocksDir = File(rootDir, "blocks")
     private val tmpDir = File(rootDir, "tmp")
@@ -168,6 +170,7 @@ internal class PlaybackDiskCache(
                 runCatching { File(path).delete() }
             }
             entries.clear()
+            keyHashCache.clear()
             usedBytes.set(0L)
             fileCount.set(0)
             runCatching { tmpDir.listFiles()?.forEach { it.deleteRecursively() } }
@@ -257,6 +260,7 @@ internal class PlaybackDiskCache(
             .sortedBy { it.lastModified() }
         synchronized(lock) {
             entries.clear()
+            keyHashCache.clear()
             usedBytes.set(0L)
             fileCount.set(0)
             for (file in sorted) {
@@ -277,13 +281,24 @@ internal class PlaybackDiskCache(
     }
 
     private fun blockRelativePath(key: String, blockIndex: Long): String {
-        val hash = sha256(key)
-        return "blocks/${hash.substring(0, 2)}/$hash-${"%010d".format(blockIndex)}.blk"
+        val hash = cachedSha256(key)
+        val indexText = blockIndex.toString().padStart(10, '0')
+        return "blocks/${hash.substring(0, 2)}/$hash-$indexText.blk"
     }
 
     private fun objectRelativePath(key: String): String {
-        val hash = sha256(key)
+        val hash = cachedSha256(key)
         return "objects/${hash.substring(0, 2)}/$hash"
+    }
+
+    private fun cachedSha256(key: String): String {
+        keyHashCache[key]?.let { return it }
+        if (keyHashCache.size >= MAX_KEY_HASH_CACHE_ENTRIES) {
+            keyHashCache.clear()
+        }
+        val hash = sha256(key)
+        keyHashCache[key] = hash
+        return hash
     }
 
     private fun notifyChanged() {
@@ -327,11 +342,22 @@ internal class PlaybackDiskCache(
     companion object {
         const val DEFAULT_BLOCK_SIZE = 10 * 1024 * 1024
         private const val TOUCH_INTERVAL_MS = 1_000L
+        private const val MAX_KEY_HASH_CACHE_ENTRIES = 1024
+        private val HEX_CHARS = charArrayOf(
+            '0', '1', '2', '3', '4', '5', '6', '7',
+            '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+        )
 
         private fun sha256(value: String): String {
             val digest = MessageDigest.getInstance("SHA-256")
                 .digest(value.toByteArray(Charsets.UTF_8))
-            return digest.joinToString("") { "%02x".format(it) }
+            val out = CharArray(digest.size * 2)
+            for (i in digest.indices) {
+                val b = digest[i].toInt() and 0xFF
+                out[i * 2] = HEX_CHARS[b ushr 4]
+                out[i * 2 + 1] = HEX_CHARS[b and 0x0F]
+            }
+            return String(out)
         }
     }
 }

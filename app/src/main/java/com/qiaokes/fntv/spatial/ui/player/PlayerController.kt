@@ -1162,8 +1162,12 @@ class PlayerController(
 
     fun setPlaybackCacheEnabled(enabled: Boolean) {
         if (_state.value.playbackCacheEnabled == enabled) return
-        configStore.setPlaybackCacheEnabled(enabled)
-        cacheManager?.setEnabled(enabled)
+        val manager = cacheManager
+        if (manager != null) {
+            manager.setEnabled(enabled)
+        } else {
+            configStore.setPlaybackCacheEnabled(enabled)
+        }
         _state.value = _state.value.copy(playbackCacheEnabled = enabled)
     }
 
@@ -1173,8 +1177,12 @@ class PlayerController(
             PlaybackCacheManager.MAX_CAPACITY_GB,
         )
         if (_state.value.playbackCacheCapacityGb == value) return
-        configStore.setPlaybackCacheCapacityGb(value)
-        cacheManager?.setCapacityGb(value)
+        val manager = cacheManager
+        if (manager != null) {
+            manager.setCapacityGb(value)
+        } else {
+            configStore.setPlaybackCacheCapacityGb(value)
+        }
         _state.value = _state.value.copy(playbackCacheCapacityGb = value)
     }
 
