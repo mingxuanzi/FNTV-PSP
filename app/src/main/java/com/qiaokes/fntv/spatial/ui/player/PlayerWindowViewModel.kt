@@ -15,6 +15,9 @@ internal class PlayerWindowViewModel(val controller: PlayerController) : ViewMod
     val captions = controller.state.map { it.windowCaptions() }.distinctUntilChanged()
     val locked = controller.state.map { it.locked }.distinctUntilChanged()
     val brightness = controller.state.map { it.brightness }.distinctUntilChanged()
+    val buffering = controller.state.map {
+        it.plan != null && !it.shouldUseStage && it.phase == PlayerPhase.LOADING && it.error == null
+    }.distinctUntilChanged()
 
     fun onEvent(event: PlayerWindowEvent) {
         when (event) {

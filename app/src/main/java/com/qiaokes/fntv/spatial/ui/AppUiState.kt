@@ -4,6 +4,7 @@ import com.qiaokes.fntv.spatial.ui.player.PlayerPhase
 
 internal sealed interface AppScreen {
     data object Home : AppScreen
+    data object Account : AppScreen
     data class Library(
         val guid: String,
         val title: String,

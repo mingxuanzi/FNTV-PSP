@@ -170,6 +170,86 @@ data class AccountConfig(
     val isFnConnect: Boolean = false,
     val displayName: String = "",
     val serverName: String = "",
+    val isAdmin: Boolean = false,
+)
+
+data class PasswordChangeResult(
+    val success: Boolean,
+    val token: String = "",
+    val message: String = "",
+)
+
+data class AccountProfile(
+    val username: String = "",
+    val nickname: String = "",
+    val isAdmin: Boolean = false,
+)
+
+enum class FnConnectPreference(val label: String, val description: String) {
+    AUTO("自动选择", "局域网优先，其次按公网直连、FN Connect 中继顺序尝试"),
+    PUBLIC_FIRST("公网连接优先", "优先尝试公网 IP / DDNS 直连，再回退中继转发"),
+    RELAY_FIRST("中继转发优先", "优先使用 FN Connect 中继转发，适合直连受限的网络"),
+    ;
+
+    companion object {
+        fun fromStored(value: String?): FnConnectPreference =
+            entries.firstOrNull { it.name.equals(value, ignoreCase = true) } ?: AUTO
+    }
+}
+
+enum class AppThemeMode(val label: String) {
+    SYSTEM("跟随系统"),
+    LIGHT("浅色"),
+    DARK("深色"),
+    ;
+
+    companion object {
+        fun fromStored(value: String?): AppThemeMode =
+            entries.firstOrNull { it.name.equals(value, ignoreCase = true) } ?: LIGHT
+    }
+}
+
+data class MediaUserInfo(
+    val guid: String = "",
+    val username: String = "",
+    val nickname: String = "",
+    val isAdmin: Boolean = false,
+    val isBanned: Boolean = false,
+    val bannedUntil: Long = 0L,
+    /** fnOS MediaPermission enum: 0 = None, 1 = Part, 2 = All. */
+    val mediaPermission: Int = 2,
+    val mediaDbGuids: List<String> = emptyList(),
+    val mediaDbTitles: List<String> = emptyList(),
+    val sourceName: String = "",
+    val lastLoginTimeSec: Long = 0L,
+) {
+    val displayName: String get() = nickname.ifBlank { username }
+
+    companion object {
+        const val PERMISSION_NONE = 0
+        const val PERMISSION_PART = 1
+        const val PERMISSION_ALL = 2
+    }
+}
+
+data class DefaultMediaPermission(
+    val mediaPermission: Int = MediaUserInfo.PERMISSION_PART,
+    val mediaDbGuids: List<String> = emptyList(),
+)
+
+data class TaskScheduleItem(
+    val title: String,
+    val description: String = "",
+    val schedule: String = "",
+    val enabled: Boolean? = null,
+    val name: String = "",
+    val type: String = "",
+    val status: Int = 0,
+    val interval: Int = 0,
+    val totalCount: Int = 0,
+    val finishedCount: Int = 0,
+    val lastRunStartTimeMs: Long = 0L,
+    val lastRunEndTimeMs: Long = 0L,
 )
 
 data class MediaLibrary(
@@ -178,6 +258,59 @@ data class MediaLibrary(
     val category: String = "",
     val poster: String = "",
     val count: Int = 0,
+)
+
+/** Full media-library record returned by the admin `/mdb/list` and `/mdb/:guid` endpoints. */
+data class AdminMediaLibrary(
+    val guid: String = "",
+    val name: String = "",
+    val category: String = "Movie",
+    val dirList: List<String> = emptyList(),
+    val language: String = "zh-CN",
+    val includeAdult: Boolean = false,
+    val autoScrapSubtitle: Boolean = true,
+    val subtitleLanguage: String = "zh-CN",
+    val preferLocalNfo: Boolean = true,
+    val skipFileSize: Int = 0,
+    val autoProgressThumb: Boolean = true,
+    val viewType: Int = 0,
+    val poster: String = "",
+    val posters: List<String> = emptyList(),
+    val posterType: Int = 0,
+    val refreshDisabled: Boolean = false,
+    val rawJson: String = "{}",
+)
+
+data class GpuInfo(
+    val sequence: Int = 1,
+    val model: String = "",
+)
+
+data class AuthorizedDir(
+    val path: String,
+    val storageType: Int = 0,
+    val type: Int = 0,
+    val comment: String = "",
+)
+
+data class MediaServerInfo(
+    val guid: String = "",
+    val name: String = "",
+    val language: String = "zh-CN",
+    val supportedLanguages: List<String> = listOf("zh-CN"),
+    val defaultLanguage: String = "zh-CN",
+    val gpuAcc: Boolean = true,
+    val gpuPrefer: Int = 1,
+    val cpuAllowDecoding: Boolean = true,
+    val directLinkEnable: Boolean = true,
+    val directLinkAllowedLevel: Int = 0,
+    val fileMonitor: Boolean = true,
+    val metaDir: String = "",
+    val metaDirVolIndex: Int = 0,
+    val cacheDir: String = "",
+    val cacheVolIndex: Int = 0,
+    val region: String = "",
+    val rawJson: String = "{}",
 )
 
 data class MediaItem(

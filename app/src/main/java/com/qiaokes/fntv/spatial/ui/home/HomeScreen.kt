@@ -111,7 +111,7 @@ fun HomeRoute(
     onOpenDetail: (String) -> Unit,
     onOpenDirectory: (String, String, String) -> Unit,
     onPlayContinue: (PlayListItem) -> Unit,
-    onLogout: () -> Unit,
+    onOpenAccount: () -> Unit,
     onBrowseDemos: (() -> Unit)? = null,
 ) {
     val viewModel: HomeViewModel = viewModel(
@@ -126,7 +126,7 @@ fun HomeRoute(
         selectedLibraryGuid = selectedLibraryGuid,
         onSelectLibrary = onSelectLibrary,
         onRefresh = { viewModel.dispatch(HomeEvent.Refresh) },
-        onLogout = { viewModel.dispatch(HomeEvent.Logout); onLogout() },
+        onOpenAccount = onOpenAccount,
         onOpenDetail = onOpenDetail,
         onOpenDirectory = onOpenDirectory,
         onPlayContinue = onPlayContinue,
@@ -142,7 +142,7 @@ fun HomeScreen(
     selectedLibraryGuid: String,
     onSelectLibrary: (String) -> Unit,
     onRefresh: () -> Unit,
-    onLogout: () -> Unit,
+    onOpenAccount: () -> Unit,
     onOpenDetail: (String) -> Unit,
     onOpenDirectory: (String, String, String) -> Unit,
     onPlayContinue: (PlayListItem) -> Unit,
@@ -157,7 +157,7 @@ fun HomeScreen(
             account = state.account,
             onBrowseDemos = onBrowseDemos,
             onRefresh = onRefresh,
-            onLogout = onLogout,
+            onOpenAccount = onOpenAccount,
         )
 
         AnimatedContent(
@@ -395,7 +395,7 @@ private fun LibrarySelector(
                 Modifier
                     .clip(PillContainerShape)
                     .background(
-                        if (selected) AppColors.brandBlue else Color.Vibrant.withVibrant(Vibrant.Light),
+                        if (selected) AppColors.brandBlue else AppColors.glassSurface,
                     )
                     .border(
                         1.dp,
@@ -580,7 +580,7 @@ private fun ContinueCard(item: PlayListItem, onClick: () -> Unit) {
         Modifier
             .width(340.dp)
             .clip(ContinueCardShape)
-            .background(Color.Vibrant.withVibrant(Vibrant.Light))
+            .background(AppColors.glassSurface)
             .border(1.dp, AppColors.border, ContinueCardShape)
             .spatialHoverEffect()
             .clickable(onClick = onClick)

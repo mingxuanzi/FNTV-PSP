@@ -174,7 +174,7 @@ fun LibraryScreen(
                         Box(
                             Modifier
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(Color.Vibrant.withVibrant(Vibrant.Light))
+                                .background(AppColors.glassSurface)
                                 .border(1.dp, AppColors.border, RoundedCornerShape(14.dp))
                                 .padding(horizontal = 20.dp, vertical = 11.dp),
                         ) {

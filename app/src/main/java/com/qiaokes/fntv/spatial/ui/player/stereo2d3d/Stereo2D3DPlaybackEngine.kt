@@ -30,6 +30,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.ForwardingRenderer
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
@@ -293,6 +294,12 @@ internal class Stereo2D3DPlaybackEngine(
     }
 
     private var exoPlayer: ExoPlayer? = null
+    @Volatile
+    private var desiredPlayWhenReady: Boolean = !startPaused
+    val shouldPlayWhenReady: Boolean
+        get() = desiredPlayWhenReady
+    private val spatialAudio = PicoSpatialAudioOutput()
+    @Volatile private var spatialAudioEnabled: Boolean = false
     private var preparedNotified = false
     private var pendingSeekMs: Long = -1L
     private var embeddedSubtitleRequest = EmbeddedSubtitleRequest()
@@ -325,6 +332,10 @@ internal class Stereo2D3DPlaybackEngine(
         videoSaturation: Float = 0.5f,
         videoContrast: Float = 0.5f,
         highNitsClip: Int = 0,
+        colorVivid: Float = 0.15f,
+        hdrDarkDetail: Boolean = true,
+        highBitDepth: Boolean = true,
+        spatialAudioEnabled: Boolean = false,
         subtitle3DDistance: Float = 0.5f,
         directSurfaceMode: Boolean = false,
         vrFastPath: Boolean = false,
@@ -335,6 +346,8 @@ internal class Stereo2D3DPlaybackEngine(
         this.subtitleSettings = subtitleSettings
         this.directSurfaceMode = directSurfaceMode
         this.vrFastPathMode = !directSurfaceMode && vrFastPath
+        this.spatialAudioEnabled = spatialAudioEnabled
+        spatialAudio.enabled = spatialAudioEnabled
         if (directSurfaceMode) {
             // Zero-copy 8K VR180/VR360 mode: MediaCodec decodes directly onto
             // PICO's SurfaceRenderTexture without any intermediate GL copy or
@@ -372,7 +385,10 @@ internal class Stereo2D3DPlaybackEngine(
         renderer.nativeStereoLayout = nativeStereoLayout
         renderer.updateSubtitle3DDistance(subtitle3DDistance)
         renderer.updateSubtitleSettings(subtitleSettings)
-        renderer.updateColorAdjustments(hdrBrightness, videoSaturation, videoContrast, highNitsClip)
+        renderer.updateColorAdjustments(
+            hdrBrightness, videoSaturation, videoContrast, highNitsClip,
+            colorVivid, hdrDarkDetail, highBitDepth,
+        )
         // Only treat explicit HDR transfers (PQ/HLG/Dolby) as HDR. Plain 10-bit
         // SDR (e.g. HEVC Main10 BT.709) must stay on the clean SDR path.
         renderer.hdrContent = sourceColorTransferHint.equals("smpte2084", ignoreCase = true) ||
@@ -442,7 +458,7 @@ internal class Stereo2D3DPlaybackEngine(
             .setBufferDurationsMs(
                 /* minBufferMs = */ 15_000,
                 /* maxBufferMs = */ 45_000,
-                /* bufferForPlaybackMs = */ 500,
+                /* bufferForPlaybackMs = */ 200,
                 /* bufferForPlaybackAfterRebufferMs = */ 1_000,
             )
             .setTargetBufferBytes(if (directSurfaceMode || vrFastPathMode) 96 * 1024 * 1024 else 48 * 1024 * 1024)
@@ -458,6 +474,8 @@ internal class Stereo2D3DPlaybackEngine(
             preferDolbyVisionDecoder = preferDolbyVisionDecoder,
             sourceColorTransferHint = sourceColorTransferHint,
             sourceBitDepthHint = sourceBitDepthHint,
+            spatialAudioEnabled = spatialAudioEnabled,
+            spatialAudioProvider = spatialAudio.audioTrackProvider(),
             onToneMapResolved = { mode, description ->
                 if (!directSurfaceMode && rendererStarted.get()) {
                     renderer.updateToneMapMode(mode)
@@ -483,12 +501,20 @@ internal class Stereo2D3DPlaybackEngine(
             }
         }
 
+        val subtitleParserFactory = CinemaSubtitleParserFactory()
         val player = ExoPlayer.Builder(appContext, renderersFactory)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(
-                DefaultMediaSourceFactory(dataSourceFactory)
+                DefaultMediaSourceFactory(
+                    dataSourceFactory,
+                    CinemaExtractorsFactory(
+                        initialSubtitleParserFactory = subtitleParserFactory,
+                        cuesDataSourceFactory = dataSourceFactory,
+                        deferMkvCuesSeek = !isHls && startPositionMs <= 0L,
+                    ),
+                )
                     .setLoadErrorHandlingPolicy(loadErrorPolicy)
-                    .setSubtitleParserFactory(CinemaSubtitleParserFactory()),
+                    .setSubtitleParserFactory(subtitleParserFactory),
             )
             .build()
 
@@ -602,8 +628,12 @@ internal class Stereo2D3DPlaybackEngine(
             player.seekTo(startPositionMs)
         }
         player.prepare()
-        player.playWhenReady = !startPaused
+        val autoPlay = desiredPlayWhenReady
+        player.playWhenReady = autoPlay
         exoPlayer = player
+        if (autoPlay) {
+            player.play()
+        }
         Log.i(
             TAG,
             "Cinema Engine started (directSurface=$directSurfaceMode, vrFastPath=$vrFastPathMode, " +
@@ -759,9 +789,15 @@ internal class Stereo2D3DPlaybackEngine(
         saturation: Float,
         contrast: Float,
         highNitsClip: Int,
+        colorVivid: Float = 0.15f,
+        hdrDarkDetail: Boolean = true,
+        highBitDepth: Boolean = true,
     ) {
         if (!directSurfaceMode && rendererStarted.get()) {
-            renderer.updateColorAdjustments(hdrBrightness, saturation, contrast, highNitsClip)
+            renderer.updateColorAdjustments(
+                hdrBrightness, saturation, contrast, highNitsClip,
+                colorVivid, hdrDarkDetail, highBitDepth,
+            )
         }
     }
 
@@ -904,6 +940,7 @@ internal class Stereo2D3DPlaybackEngine(
     }
 
     fun play() {
+        desiredPlayWhenReady = true
         mainHandler.post {
             if (!released.get()) {
                 exoPlayer?.playWhenReady = true
@@ -913,8 +950,10 @@ internal class Stereo2D3DPlaybackEngine(
     }
 
     fun pause() {
+        desiredPlayWhenReady = false
         mainHandler.post {
             if (!released.get()) {
+                exoPlayer?.playWhenReady = false
                 exoPlayer?.pause()
             }
         }
@@ -990,9 +1029,19 @@ internal class Stereo2D3DPlaybackEngine(
             latch.await(2, TimeUnit.SECONDS)
         }
         directOutputSurface = null
+        spatialAudio.release()
         if (rendererStarted.get()) {
             renderer.release()
         }
+    }
+
+    fun updateSpatialAudioEnabled(enabled: Boolean) {
+        spatialAudioEnabled = enabled
+        spatialAudio.enabled = enabled
+    }
+
+    fun updateSpatialAudioEntity(entity: com.pico.spatial.core.ecs.Entity?) {
+        spatialAudio.setTargetEntity(entity)
     }
 
     /**
@@ -1001,8 +1050,8 @@ internal class Stereo2D3DPlaybackEngine(
      *    Atmos / AC-3 / DTS / TrueHD play seamlessly without NAS transcoding.
      * 2. Routes Dolby Vision Profile 8.1/8.4 streams through hardware 10-bit HEVC Main10
      *    base layer (unless explicit DV passthrough is enabled) to prevent OES RPU highlight errors.
-     * 3. Uses [HdrSafeMediaCodecVideoRenderer] to coordinate Qualcomm 10-bit hardware SDR
-     *    tone-mapping vs GPU BT.2390/ACES tone-mapping with zero double-mapping and zero black dots.
+     * 3. Preserves the decoder's 10-bit PQ/HLG output and applies GPU cinema tone mapping
+     *    (P3 working gamut, hue-preserving Mobius highlights) with zero double-mapping and zero black dots.
      */
     private class CinemaRenderersFactory(
         context: Context,
@@ -1011,6 +1060,8 @@ internal class Stereo2D3DPlaybackEngine(
         private val preferDolbyVisionDecoder: Boolean,
         private val sourceColorTransferHint: String,
         private val sourceBitDepthHint: Int,
+        private val spatialAudioEnabled: Boolean,
+        private val spatialAudioProvider: DefaultAudioSink.AudioTrackProvider,
         private val onToneMapResolved: (ToneMapMode, String) -> Unit,
     ) : DefaultRenderersFactory(context) {
         init {
@@ -1083,16 +1134,36 @@ internal class Stereo2D3DPlaybackEngine(
             context: Context,
             enableFloatOutput: Boolean,
             enableAudioTrackPlaybackParams: Boolean,
-        ): AudioSink = DefaultAudioSink.Builder(context)
-            .setEnableFloatOutput(enableFloatOutput)
-            .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-            // The headset's ~320 ms PCM queue can run dry during video decode
-            // stalls. Keep up to Media3's normal 750 ms maximum ready to play.
-            .setAudioTrackBufferSizeProvider(
-                DefaultAudioTrackBufferSizeProvider.Builder().setMinPcmBufferDurationUs(750_000).build(),
-            )
-            .setAudioProcessors(arrayOf(HeadsetDownmixAudioProcessor()))
-            .build()
+        ): AudioSink {
+            val builder = DefaultAudioSink.Builder(context)
+                .setEnableFloatOutput(enableFloatOutput)
+                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                // The headset's ~320 ms PCM queue can run dry during video decode
+                // stalls. Keep up to Media3's normal 750 ms maximum ready to play.
+                .setAudioTrackBufferSizeProvider(
+                    DefaultAudioTrackBufferSizeProvider.Builder().setMinPcmBufferDurationUs(750_000).build(),
+                )
+                .setAudioProcessors(
+                    if (spatialAudioEnabled) {
+                        arrayOf(
+                            HeadsetDownmixAudioProcessor(downmixSurround = false),
+                            SpatialAudioGainProcessor(),
+                        )
+                    } else {
+                        arrayOf(HeadsetDownmixAudioProcessor())
+                    },
+                )
+            if (spatialAudioEnabled) {
+                builder.setAudioCapabilities(
+                    AudioCapabilities(
+                        intArrayOf(C.ENCODING_PCM_16BIT, C.ENCODING_PCM_FLOAT),
+                        8,
+                    ),
+                )
+                builder.setAudioTrackProvider(spatialAudioProvider)
+            }
+            return builder.build()
+        }
 
         override fun buildVideoRenderers(
             context: Context,
@@ -1144,7 +1215,6 @@ internal class Stereo2D3DPlaybackEngine(
         eventListener,
         DefaultRenderersFactory.MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
     ) {
-        private var requestedHardwareSdr = false
         private var inputWasHdr = false
 
         override fun getMediaFormat(
@@ -1179,21 +1249,14 @@ internal class Stereo2D3DPlaybackEngine(
             inputWasHdr = isPq || isHlg
 
             if (inputWasHdr) {
-                // Request Qualcomm VPU internal 10-bit hardware HDR->SDR tone-mapping (API 33+).
-                // If hardware honors it, onOutputFormatChanged reports COLOR_TRANSFER_SDR_VIDEO;
-                // if not, our GPU shader activates highp BT.2390/ACES tone-mapping automatically.
-                mediaFormat.setInteger(
-                    MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
-                    MediaFormat.COLOR_TRANSFER_SDR_VIDEO,
-                )
-                requestedHardwareSdr = true
+                // Keep the decoder's full 10-bit PQ/HLG output and let the GPU shader
+                // perform hue-preserving cinema tone mapping in P3. Forcing Qualcomm's
+                // hardware HDR->SDR request here made colors look dim and desaturated.
                 Log.i(
                     TAG,
                     "HDR stream detected (pq=$isPq hlg=$isHlg bit=$sourceBitDepthHint): " +
-                        "requested HW 10-bit HDR->SDR tone-mapping",
+                        "preserving HDR for GPU cinema tone mapping",
                 )
-            } else {
-                requestedHardwareSdr = false
             }
             return mediaFormat
         }
@@ -1210,32 +1273,49 @@ internal class Stereo2D3DPlaybackEngine(
             } else {
                 -1
             }
+            val outRange = if (mediaFormat != null && mediaFormat.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                mediaFormat.getInteger(MediaFormat.KEY_COLOR_RANGE)
+            } else {
+                -1
+            }
+            Log.i(
+                TAG,
+                "Decoder output format codec=${format.sampleMimeType} mediaFormat=$mediaFormat " +
+                    "outTransfer=$outTransfer outStandard=$outStandard outRange=$outRange",
+            )
 
             val formatTransfer = format.colorInfo?.colorTransfer ?: Format.NO_VALUE
+            val hintPq = sourceColorTransferHint.equals("smpte2084", ignoreCase = true) ||
+                sourceColorTransferHint.contains("dolby", ignoreCase = true)
+            val hintHlg = sourceColorTransferHint.equals("arib-std-b67", ignoreCase = true)
             val (mode, desc) = when {
                 outTransfer == MediaFormat.COLOR_TRANSFER_ST2084 ->
-                    ToneMapMode.PQ_BT2020 to "GPU BT.2390 色彩映射 (PQ HDR10)"
+                    ToneMapMode.PQ_BT2020 to "GPU 影院色调映射 (PQ HDR10 / P3)"
                 outTransfer == MediaFormat.COLOR_TRANSFER_HLG ->
-                    ToneMapMode.HLG_BT2020 to "GPU BT.2390 色彩映射 (HLG)"
-                outTransfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO && inputWasHdr ->
-                    ToneMapMode.NONE to "高通 10-bit 硬件 HDR→SDR"
+                    ToneMapMode.HLG_BT2020 to "GPU 影院色调映射 (HLG / P3)"
                 outTransfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO ->
-                    ToneMapMode.NONE to "原生 SDR 直出"
+                    if (outStandard == MediaFormat.COLOR_STANDARD_BT2020) {
+                        ToneMapMode.SDR_BT2020 to "SDR BT.2020 色域校正 (杜比视界直通)"
+                    } else {
+                        ToneMapMode.NONE to "原片 SDR 直通"
+                    }
                 // Fallback when MediaFormat omits KEY_COLOR_TRANSFER:
-                formatTransfer == C.COLOR_TRANSFER_ST2084 && !requestedHardwareSdr ->
-                    ToneMapMode.PQ_BT2020 to "GPU BT.2390 色彩映射 (PQ HDR10)"
-                formatTransfer == C.COLOR_TRANSFER_HLG && !requestedHardwareSdr ->
-                    ToneMapMode.HLG_BT2020 to "GPU BT.2390 色彩映射 (HLG)"
-                inputWasHdr ->
-                    ToneMapMode.NONE to "高通 10-bit 硬件 HDR→SDR"
+                formatTransfer == C.COLOR_TRANSFER_ST2084 ->
+                    ToneMapMode.PQ_BT2020 to "GPU 影院色调映射 (PQ HDR10 / P3)"
+                formatTransfer == C.COLOR_TRANSFER_HLG ->
+                    ToneMapMode.HLG_BT2020 to "GPU 影院色调映射 (HLG / P3)"
+                hintPq ->
+                    ToneMapMode.PQ_BT2020 to "GPU 影院色调映射 (PQ HDR10 / P3)"
+                hintHlg ->
+                    ToneMapMode.HLG_BT2020 to "GPU 影院色调映射 (HLG / P3)"
                 else ->
-                    ToneMapMode.NONE to "原生 SDR 直出"
+                    ToneMapMode.NONE to "原片 SDR 直通"
             }
 
             Log.i(
                 TAG,
                 "Resolved color pipeline: outTransfer=$outTransfer outStandard=$outStandard " +
-                    "fmtTransfer=$formatTransfer hwSdrReq=$requestedHardwareSdr -> mode=$mode ($desc)",
+                    "fmtTransfer=$formatTransfer -> mode=$mode ($desc)",
             )
             onToneMapResolved(mode, desc)
         }

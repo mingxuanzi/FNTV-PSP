@@ -3,6 +3,7 @@ package com.qiaokes.fntv.spatial.ui
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +15,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -48,6 +50,7 @@ import com.qiaokes.fntv.spatial.ui.player.PLAYER_STAGE_ID
 import com.qiaokes.fntv.spatial.ui.player.PlayerPhase
 import com.qiaokes.fntv.spatial.ui.player.PlayerWindowScreen
 import com.qiaokes.fntv.spatial.ui.theme.AppColors
+import com.qiaokes.fntv.spatial.ui.theme.AppThemeState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -83,6 +86,12 @@ fun AppRoot() {
     var homeLibraryGuid by rememberSaveable { mutableStateOf("") }
     var browsingDemos by rememberSaveable { mutableStateOf(false) }
 
+    val systemDark = isSystemInDarkTheme()
+    val appearanceMode = AppThemeState.mode
+    LaunchedEffect(appearanceMode, systemDark) {
+        AppThemeState.applySystemDark(systemDark)
+    }
+
     LaunchedEffect(stageError) {
         if (stageError.isNotBlank()) {
             delay(5000)
@@ -100,13 +109,17 @@ fun AppRoot() {
         restoring = false
     }
 
+    fun resetToHome() {
+        backStack.clear()
+        backStack.add(AppScreen.Home)
+        homeTab = HomeTab.RECOMMENDED
+        homeLibraryGuid = ""
+        browsingDemos = false
+    }
+
     LaunchedEffect(account) {
         if (account == null) {
-            backStack.clear()
-            backStack.add(AppScreen.Home)
-            homeTab = HomeTab.RECOMMENDED
-            homeLibraryGuid = ""
-            browsingDemos = false
+            resetToHome()
             playerRequested = false
         }
     }
@@ -114,9 +127,16 @@ fun AppRoot() {
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_PAUSE -> if (!stageOpen) {
-                    resumeOnForeground = model.player.state.value.playing
-                    model.player.pause(report = true)
+                Lifecycle.Event.ON_PAUSE -> {
+                    val active = model.player.state.value
+                    val usesStage = stageOpen || (active.plan != null && active.shouldUseStage)
+                    if (!usesStage) {
+                        val wasActive = active.playing || active.autoPlayPending
+                        resumeOnForeground = wasActive
+                        if (wasActive) {
+                            model.player.pause(report = active.playing)
+                        }
+                    }
                 }
                 Lifecycle.Event.ON_RESUME -> if (resumeOnForeground && !stageOpen) {
                     resumeOnForeground = false
@@ -293,7 +313,10 @@ fun AppRoot() {
                         openPlayer(guid, startPositionSec = start, sourceIndex = sourceIndex)
                     },
                     onBrowseDemos = if (AppGraph.debugBuild && !AppGraph.demoLibraryEnabled) ({ browsingDemos = true }) else null,
-                    onLogout = { model.player.stop() },
+                    onAccountSwitched = {
+                        model.player.stop()
+                        resetToHome()
+                    },
                 )
             }
         }

@@ -3,6 +3,7 @@ package com.qiaokes.fntv.spatial.ui.detail
 import com.qiaokes.fntv.spatial.domain.model.Episode
 import com.qiaokes.fntv.spatial.domain.model.MediaItem
 import com.qiaokes.fntv.spatial.domain.model.MediaSourceOption
+import com.qiaokes.fntv.spatial.domain.model.OfflineDownloadTask
 import com.qiaokes.fntv.spatial.domain.model.Season
 
 data class DetailUiState(
@@ -20,6 +21,9 @@ data class DetailUiState(
     val isWatched: Boolean = false,
     val error: String = "",
     val actionMessage: String = "",
+    val downloadTasks: List<OfflineDownloadTask> = emptyList(),
+    val downloadResolutions: List<String> = emptyList(),
+    val downloadResolutionsLoading: Boolean = false,
 ) {
     val selectedSource: MediaSourceOption?
         get() = sources.getOrNull(selectedSourceIndex) ?: sources.firstOrNull()

@@ -110,10 +110,38 @@ client (`QiaoKes/fntv-electron`).
   the detail page starts at 0; continue-watching resumes; an item within the
   last 5% (at least 30 seconds) restarts from 0. Playback auto-resumes after a
   background pause, and the bar is not composed while the immersive Stage is
-  open. The home header shows only the brand; account name, FNID/IP and the
-  logout action live in a top-right account popup, and text colors are tuned for
-  the light glass surfaces. Login uses one submit button for direct server
-  login and FN Connect authorization, selected by the entered address.
+  open. The home header shows only the brand and a top-right avatar entry;
+  tapping it opens the dedicated account page (profile, connection info with
+  show/hide, switch account, playback preferences/cache, change password,
+  appearance, downloads, server/user/library/task pages) instead of a popup.
+  The account page's settings gear contains FN Connect connection preference,
+  clear App cache, App log report and logout. Light/dark/system appearance
+  switches the app palette through `AppThemeState`/`AppColors`. Login uses one
+  submit button for direct server login and FN Connect authorization, selected
+  by the entered address.
+  Admin pages follow the native fnOS web/Flutter endpoints: server settings
+  loads/saves `/v/api/v1/server/info` (+ `/server/gpu/list`) for server name,
+  language, GPU/CPU decode, direct-link and file-monitor switches; user
+  management uses `/manager/user/list|create|:guid|unlock` and
+  `/manager/template/permission` for add/edit/delete/unlock and library
+  permissions; media-library management uses
+  `/v/api/v1/mdb/list|:guid|create|scan|scanall|refresh` plus authorized dirs
+  from `/server/getAppAuthorizedDir`, with clickable detail, scan/refresh,
+  edit, delete and add forms; task plans show `/task/schedule/list` and the
+  global `/task/schedule/getSetting|set` switch.
+  Offline downloads are implemented in `data/download/OfflineDownloadManager.kt`
+  with `FntvOfflineDownloadResolver.kt` and `OfflineDownloadStore.kt`, separate
+  from `playback_cache`: the detail page「下载」opens `DownloadSheet` (episode
+  selection for TV/Season and quality from `/download/resolution/:guid`,
+  default 原画), stores files under the app's external `FeiNiuDownloads`
+  directory and indexes tasks in `downloads_index.json` using the native
+  `MediaDownloads` field names. Original quality is a range-resumable
+  `/media/range/:mediaGuid` download; server transcoded qualities request
+  `/play/play` and concatenate the returned HLS segments. A 1.5s filesystem
+  reconciler updates tasks/episode cards dynamically when a local file is
+  deleted/damaged (「本地文件不存在」) or restored (「已下载」).「我的下载」shows
+  downloaded and active/abnormal tabs with pause/resume/retry/delete.
+  Regression coverage: `OfflineDownloadTest.kt`.
 - `LoadLibraryPreviewsUseCase.kt` loads home previews in parallel and publishes
   them in library order. `HomeFeed.kt`
   selects first-screen images and `HomeShelf.kt` prefetches the next shelf and

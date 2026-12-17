@@ -432,6 +432,8 @@ class FnIdLoginActivity : Activity() {
                     isFnConnect = AuthRepositoryImpl.isFnConnectHost(resolvedBase),
                     displayName = resolvedName,
                     serverName = serverName,
+                    isAdmin = infoData?.optBoolean("is_admin", false) == true ||
+                        infoData?.optInt("is_admin", 0) == 1,
                 )
                 AppGraph.authRepository.adoptExternalAccount(
                     account = account,

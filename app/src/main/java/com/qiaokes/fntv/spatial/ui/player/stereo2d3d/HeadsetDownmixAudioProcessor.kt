@@ -14,7 +14,9 @@ import kotlin.math.roundToInt
  * Leave mono, stereo and layouts with unknown speaker positions untouched.
  */
 @OptIn(UnstableApi::class)
-internal class HeadsetDownmixAudioProcessor : BaseAudioProcessor() {
+internal class HeadsetDownmixAudioProcessor(
+    private val downmixSurround: Boolean = true,
+) : BaseAudioProcessor() {
     // One complete block waits for the next peak. This lets both ears ramp down
     // together *before* a transient, independent of decoder buffer boundaries.
     private var pending = FloatArray(0)
@@ -26,7 +28,10 @@ internal class HeadsetDownmixAudioProcessor : BaseAudioProcessor() {
     private var gain = 1f
 
     override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat {
-        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT || inputAudioFormat.channelCount !in 3..8) {
+        if (!downmixSurround ||
+            inputAudioFormat.encoding != C.ENCODING_PCM_16BIT ||
+            inputAudioFormat.channelCount !in 3..8
+        ) {
             return AudioFormat.NOT_SET
         }
         return AudioFormat(inputAudioFormat.sampleRate, 2, C.ENCODING_PCM_16BIT)

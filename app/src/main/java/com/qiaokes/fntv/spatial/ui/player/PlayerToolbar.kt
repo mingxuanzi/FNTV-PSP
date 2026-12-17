@@ -4,6 +4,7 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -38,6 +40,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -85,6 +88,7 @@ import com.pico.spatial.ui.foundation.geometry.NormalizedPoint3D
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import com.pico.spatial.ui.foundation.window.Augment
 import com.pico.spatial.ui.foundation.window.AugmentContentAlignment
+import com.qiaokes.fntv.spatial.data.local.ConfigStore
 import com.qiaokes.fntv.spatial.domain.model.CloudStorageInfo
 import com.qiaokes.fntv.spatial.domain.model.DecoderMode
 import com.qiaokes.fntv.spatial.domain.model.DepthModel
@@ -108,6 +112,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.launch
 
 private val DockGap = 24.dp
 private val DockPaddingX = 24.dp
@@ -323,9 +328,11 @@ internal fun PlayerToolbar(
                             contentColor = Color.White,
                         ),
                     ) {
+                        val showingPause = state.playing ||
+                            (state.phase == PlayerPhase.LOADING && state.autoPlayPending)
                         Glyph(
-                            symbol = if (state.playing) Glyphs.Pause else Glyphs.Play,
-                            contentDescription = if (state.playing) "暂停" else "播放",
+                            symbol = if (showingPause) Glyphs.Pause else Glyphs.Play,
+                            contentDescription = if (showingPause) "暂停" else "播放",
                             size = 28.dp,
                             color = Color.White,
                         )
@@ -433,6 +440,7 @@ internal fun PlayerToolbar(
                         label = "设置",
                         compact = compactDock,
                         popupWidth = 580.dp,
+                        showScrollBar = true,
                         onOpenChanged = onPopupOpenChanged,
                     ) { close ->
                         PopupTitle("播放设置")
@@ -1165,6 +1173,7 @@ private fun ToolbarPopupAction(
     compact: Boolean = false,
     alignStart: Boolean = false,
     popupWidth: Dp,
+    showScrollBar: Boolean = false,
     onOpenChanged: (Boolean) -> Unit = {},
     content: @Composable ColumnScope.(close: () -> Unit) -> Unit,
 ) {
@@ -1213,18 +1222,158 @@ private fun ToolbarPopupAction(
                     verticalPlacement = VerticalPlacement.below(offset = 18.dp),
                 ),
             ) {
-                Column(
-                    modifier = Modifier
-                        .width(popupWidth)
-                        .heightIn(max = 560.dp)
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 24.dp, vertical = 20.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    content {
-                        open = false
-                        onOpenChanged(false)
+                val scrollState = rememberScrollState()
+                Box(Modifier.width(popupWidth)) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 560.dp)
+                            .verticalScroll(scrollState)
+                            .padding(
+                                start = 24.dp,
+                                end = if (showScrollBar) 52.dp else 24.dp,
+                                top = 20.dp,
+                                bottom = 20.dp,
+                            ),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        content {
+                            open = false
+                            onOpenChanged(false)
+                        }
                     }
+                    if (showScrollBar) {
+                        PopupScrollSlider(
+                            scrollState = scrollState,
+                            modifier = Modifier.matchParentSize(),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Vertical seek-style scroll slider for the settings popup. It sits on the right
+ * edge beside the scrolling content: a thin rounded track, blue filled portion
+ * and the same white-centered brand knob as the playback seek bar. The knob is
+ * its own SpatialHoverEffect target so gaze/pinch hover enlarges only the knob.
+ */
+@Composable
+private fun PopupScrollSlider(
+    scrollState: ScrollState,
+    modifier: Modifier = Modifier,
+) {
+    val maxValue = scrollState.maxValue
+    if (maxValue <= 0) return
+    val value = scrollState.value
+    BoxWithConstraints(modifier = modifier) {
+        val stripWidth = 56.dp
+        val verticalPad = 34.dp
+        val stripHeight = maxHeight.coerceAtLeast(1.dp)
+        val usableHeight = (stripHeight - verticalPad * 2).coerceAtLeast(1.dp)
+        val fraction = (value.toFloat() / maxValue.toFloat()).coerceIn(0f, 1f)
+        val knobCenterY = verticalPad + usableHeight * fraction
+        val density = LocalDensity.current
+        val coroutineScope = rememberCoroutineScope()
+        var dragging by remember { mutableStateOf(false) }
+        val trackWidthDp by animateDpAsState(
+            targetValue = if (dragging) 11.dp else 8.dp,
+            animationSpec = tween(140),
+            label = "settings-scroll-track",
+        )
+        val knobRadiusDp by animateDpAsState(
+            targetValue = if (dragging) 14.dp else 10.dp,
+            animationSpec = tween(140),
+            label = "settings-scroll-knob",
+        )
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .fillMaxHeight()
+                .width(stripWidth)
+                .semantics {
+                    contentDescription = "设置页滚动条"
+                    progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f)
+                }
+                .pointerInput(maxValue) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+                        val padPx = verticalPad.toPx()
+
+                        fun targetFor(y: Float): Int {
+                            val usablePx = (size.height - padPx * 2f).coerceAtLeast(1f)
+                            val f = ((y - padPx) / usablePx).coerceIn(0f, 1f)
+                            return (f * scrollState.maxValue).roundToInt()
+                        }
+
+                        dragging = true
+                        coroutineScope.launch { scrollState.scrollTo(targetFor(down.position.y)) }
+                        val pointerId = down.id
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId }
+                                ?: event.changes.firstOrNull()
+                                ?: break
+                            if (!change.pressed) {
+                                coroutineScope.launch { scrollState.scrollTo(targetFor(change.position.y)) }
+                                change.consume()
+                                break
+                            }
+                            coroutineScope.launch { scrollState.scrollTo(targetFor(change.position.y)) }
+                            change.consume()
+                        }
+                        dragging = false
+                    }
+                },
+        ) {
+            Canvas(Modifier.fillMaxSize()) {
+                val pad = with(density) { verticalPad.toPx() }
+                val usablePx = (size.height - pad * 2f).coerceAtLeast(1f)
+                val centerX = size.width / 2f
+                val trackW = with(density) { trackWidthDp.toPx() }
+                val knobY = pad + usablePx * fraction
+                drawRoundRect(
+                    color = Color(0x3614181F),
+                    topLeft = Offset(centerX - trackW / 2f, pad),
+                    size = Size(trackW, usablePx),
+                    cornerRadius = CornerRadius(trackW / 2f),
+                )
+                val filledHeight = (knobY - pad).coerceAtLeast(0f)
+                if (filledHeight > 0f) {
+                    drawRoundRect(
+                        color = AppColors.brandBlue.copy(alpha = 0.55f),
+                        topLeft = Offset(centerX - trackW / 2f, pad),
+                        size = Size(trackW, filledHeight),
+                        cornerRadius = CornerRadius(trackW / 2f),
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .offset {
+                        IntOffset(
+                            0,
+                            with(density) { (knobCenterY - 24.dp).toPx() }.roundToInt(),
+                        )
+                    }
+                    .size(48.dp)
+                    .sliderHandleHover(activeScale = 1.35f),
+            ) {
+                Canvas(Modifier.fillMaxSize()) {
+                    val center = Offset(size.width / 2f, size.height / 2f)
+                    val radius = with(density) { knobRadiusDp.toPx() }
+                    drawCircle(
+                        color = AppColors.brandBlue.copy(alpha = 0.20f),
+                        radius = radius + with(density) { 10.dp.toPx() },
+                        center = center,
+                    )
+                    drawCircle(color = AppColors.brandBlue, radius = radius, center = center)
+                    drawCircle(color = Color.White, radius = radius * 0.70f, center = center)
                 }
             }
         }
@@ -1462,28 +1611,8 @@ private fun SettingsSection(
     close: () -> Unit,
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text("画面亮度", color = AppColors.textSecondary, fontSize = 14.sp)
-        Text("${(state.brightness * 100).roundToInt()}%", color = AppColors.brandBlue, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-    }
-    PrecisionSlider(
-        value = state.brightness,
-        valueRange = 0.25f..1.60f,
-        onValueChange = { controller.setBrightness(it) },
-        modifier = Modifier.fillMaxWidth(),
-    )
 
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text("音量", color = AppColors.textSecondary, fontSize = 14.sp)
-        Text("${(state.volume * 100).roundToInt()}%", color = AppColors.brandBlue, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-    }
-    PrecisionSlider(
-        value = state.volume,
-        valueRange = 0f..1f,
-        onValueChange = { controller.setVolume(it) },
-        modifier = Modifier.fillMaxWidth(),
-    )
-
+    // 不需要滑动的选项（按钮 / 开关 / 档位）集中放在上方。
     Text("倍速", color = AppColors.textSecondary, fontSize = 14.sp)
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1502,8 +1631,6 @@ private fun SettingsSection(
         checked = state.autoSkip,
         onCheckedChange = { controller.setAutoSkip(it) },
     )
-
-    SubtitleAdjustments(state.subtitleSettings, controller)
 
     Text("高级设置", color = AppColors.textPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
     if (state.vrHudPosition != VrHudPosition.Home) {
@@ -1535,8 +1662,90 @@ private fun SettingsSection(
             lineHeight = 17.sp,
         )
     }
-    Text("HDR / 色彩", color = AppColors.textPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+
+    Text("HDR / 色彩 / 音频", color = AppColors.textPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+    AdvancedSwitchRow(
+        title = "空间音频（PICO 空间声场）",
+        description = "默认关闭以保持原版立体声下混音量；开启后 5.1 / 7.1 走 PICO 空间声场并补偿音量，切换会短暂重开音轨",
+        checked = state.spatialAudio,
+        onCheckedChange = { controller.setSpatialAudio(it) },
+    )
+    AdvancedSwitchRow(
+        title = "HDR 暗场细节",
+        description = "按亮度提亮 HDR 暗部（最多约 0.65 档），黑位与高光保持不变",
+        checked = state.hdrDarkDetail,
+        onCheckedChange = { controller.setHdrDarkDetail(it) },
+    )
+    AdvancedSwitchRow(
+        title = "高色深防色带",
+        description = "动画蓝噪声抖动，隐藏 8 位头显合成器的暗部色带与断层",
+        checked = state.highBitDepth,
+        onCheckedChange = { controller.setHighBitDepth(it) },
+    )
+    Text("高光裁切", color = AppColors.textSecondary, fontSize = 13.sp)
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        listOf("关闭", "弱", "中", "强").forEachIndexed { index, label ->
+            FormatChip(
+                label = label,
+                selected = state.highNitsClip == index,
+            ) { controller.setHighNitsClip(index) }
+        }
+        FormatChip(
+            label = "重置色彩",
+            selected = false,
+        ) { controller.resetColorAdjustments() }
+    }
+    AdvancedSwitchRow(
+        title = "杜比视界直通",
+        description = "开启后交给系统杜比解码器（输出 2560×1440 SDR BT.2020，已自动做 BT.2020→BT.709 色域校正）；关闭时走 4K HDR10 基础层 + GPU 影院色彩映射",
+        checked = state.dolbyVision,
+        onCheckedChange = { controller.setDolbyVision(it) },
+    )
+    AdvancedSwitchRow(
+        title = "显示视频详细信息",
+        checked = state.showVideoDetails,
+        onCheckedChange = { controller.setShowVideoDetails(it) },
+    )
+    if (state.showVideoDetails) {
+        VideoDetails(state, controller)
+    }
+    AdvancedSwitchRow(
+        title = "网盘 / STRM 走 NAS 代理",
+        description = "关闭时优先 302 直连；直连转圈或内网 STRM 不可达时开启",
+        checked = state.useNasLocal,
+        onCheckedChange = { controller.setUseNasLocal(it) },
+    )
+
+    PlaybackCacheSection(controller)
+
+    // 需要滑动调整的项目统一放在下方。
+    Text("滑动调节", color = AppColors.textPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
     Text("0.5 为中性；HDR 亮度只影响 HDR/杜比视界片源。", color = AppColors.textTertiary, fontSize = 12.sp, lineHeight = 17.sp)
+
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text("画面亮度", color = AppColors.textSecondary, fontSize = 14.sp)
+        Text("${(state.brightness * 100).roundToInt()}%", color = AppColors.brandBlue, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+    }
+    PrecisionSlider(
+        value = state.brightness,
+        valueRange = 0.25f..1.60f,
+        onValueChange = { controller.setBrightness(it) },
+        modifier = Modifier.fillMaxWidth(),
+    )
+
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text("音量", color = AppColors.textSecondary, fontSize = 14.sp)
+        Text("${(state.volume * 100).roundToInt()}%", color = AppColors.brandBlue, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+    }
+    PrecisionSlider(
+        value = state.volume,
+        valueRange = 0f..1f,
+        onValueChange = { controller.setVolume(it) },
+        modifier = Modifier.fillMaxWidth(),
+    )
 
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
         Text("HDR 亮度", color = AppColors.textSecondary, fontSize = 13.sp)
@@ -1546,6 +1755,17 @@ private fun SettingsSection(
         value = state.hdrBrightness,
         valueRange = 0f..1f,
         onValueChange = { controller.setHdrBrightness(it) },
+        modifier = Modifier.fillMaxWidth(),
+    )
+
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text("色彩增强", color = AppColors.textSecondary, fontSize = 13.sp)
+        Text("${(state.colorVivid * 100).roundToInt()}%", color = AppColors.brandBlue, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+    }
+    PrecisionSlider(
+        value = state.colorVivid,
+        valueRange = 0f..1f,
+        onValueChange = { controller.setColorVivid(it) },
         modifier = Modifier.fillMaxWidth(),
     )
 
@@ -1571,42 +1791,114 @@ private fun SettingsSection(
         modifier = Modifier.fillMaxWidth(),
     )
 
-    Text("高光裁切", color = AppColors.textSecondary, fontSize = 13.sp)
-    FlowRow(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    SubtitleAdjustments(state.subtitleSettings, controller)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun PlaybackCacheSection(controller: PlayerController, showTitle: Boolean = true) {
+    val state by controller.state.collectAsStateWithLifecycle()
+    val cacheStats by controller.playbackCacheStats.collectAsStateWithLifecycle()
+    var confirmClear by remember { mutableStateOf(false) }
+    var clearedNotice by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        listOf("关闭", "弱", "中", "强").forEachIndexed { index, label ->
-            FormatChip(
-                label = label,
-                selected = state.highNitsClip == index,
-            ) { controller.setHighNitsClip(index) }
+        if (showTitle) {
+            Text("播放缓存", color = AppColors.textPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
         }
-        FormatChip(
-            label = "重置色彩",
-            selected = false,
-        ) { controller.resetColorAdjustments() }
+        AdvancedSwitchRow(
+            title = "启用播放缓存",
+            description = "播放时提前缓存后续视频内容，减少缓冲等待。",
+            checked = state.playbackCacheEnabled,
+            onCheckedChange = {
+                clearedNotice = false
+                controller.setPlaybackCacheEnabled(it)
+            },
+        )
+        Text("缓存容量上限", color = AppColors.textSecondary, fontSize = 13.sp)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ConfigStore.PLAYBACK_CACHE_CAPACITY_OPTIONS_GB.forEach { gb ->
+                FormatChip(
+                    label = "$gb GB",
+                    selected = state.playbackCacheCapacityGb == gb,
+                ) {
+                    controller.setPlaybackCacheCapacityGb(gb)
+                }
+            }
+        }
+        val usedLabel = if (cacheStats.usedBytes > 0L) {
+            formatFileSize(cacheStats.usedBytes)
+        } else {
+            "0 B"
+        }
+        Text(
+            text = "已使用 $usedLabel / ${state.playbackCacheCapacityGb} GB",
+            color = AppColors.textSecondary,
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+            style = TextStyle(fontFeatureSettings = "tnum"),
+        )
+        Text("播放缓存位置", color = AppColors.textSecondary, fontSize = 13.sp)
+        Text(
+            text = controller.playbackCacheLocation(),
+            color = AppColors.textTertiary,
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+        )
+        if (!confirmClear) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FormatChip(label = "清除播放缓存", selected = false) {
+                    confirmClear = true
+                    clearedNotice = false
+                }
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(AppColors.surfaceControl)
+                    .border(1.dp, AppColors.divider, RoundedCornerShape(16.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "清除播放缓存后，再次播放视频时需要重新加载。确定要清除全部播放缓存吗？",
+                    color = AppColors.textSecondary,
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FormatChip(label = "取消", selected = false) { confirmClear = false }
+                    FormatChip(label = "确定清除", selected = true) {
+                        confirmClear = false
+                        clearedNotice = true
+                        controller.clearPlaybackCache()
+                    }
+                }
+            }
+        }
+        if (clearedNotice) {
+            Text(
+                text = "播放缓存已清除",
+                color = AppColors.brandBlue,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
     }
-
-    AdvancedSwitchRow(
-        title = "显示视频详细信息",
-        checked = state.showVideoDetails,
-        onCheckedChange = { controller.setShowVideoDetails(it) },
-    )
-    if (state.showVideoDetails) {
-        VideoDetails(state, controller)
-    }
-    AdvancedSwitchRow(
-        title = "杜比视界直通",
-        checked = state.dolbyVision,
-        onCheckedChange = { controller.setDolbyVision(it) },
-    )
-    AdvancedSwitchRow(
-        title = "网盘 / STRM 走 NAS 代理",
-        description = "关闭时优先 302 直连；直连转圈或内网 STRM 不可达时开启",
-        checked = state.useNasLocal,
-        onCheckedChange = { controller.setUseNasLocal(it) },
-    )
 }
 
 @Composable

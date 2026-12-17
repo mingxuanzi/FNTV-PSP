@@ -8,11 +8,16 @@ import androidx.media3.datasource.DataSource
 import com.pico.spatial.core.ecs.video.CypressMediaPlayer
 import com.pico.spatial.core.ecs.video.CypressMediaPlayerCallback
 import com.pico.spatial.core.ecs.video.CypressMediaPlayerErrorCode
+import com.qiaokes.fntv.spatial.data.cache.PlaybackCacheManager
+import com.qiaokes.fntv.spatial.data.cache.PlaybackCacheSession
+import com.qiaokes.fntv.spatial.data.cache.PlaybackCacheStats
 import com.qiaokes.fntv.spatial.data.local.ConfigStore
 import com.qiaokes.fntv.spatial.data.remote.FntvOkHttpDataSource
 import com.qiaokes.fntv.spatial.data.remote.LocalPlaybackProxy
+import com.qiaokes.fntv.spatial.data.remote.PlaybackCacheDataSource
 import com.qiaokes.fntv.spatial.data.repository.MediaRepository
 import com.qiaokes.fntv.spatial.data.repository.PlaybackPlan
+import com.qiaokes.fntv.spatial.domain.model.CloudStorageInfo
 import com.qiaokes.fntv.spatial.domain.model.DecoderMode
 import com.qiaokes.fntv.spatial.domain.model.PlaybackQualityOption
 import com.qiaokes.fntv.spatial.domain.model.SmartSrProfile
@@ -85,6 +90,7 @@ data class PlayerUiState(
     val plan: PlaybackPlan? = null,
     val format: VideoFormat = VideoFormat.AUTO,
     val playing: Boolean = false,
+    val autoPlayPending: Boolean = false,
     val volume: Float = 0.7f,
     val brightness: Float = 1.0f,
     val ambientLightEnabled: Boolean = true,
@@ -92,6 +98,10 @@ data class PlayerUiState(
     val videoSaturation: Float = 0.5f,
     val videoContrast: Float = 0.5f,
     val highNitsClip: Int = 0,
+    val colorVivid: Float = 0.15f,
+    val hdrDarkDetail: Boolean = true,
+    val highBitDepth: Boolean = true,
+    val spatialAudio: Boolean = false,
     val speed: Float = 1.0f,
     val error: String? = null,
     val subtitleText: String = "",
@@ -124,6 +134,8 @@ data class PlayerUiState(
     val showVideoDetails: Boolean = false,
     val dolbyVision: Boolean = false,
     val useNasLocal: Boolean = false,
+    val playbackCacheEnabled: Boolean = true,
+    val playbackCacheCapacityGb: Int = 5,
     val stereo3DLevel: Stereo3DLevel = Stereo3DLevel.OFF,
     val depthModel: DepthModel = DepthModel.DEFAULT,
     val superResolutionMode: SuperResolutionMode = SuperResolutionMode.OFF,
@@ -163,9 +175,13 @@ class PlayerController(
     private val repository: MediaRepository,
     private val configStore: ConfigStore,
     private val proxy: LocalPlaybackProxy,
+    private val cacheManager: PlaybackCacheManager? = null,
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    val playbackCacheStats: StateFlow<PlaybackCacheStats> =
+        cacheManager?.stats ?: MutableStateFlow(PlaybackCacheStats()).asStateFlow()
 
     private fun savedActiveStereoPreset(): Stereo3DLevel {
         val parsed = Stereo3DLevel.fromStored(configStore.getStereo3DLevel())
@@ -184,6 +200,10 @@ class PlayerController(
         videoSaturation = configStore.getVideoSaturation(),
         videoContrast = configStore.getVideoContrast(),
         highNitsClip = configStore.getHighNitsClip(),
+        colorVivid = configStore.getColorVivid(),
+        hdrDarkDetail = configStore.getHdrDarkDetail(),
+        highBitDepth = configStore.getHighBitDepth(),
+        spatialAudio = configStore.getSpatialAudio(),
         subtitle3DDistance = configStore.getSubtitle3DDistance(),
         subtitleSettings = configStore.getSubtitleSettings(),
         format = format,
@@ -199,6 +219,8 @@ class PlayerController(
         showVideoDetails = configStore.getShowVideoDetails(),
         dolbyVision = configStore.getDolbyVision(),
         useNasLocal = configStore.getUseNasLocal(),
+        playbackCacheEnabled = configStore.getPlaybackCacheEnabled(),
+        playbackCacheCapacityGb = configStore.getPlaybackCacheCapacityGb(),
         stereo3DLevel = Stereo3DLevel.OFF,
         depthModel = DepthModel.fromStored(configStore.getDepthModel()),
         superResolutionMode = SuperResolutionMode.fromStored(configStore.getSuperResolutionMode()),
@@ -234,6 +256,9 @@ class PlayerController(
         private set
 
     @Volatile
+    private var desiredAutoPlay: Boolean = true
+
+    @Volatile
     internal var stereoEngine: Stereo2D3DPlaybackEngine? = null
         private set
 
@@ -246,6 +271,8 @@ class PlayerController(
     private var lastReportAt = 0L
     private var lastEnabledSubtitleGuid: String? = null
     private var proxyUrl: String? = null
+    private var cacheSession: PlaybackCacheSession? = null
+    private var directDataSourceFactory: FntvOkHttpDataSource.Factory? = null
     private var generation = 0
     private var pendingSubtitleQuery: String? = null
     private var subtitlePlan: PlaybackPlan? = null
@@ -386,6 +413,7 @@ class PlayerController(
             lastTranscodeRecoveryAtMs = 0L
         }
         releasePlayer()
+        desiredAutoPlay = true
         // Opening a new item must always re-detect its format. The previous
         // item's VR/SBS override is only reused when the caller passes it
         // explicitly (next episode, source or subtitle switch).
@@ -399,6 +427,7 @@ class PlayerController(
             phase = PlayerPhase.LOADING,
             plan = null,
             playing = false,
+            autoPlayPending = true,
             error = null,
             subtitleText = "",
             subtitleBitmap = null,
@@ -450,19 +479,59 @@ class PlayerController(
                 val useExoEngine = resolvedFormat != VideoFormat.MV_HEVC_3D
                 val directVrMode = resolvedFormat.isImmersive
                 val isHls = plan.target.isHlsStream
+                val directFactory = if (!plan.isDemo) {
+                    FntvOkHttpDataSource.Factory(
+                        client = proxy.sharedRelayClient(),
+                        cloudProbeClient = proxy.cloudProbeClient(),
+                        primary = plan.target,
+                        fallback = plan.fallbackTarget,
+                    )
+                } else {
+                    null
+                }
+                val cacheManagerForPlay = cacheManager
+                val newCacheSession = if (
+                    directFactory != null &&
+                    cacheManagerForPlay != null &&
+                    cacheManagerForPlay.enabled &&
+                    !bypassProgressiveCache(plan)
+                ) {
+                    cacheManagerForPlay.createSession(
+                        identity = playbackCacheIdentity(plan),
+                        primary = plan.target,
+                        fallback = plan.fallbackTarget,
+                        upstreamFactory = directFactory,
+                    ).also { createdSession ->
+                        if (plan.contentLength > 0L) {
+                            createdSession.noteProgressiveTotalLength(plan.contentLength)
+                        }
+                        if (!isHls && (startPositionSec ?: plan.startPositionSec) <= 0) {
+                            createdSession.warmStartInitialBlock()
+                        }
+                    }
+                } else {
+                    null
+                }
+                directDataSourceFactory = directFactory
+                cacheSession = newCacheSession
                 // Direct Play on ExoPlayer connects straight to the NAS/cloud via
                 // pooled Keep-Alive OkHttp (zero loopback hop). HLS transcode and
                 // CypressMediaPlayer (MV-HEVC) use the Keep-Alive loopback proxy.
                 val needsLocalProxy = !useExoEngine || isHls
                 val registeredUrl = if (needsLocalProxy) {
                     withContext(Dispatchers.IO) {
-                        proxy.register(plan.target, plan.fallbackTarget)
+                        proxy.register(plan.target, plan.fallbackTarget, newCacheSession)
                     }
                 } else {
                     plan.target.url
                 }
                 if (currentGeneration != generation) {
                     if (needsLocalProxy) runCatching { proxy.unregister(registeredUrl) }
+                    if (cacheSession === newCacheSession) {
+                        cacheSession = null
+                        directDataSourceFactory = null
+                    }
+                    runCatching { newCacheSession?.close() }
                     return@launch
                 }
                 proxyUrl = if (needsLocalProxy) registeredUrl else null
@@ -508,9 +577,12 @@ class PlayerController(
                     )
                 }
 
+                val shouldAutoPlay = desiredAutoPlay
                 _state.value = _state.value.copy(
-                    phase = PlayerPhase.PREPARED,
+                    phase = if (shouldAutoPlay) PlayerPhase.LOADING else PlayerPhase.PAUSED,
                     plan = plan,
+                    playing = false,
+                    autoPlayPending = shouldAutoPlay,
                     format = if (effectiveStereoLevel.isEnabled) VideoFormat.MONO_2D else resolvedFormat,
                     vrProjection = plan.vrProjection,
                     stereo3DLevel = effectiveStereoLevel,
@@ -559,6 +631,7 @@ class PlayerController(
                 _state.value = _state.value.copy(
                     phase = PlayerPhase.ERROR,
                     playing = false,
+                    autoPlayPending = false,
                     error = error.message ?: "播放准备失败",
                 )
                 releasePlayerInternal(keepError = true)
@@ -606,8 +679,21 @@ class PlayerController(
         val cypress = player
         val cinema = stereoEngine
         if (cypress == null && cinema == null) return
+        desiredAutoPlay = true
+        if (!prepared) {
+            if (cinema != null) {
+                runCatching { cinema.play() }
+            }
+            _state.value = value.copy(
+                phase = PlayerPhase.LOADING,
+                playing = false,
+                autoPlayPending = true,
+                endedWithNext = false,
+            )
+            return
+        }
         when (value.phase) {
-            PlayerPhase.PAUSED, PlayerPhase.PREPARED, PlayerPhase.ENDED -> {
+            PlayerPhase.PAUSED, PlayerPhase.PREPARED, PlayerPhase.LOADING, PlayerPhase.ENDED -> {
                 if (value.phase == PlayerPhase.ENDED && value.endedWithNext) {
                     nextEpisode()
                     return
@@ -615,13 +701,17 @@ class PlayerController(
                 if (value.phase == PlayerPhase.ENDED) {
                     seekTo(0L)
                 }
-                if (!prepared && cypress != null) return
                 if (cinema != null) {
                     runCatching { cinema.play() }
                 } else {
                     runCatching { cypress?.play() }
                 }
-                _state.value = value.copy(phase = PlayerPhase.PLAYING, playing = true, endedWithNext = false)
+                _state.value = value.copy(
+                    phase = PlayerPhase.PLAYING,
+                    playing = true,
+                    autoPlayPending = false,
+                    endedWithNext = false,
+                )
             }
             else -> Unit
         }
@@ -631,13 +721,18 @@ class PlayerController(
         val cypress = player
         val cinema = stereoEngine
         if (cypress == null && cinema == null) return
+        desiredAutoPlay = false
         if (cinema != null) {
             runCatching { cinema.pause() }
-        } else {
+        } else if (prepared) {
             runCatching { cypress?.pause() }
         }
-        _state.value = _state.value.copy(phase = PlayerPhase.PAUSED, playing = false)
-        if (report) reportProgress(force = true)
+        _state.value = _state.value.copy(
+            phase = if (prepared) PlayerPhase.PAUSED else PlayerPhase.LOADING,
+            playing = false,
+            autoPlayPending = false,
+        )
+        if (report && prepared) reportProgress(force = true)
     }
 
     fun seekTo(positionMs: Long) {
@@ -729,6 +824,67 @@ class PlayerController(
         pushColorAdjustments()
     }
 
+    fun setColorVivid(value: Float) {
+        val v = value.coerceIn(0f, 1f)
+        configStore.setColorVivid(v)
+        _state.value = _state.value.copy(colorVivid = v)
+        pushColorAdjustments()
+    }
+
+    fun setHdrDarkDetail(enabled: Boolean) {
+        if (_state.value.hdrDarkDetail == enabled) return
+        configStore.setHdrDarkDetail(enabled)
+        _state.value = _state.value.copy(hdrDarkDetail = enabled)
+        pushColorAdjustments()
+    }
+
+    fun setHighBitDepth(enabled: Boolean) {
+        if (_state.value.highBitDepth == enabled) return
+        configStore.setHighBitDepth(enabled)
+        _state.value = _state.value.copy(highBitDepth = enabled)
+        pushColorAdjustments()
+    }
+
+    fun setSpatialAudio(enabled: Boolean) {
+        if (_state.value.spatialAudio == enabled) return
+        configStore.setSpatialAudio(enabled)
+        _state.value = _state.value.copy(spatialAudio = enabled)
+        val engine = stereoEngine
+        val phase = _state.value.phase
+        if (engine != null && _state.value.plan != null &&
+            phase in setOf(PlayerPhase.LOADING, PlayerPhase.PREPARED, PlayerPhase.PLAYING, PlayerPhase.PAUSED)
+        ) {
+            // AudioCapabilities / AudioProcessor chain / AudioTrackProvider are
+            // fixed when ExoPlayer's AudioSink is built. Reopen at the same
+            // position so toggling spatial audio takes effect immediately and
+            // never leaves the quiet spatial sink active after switching it off.
+            runCatching {
+                switchPlaybackBackendInPlace(
+                    useCinemaEngine = true,
+                    directSurfaceMode = engine.directSurfaceMode,
+                    nativeStereoLayout = if (_state.value.ai2dTo3dActive) StereoMode.MONO else _state.value.effectiveFormat().stereo,
+                )
+            }
+        } else {
+            runCatching { engine?.updateSpatialAudioEnabled(enabled) }
+        }
+    }
+
+    @Volatile
+    private var spatialAudioEntity: com.pico.spatial.core.ecs.Entity? = null
+
+    fun setSpatialAudioEntity(entity: com.pico.spatial.core.ecs.Entity?) {
+        spatialAudioEntity = entity
+        runCatching { stereoEngine?.updateSpatialAudioEntity(entity) }
+    }
+
+    fun clearSpatialAudioEntity(entity: com.pico.spatial.core.ecs.Entity) {
+        if (spatialAudioEntity === entity) {
+            spatialAudioEntity = null
+            runCatching { stereoEngine?.updateSpatialAudioEntity(null) }
+        }
+    }
+
     fun setSubtitleSettings(settings: SubtitleSettings) {
         val next = settings.bounded()
         val previous = _state.value.subtitleSettings
@@ -751,11 +907,17 @@ class PlayerController(
         configStore.setVideoSaturation(0.5f)
         configStore.setVideoContrast(0.5f)
         configStore.setHighNitsClip(0)
+        configStore.setColorVivid(0.15f)
+        configStore.setHdrDarkDetail(true)
+        configStore.setHighBitDepth(true)
         _state.value = _state.value.copy(
             hdrBrightness = 0.5f,
             videoSaturation = 0.5f,
             videoContrast = 0.5f,
             highNitsClip = 0,
+            colorVivid = 0.15f,
+            hdrDarkDetail = true,
+            highBitDepth = true,
         )
         pushColorAdjustments()
     }
@@ -768,6 +930,9 @@ class PlayerController(
                 saturation = s.videoSaturation,
                 contrast = s.videoContrast,
                 highNitsClip = s.highNitsClip,
+                colorVivid = s.colorVivid,
+                hdrDarkDetail = s.hdrDarkDetail,
+                highBitDepth = s.highBitDepth,
             )
         }
     }
@@ -995,6 +1160,26 @@ class PlayerController(
         restartCurrent()
     }
 
+    fun setPlaybackCacheEnabled(enabled: Boolean) {
+        if (_state.value.playbackCacheEnabled == enabled) return
+        configStore.setPlaybackCacheEnabled(enabled)
+        cacheManager?.setEnabled(enabled)
+        _state.value = _state.value.copy(playbackCacheEnabled = enabled)
+    }
+
+    fun setPlaybackCacheCapacityGb(gb: Int) {
+        val value = gb.coerceIn(
+            PlaybackCacheManager.MIN_CAPACITY_GB,
+            PlaybackCacheManager.MAX_CAPACITY_GB,
+        )
+        if (_state.value.playbackCacheCapacityGb == value) return
+        configStore.setPlaybackCacheCapacityGb(value)
+        cacheManager?.setCapacityGb(value)
+        _state.value = _state.value.copy(playbackCacheCapacityGb = value)
+    }
+
+    fun playbackCacheLocation(): String = cacheManager?.rootDir?.absolutePath.orEmpty()
+
     fun setUseNasLocal(value: Boolean) {
         if (_state.value.useNasLocal == value) return
         configStore.setUseNasLocal(value)
@@ -1014,6 +1199,10 @@ class PlayerController(
                 )
             }
         }
+    }
+
+    fun clearPlaybackCache() {
+        cacheManager?.clearCache()
     }
 
     private fun restartCurrent() {
@@ -1309,12 +1498,45 @@ class PlayerController(
     private fun playbackDataSource(plan: PlaybackPlan, isHls: Boolean): DataSource.Factory? = when {
         plan.isDemo -> DataSource.Factory { AssetDataSource(appContext) }
         isHls -> null
-        else -> FntvOkHttpDataSource.Factory(
-            client = proxy.sharedRelayClient(),
-            cloudProbeClient = proxy.cloudProbeClient(),
-            primary = plan.target,
-            fallback = plan.fallbackTarget,
-        )
+        else -> {
+            val base = directDataSourceFactory ?: FntvOkHttpDataSource.Factory(
+                client = proxy.sharedRelayClient(),
+                cloudProbeClient = proxy.cloudProbeClient(),
+                primary = plan.target,
+                fallback = plan.fallbackTarget,
+            ).also { directDataSourceFactory = it }
+            val session = cacheSession
+            if (session != null) PlaybackCacheDataSource.Factory(base, session) else base
+        }
+    }
+
+    private fun playbackCacheIdentity(plan: PlaybackPlan): String {
+        val media = plan.playInfo.guid.ifBlank { plan.playInfo.mediaGuid }
+            .ifBlank { plan.itemGuid }
+        val targetKey = if (plan.isTranscoding) {
+            "transcode:${plan.transcodeResolution}:${plan.transcodeBitrate}:${plan.selectedQualityId}"
+        } else {
+            val raw = plan.target.url.substringBefore('?')
+            val canonical = runCatching {
+                java.net.URI(raw).let { "${it.host.orEmpty()}${it.path.orEmpty()}" }
+            }.getOrDefault(raw)
+            "direct:$canonical"
+        }
+        return listOf(plan.itemGuid, media, plan.sourceIndex, plan.selectedQualityId, targetKey)
+            .joinToString("|")
+    }
+
+    /**
+     * 115 cloud direct playback paces separate Range opens to one request per
+     * second, which caps block-based caching near 80 Mbps. Keep very high
+     * bitrate remuxes on the original single-stream path; everything else
+     * (including ordinary 4K/1080p) still goes through the playback cache.
+     */
+    private fun bypassProgressiveCache(plan: PlaybackPlan): Boolean {
+        if (plan.target.isHlsStream || !plan.target.isCloudDirect) return false
+        if (plan.target.cloudType != CloudStorageInfo.TYPE_115) return false
+        val bitrate = plan.videoTracks.getOrNull(plan.sourceIndex)?.bitrate ?: 0L
+        return bitrate > 60_000_000L
     }
 
     private fun startCinemaEngine(
@@ -1331,8 +1553,9 @@ class PlayerController(
     ) {
         val isHls = plan.target.isHlsStream
         val track = plan.videoTracks.getOrNull(plan.sourceIndex)
-        val startPaused = _state.value.phase == PlayerPhase.PAUSED
-        val engine = Stereo2D3DPlaybackEngine(
+        val startPaused = !desiredAutoPlay
+        lateinit var engine: Stereo2D3DPlaybackEngine
+        engine = Stereo2D3DPlaybackEngine(
             context = appContext,
             depthModel = _state.value.depthModel,
             startPaused = startPaused,
@@ -1344,9 +1567,14 @@ class PlayerController(
                         if (durationMs > 0L) {
                             _progress.value = _progress.value.copy(durationMs = durationMs)
                         }
+                        val autoPlay = desiredAutoPlay && engine.shouldPlayWhenReady
+                        if (autoPlay) {
+                            runCatching { engine.play() }
+                        }
                         _state.value = _state.value.copy(
-                            phase = if (startPaused) PlayerPhase.PAUSED else PlayerPhase.PLAYING,
-                            playing = !startPaused,
+                            phase = if (autoPlay) PlayerPhase.PLAYING else PlayerPhase.PAUSED,
+                            playing = autoPlay,
+                            autoPlayPending = false,
                             videoWidth = if (videoWidth > 0) videoWidth else _state.value.videoWidth,
                             videoHeight = if (videoHeight > 0) videoHeight else _state.value.videoHeight,
                         )
@@ -1359,7 +1587,11 @@ class PlayerController(
                 override fun onStarted() {
                     scope.launch {
                         if (currentGeneration != generation) return@launch
-                        _state.value = _state.value.copy(phase = PlayerPhase.PLAYING, playing = true)
+                        _state.value = _state.value.copy(
+                            phase = PlayerPhase.PLAYING,
+                            playing = true,
+                            autoPlayPending = false,
+                        )
                     }
                 }
 
@@ -1367,7 +1599,11 @@ class PlayerController(
                     scope.launch {
                         if (currentGeneration != generation) return@launch
                         if (_state.value.phase == PlayerPhase.PLAYING) {
-                            _state.value = _state.value.copy(phase = PlayerPhase.PAUSED, playing = false)
+                            _state.value = _state.value.copy(
+                                phase = PlayerPhase.PAUSED,
+                                playing = false,
+                                autoPlayPending = false,
+                            )
                         }
                     }
                 }
@@ -1535,6 +1771,7 @@ class PlayerController(
             },
         )
         stereoEngine = engine
+        engine.updateSpatialAudioEntity(spatialAudioEntity)
         // A direct source contains all tracks. The NAS only applies audio_guid
         // itself when transcoding, so also pass the plan to the local player.
         if (!plan.isTranscoding && plan.audioTracks.size > 1 && audioGuid.isNotBlank()) {
@@ -1560,6 +1797,10 @@ class PlayerController(
             videoSaturation = _state.value.videoSaturation,
             videoContrast = _state.value.videoContrast,
             highNitsClip = _state.value.highNitsClip,
+            colorVivid = _state.value.colorVivid,
+            hdrDarkDetail = _state.value.hdrDarkDetail,
+            highBitDepth = _state.value.highBitDepth,
+            spatialAudioEnabled = _state.value.spatialAudio,
             subtitle3DDistance = _state.value.subtitle3DDistance,
             subtitleSettings = _state.value.subtitleSettings,
             directSurfaceMode = directSurfaceMode,
@@ -1582,6 +1823,8 @@ class PlayerController(
         nativeStereoLayout: StereoMode = _state.value.effectiveFormat().stereo,
     ) {
         val plan = _state.value.plan ?: return
+        val keepAutoPlay = desiredAutoPlay || _state.value.playing
+        desiredAutoPlay = keepAutoPlay
         val resumePosMs = _progress.value.positionMs.coerceAtLeast(0L)
         val volume = _state.value.volume
         val nextGen = ++generation
@@ -1602,7 +1845,7 @@ class PlayerController(
         try {
             if (useCinemaEngine) {
                 val url = if (isHls) {
-                    proxyUrl ?: proxy.register(plan.target, plan.fallbackTarget).also { proxyUrl = it }
+                    proxyUrl ?: proxy.register(plan.target, plan.fallbackTarget, cacheSession).also { proxyUrl = it }
                 } else {
                     plan.target.url
                 }
@@ -1619,7 +1862,7 @@ class PlayerController(
                     audioGuid = _state.value.selectedAudioGuid ?: plan.selectedAudioGuid,
                 )
             } else {
-                val url = proxyUrl ?: proxy.register(plan.target, plan.fallbackTarget).also { proxyUrl = it }
+                val url = proxyUrl ?: proxy.register(plan.target, plan.fallbackTarget, cacheSession).also { proxyUrl = it }
                 startCypressPlayer(
                     registeredUrl = url,
                     volume = volume,
@@ -1627,7 +1870,9 @@ class PlayerController(
                 )
             }
             _state.value = _state.value.copy(
-                phase = PlayerPhase.PREPARED,
+                phase = if (keepAutoPlay) PlayerPhase.LOADING else PlayerPhase.PAUSED,
+                playing = false,
+                autoPlayPending = keepAutoPlay,
                 error = null,
                 backendGeneration = nextGen,
             )
@@ -1647,20 +1892,24 @@ class PlayerController(
     }
 
     private fun maybeStart() {
-        if (!hasAttachedSurface() || !prepared) return
-        if (_state.value.phase != PlayerPhase.PREPARED) return
+        if (!hasAttachedSurface() || !prepared || !desiredAutoPlay) return
+        if (_state.value.phase != PlayerPhase.PREPARED && _state.value.phase != PlayerPhase.LOADING) return
         val current = player ?: return
         val startGen = generation
         scope.launch {
-            if (startGen != generation) return@launch
+            if (startGen != generation || !desiredAutoPlay) return@launch
             if (startPositionMs > 0L) {
                 runCatching { current.seekTo(startPositionMs) }
                 delay(120)
             }
-            if (startGen != generation) return@launch
+            if (startGen != generation || !desiredAutoPlay) return@launch
             runCatching {
                 current.play()
-                _state.value = _state.value.copy(phase = PlayerPhase.PLAYING, playing = true)
+                _state.value = _state.value.copy(
+                    phase = PlayerPhase.PLAYING,
+                    playing = true,
+                    autoPlayPending = false,
+                )
             }
         }
     }
@@ -1678,15 +1927,20 @@ class PlayerController(
                     if (duration > 0L) {
                         _progress.value = _progress.value.copy(durationMs = duration)
                     }
+                    val autoPlay = desiredAutoPlay
                     _state.value = _state.value.copy(
-                        phase = PlayerPhase.PREPARED,
+                        phase = if (autoPlay) PlayerPhase.PREPARED else PlayerPhase.PAUSED,
+                        playing = false,
+                        autoPlayPending = autoPlay,
                         videoWidth = if (vw > 0) vw else _state.value.videoWidth,
                         videoHeight = if (vh > 0) vh else _state.value.videoHeight,
                     )
                     if (_state.value.plan?.let { it.isTranscoding && !it.playLink.isNullOrBlank() } == true) {
                         reportProgress(force = false, keepAlive = true)
                     }
-                    maybeStart()
+                    if (autoPlay) {
+                        maybeStart()
+                    }
                     if (!hasAttachedSurface() && startPositionMs > 0L) {
                         runCatching { current.seekTo(startPositionMs) }
                     }
@@ -1697,7 +1951,11 @@ class PlayerController(
                 scope.launch {
                     if (currentGeneration != generation) return@launch
                     Log.i(TAG, "onStarted")
-                    _state.value = _state.value.copy(phase = PlayerPhase.PLAYING, playing = true)
+                    _state.value = _state.value.copy(
+                        phase = PlayerPhase.PLAYING,
+                        playing = true,
+                        autoPlayPending = false,
+                    )
                 }
             }
 
@@ -1798,8 +2056,9 @@ class PlayerController(
                 Log.i(TAG, "Direct stream resolved to HLS playlist; switching engine to HLS mode in place")
                 val updatedPlan = activePlan.copy(target = error.resolvedHlsTarget)
                 proxyUrl?.let { runCatching { proxy.unregister(it) } }
+                cacheSession?.onCacheDisabled()
                 proxyUrl = withContext(Dispatchers.IO) {
-                    proxy.register(updatedPlan.target, updatedPlan.fallbackTarget)
+                    proxy.register(updatedPlan.target, updatedPlan.fallbackTarget, cacheSession)
                 }
                 if (currentGeneration != generation) return@launch
                 _state.value = _state.value.copy(plan = updatedPlan, error = null)
@@ -1939,6 +2198,24 @@ class PlayerController(
                 "track=${track?.title.orEmpty()} ext=${track?.isExternal} bitmap=${track?.isBitmap} " +
                 "hls=$isHlsTarget",
         )
+
+        // Fast path: Direct Play embedded container subtitles (SRT/ASS/VTT/PGS) are
+        // extracted directly by Media3 ExoPlayer. Skip the futile /subtitle/dl HTTP
+        // round trip (which only serves external sidecars and wastes 150-300ms+).
+        if (!isHlsTarget && track != null && !track.isExternal && stereoEngine != null) {
+            val embeddedIndex = plan.subtitleTracks
+                .filter { !it.isExternal }
+                .indexOfFirst { it.guid == track.guid }
+            embeddedSubtitleActive = true
+            stereoEngine?.selectEmbeddedSubtitle(
+                enabled = true,
+                preferredIndex = embeddedIndex,
+                preferredLanguage = track.language,
+                preferredLabel = track.title,
+            )
+            Log.i(TAG, "subtitle enabled via ExoPlayer embedded track index=$embeddedIndex (${track.title})")
+            return
+        }
 
         subtitleLoadJob = scope.launch {
             // 1. Only inspect the HLS master playlist for embedded tracks. An
@@ -2300,6 +2577,9 @@ class PlayerController(
         pendingSeekDeadlineMs = 0L
         proxyUrl?.let { runCatching { proxy.unregister(it) } }
         proxyUrl = null
+        cacheSession?.let { session -> runCatching { session.close() } }
+        cacheSession = null
+        directDataSourceFactory = null
         subtitleGeneration++
         cancelAllSubtitleJobs()
         subtitlePlan = null
@@ -2315,6 +2595,7 @@ class PlayerController(
                 phase = PlayerPhase.IDLE,
                 plan = null,
                 playing = false,
+                autoPlayPending = false,
                 subtitleText = "",
                 endedWithNext = false,
                 videoWidth = 0,

@@ -6,6 +6,7 @@ import com.qiaokes.fntv.spatial.domain.model.Stereo3DLevel
 import com.qiaokes.fntv.spatial.domain.model.SubtitleSettings
 import com.qiaokes.fntv.spatial.domain.model.SuperResolutionMode
 import com.qiaokes.fntv.spatial.domain.model.VideoFormat
+import com.qiaokes.fntv.spatial.ui.player.PlayerPhase
 import com.qiaokes.fntv.spatial.ui.player.PlayerUiState
 import com.qiaokes.fntv.spatial.ui.player.eyeAspect
 import com.qiaokes.fntv.spatial.ui.player.stageSurface
@@ -20,6 +21,7 @@ class PlayerPresentationTest {
     @Test
     fun controlsAndSubtitlesDoNotInvalidateTheWindowVideo() {
         val changed = base.copy(
+            phase = PlayerPhase.PLAYING, autoPlayPending = true,
             playing = true, locked = true, brightness = 0.75f,
             subtitleText = "第一行\n第二行", subtitleSettings = SubtitleSettings(heightPercent = 35, fontSizePercent = 150),
             subtitleBitmapPosition = 0.1f, subtitleBitmapSize = 0.8f, subtitleBitmapHeight = 0.2f,

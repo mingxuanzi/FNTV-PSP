@@ -2,15 +2,38 @@ package com.qiaokes.fntv.spatial.data.remote
 
 import android.util.Base64
 import android.util.Log
+import com.qiaokes.fntv.spatial.data.cache.CacheBlockTee
+import com.qiaokes.fntv.spatial.data.cache.PlaybackCacheManager
+import com.qiaokes.fntv.spatial.data.cache.PlaybackCacheSession
+import com.qiaokes.fntv.spatial.data.cache.PlaybackDiskCache
+import com.qiaokes.fntv.spatial.data.cache.boundedRangeEnd
+import com.qiaokes.fntv.spatial.data.cache.canonicalCacheResource
+import com.qiaokes.fntv.spatial.data.cache.guessCachedContentType
+import com.qiaokes.fntv.spatial.data.cache.parseCacheByteRange
+import com.qiaokes.fntv.spatial.data.cache.parseContentRangeInfo
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.ConnectionPool
 import okhttp3.CookieJar
 import okhttp3.Dispatcher
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.BufferedOutputStream
 import java.io.BufferedReader
+import java.io.File
+import java.io.FileInputStream
+import java.io.IOException
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -21,6 +44,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlin.math.min
 
 /**
  * A tiny loopback HTTP proxy.
@@ -32,8 +57,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  * playlists from the server-side compatibility transcode (or HLS STRM sources)
  * so every segment is fetched through the same authenticated loopback session.
  */
-class LocalPlaybackProxy(private val http: FntvHttp) {
+class LocalPlaybackProxy(
+    private val http: FntvHttp,
+    private val cacheManager: PlaybackCacheManager? = null,
+) {
     private val sessions = ConcurrentHashMap<String, ProxySession>()
+    private val cacheScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pool = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "fntv-playback-proxy").apply { isDaemon = true }
     }
@@ -66,6 +95,13 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
     private val cloudProbeClient = relayClient.newBuilder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    /** Loopback client used by background HLS segment prefetchers. */
+    private val prefetchClient = relayClient.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
     /** Shared high-concurrency OkHttpClient with Keep-Alive for direct ExoPlayer streaming. */
@@ -114,23 +150,37 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
         return port
     }
 
-    fun register(target: StreamTarget, fallback: StreamTarget? = null): String {
+    internal fun register(
+        target: StreamTarget,
+        fallback: StreamTarget? = null,
+        cacheSession: PlaybackCacheSession? = null,
+    ): String {
         val port = start()
         val token = UUID.randomUUID().toString().replace("-", "")
-        sessions[token] = ProxySession(token, target, fallback)
+        sessions[token] = ProxySession(token, target, fallback, cacheSession)
         return "http://127.0.0.1:$port/play/$token"
     }
 
     fun unregister(tokenOrUrl: String) {
         val token = tokenOrUrl.substringAfterLast('/').substringBefore('?')
-        sessions.remove(token)
+        val removed = sessions.remove(token)
+        if (removed != null) cancelProxySession(removed)
     }
 
     fun stop() {
+        sessions.values.forEach { cancelProxySession(it) }
         sessions.clear()
         runCatching { serverSocket?.close() }
         serverSocket = null
         port = 0
+    }
+
+    private fun cancelProxySession(session: ProxySession) {
+        session.hlsPrefetchJob?.cancel()
+        session.hlsPrefetchJob = null
+        session.hlsPrefetchCalls.values.forEach { call -> runCatching { call.cancel() } }
+        session.hlsPrefetchCalls.clear()
+        session.hlsPrefetching.clear()
     }
 
     private fun handle(client: Socket) {
@@ -149,6 +199,7 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
             val path = parts[1]
             var range: String? = null
             var ifRange: String? = null
+            var isPrefetchRequest = false
             while (true) {
                 val line = reader.readLine() ?: break
                 if (line.isBlank()) break
@@ -159,6 +210,7 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
                 when (name) {
                     "range" -> range = value
                     "if-range" -> ifRange = value
+                    "x-fntv-prefetch" -> isPrefetchRequest = true
                 }
             }
             if (method != "GET" && method != "HEAD") {
@@ -211,6 +263,30 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
             }
 
             val output = BufferedOutputStream(socket.getOutputStream(), 256 * 1024)
+            val activeCacheManager = cacheManager
+            val cacheActive = activeCacheManager != null &&
+                activeCacheManager.enabled &&
+                session.cacheSession?.cacheEnabled() == true
+            val hlsEntry = if (subResource) session.hlsEntryFor(subPath) else null
+
+            if (hlsEntry != null && cacheActive && !isPrefetchRequest) {
+                session.hlsPrefetchCalls.remove(hlsEntry.index)?.let { call ->
+                    runCatching { call.cancel() }
+                }
+                session.hlsCurrentIndex = hlsEntry.index
+                ensureHlsPrefetch(session)
+            }
+            if (!subResource && cacheActive &&
+                tryServeProgressiveCache(session, method, range, ifRange, output)
+            ) {
+                return
+            }
+            if (hlsEntry != null && cacheActive &&
+                tryServeCachedHlsObject(session, hlsEntry, method, range, output)
+            ) {
+                return
+            }
+
             var attemptTarget = requestTarget
             var attemptedFallback = startOnFallback
             var redirects = 0
@@ -368,6 +444,9 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
                     if (isPlaylist && method != "HEAD") {
                         val text = result.body?.string().orEmpty()
                         val rewritten = rewritePlaylist(text, token, finalUrl)
+                        if (cacheManager != null && session.cacheSession != null) {
+                            handleHlsPlaylist(session, text, finalUrl)
+                        }
                         val bytes = rewritten.toByteArray(Charsets.UTF_8)
                         val headerText = buildString {
                             append("HTTP/1.1 ").append(result.code).append(' ').append(result.message.ifBlank { "OK" }).append("\r\n")
@@ -382,6 +461,45 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
                         output.flush()
                         relayed = true
                     } else {
+                        val contentRangeInfo = parseContentRangeInfo(contentRange)
+                        val responseStart = when {
+                            result.code == 206 && contentRangeInfo != null -> contentRangeInfo.start
+                            result.code == 200 -> 0L
+                            else -> -1L
+                        }
+                        val responseTotal = when {
+                            contentRangeInfo != null && contentRangeInfo.totalLength > 0L ->
+                                contentRangeInfo.totalLength
+                            result.code == 200 ->
+                                contentLength?.toLongOrNull()?.takeIf { it > 0L } ?: -1L
+                            else -> -1L
+                        }
+                        val activeCacheManager = cacheManager
+                        val activeCacheSession = session.cacheSession
+                        val cacheActiveNow = activeCacheManager != null &&
+                            activeCacheSession != null &&
+                            activeCacheManager.enabled &&
+                            activeCacheSession.cacheEnabled()
+                        val generation = activeCacheManager?.clearGeneration ?: -1L
+
+                        var tee: CacheBlockTee? = null
+                        if (cacheActiveNow && !subResource && method == "GET" &&
+                            result.code in 200..299 && responseStart >= 0L &&
+                            !isHtmlErrorResponse(contentType)
+                        ) {
+                            tee = CacheBlockTee(activeCacheSession!!, responseStart, generation)
+                            if (responseTotal > 0L) {
+                                activeCacheSession.writeProgressiveMetaIfNeeded(responseTotal, contentType)
+                            }
+                        }
+                        var objectWriter: PlaybackDiskCache.ObjectWriter? = null
+                        if (cacheActiveNow && subResource && hlsEntry != null && method == "GET" &&
+                            result.code in 200..299 && isFullSegmentRange(range) &&
+                            !isHtmlErrorResponse(contentType)
+                        ) {
+                            objectWriter = activeCacheManager!!.openCachedObjectWriter(hlsEntry.cacheKey)
+                        }
+
                         val headerText = buildString {
                             append("HTTP/1.1 ").append(result.code).append(' ').append(result.message.ifBlank { "OK" }).append("\r\n")
                             append("Content-Type: ").append(contentType).append("\r\n")
@@ -395,6 +513,10 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
                             append("\r\n")
                         }
                         output.write(headerText.toByteArray(Charsets.ISO_8859_1))
+                        var copySucceeded = method == "HEAD"
+                        val measureHls = subResource && hlsEntry != null && !isPrefetchRequest && method == "GET"
+                        val hlsMeasureStartedAt = if (measureHls) System.nanoTime() else 0L
+                        var hlsRelayedBytes = 0L
                         if (method != "HEAD") {
                             val body = result.body
                             if (body != null) {
@@ -405,14 +527,64 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
                                             val read = stream.read(buffer)
                                             if (read <= 0) break
                                             output.write(buffer, 0, read)
+                                            if (measureHls) hlsRelayedBytes += read.toLong()
+                                            tee?.write(buffer, 0, read)
+                                            val writer = objectWriter
+                                            if (writer != null) {
+                                                try {
+                                                    writer.write(buffer, 0, read)
+                                                } catch (_: Throwable) {
+                                                    objectWriter = null
+                                                    runCatching { writer.close() }
+                                                }
+                                            }
                                         }
                                     }
+                                    copySucceeded = true
                                 } catch (io: Throwable) {
                                     // Client aborted (seek/teardown): immediately cancel
                                     // the upstream call so disk/network I/O stops right away.
                                     call.cancel()
+                                    tee?.finish()
+                                    objectWriter?.let { runCatching { it.close() } }
                                     throw io
                                 }
+                            } else {
+                                copySucceeded = true
+                            }
+                        }
+                        tee?.finish()
+                        val writerToCommit = objectWriter
+                        if (writerToCommit != null) {
+                            val canCommit = activeCacheManager != null &&
+                                activeCacheSession != null &&
+                                copySucceeded &&
+                                activeCacheManager.enabled &&
+                                activeCacheSession.cacheEnabled() &&
+                                activeCacheManager.clearGeneration == generation
+                            if (canCommit) {
+                                if (writerToCommit.commit() && hlsEntry != null) {
+                                    session.hlsContentTypes[hlsEntry.cacheKey] = contentType
+                                }
+                            } else {
+                                runCatching { writerToCommit.close() }
+                            }
+                        }
+                        if (!subResource && copySucceeded && method == "GET" &&
+                            cacheActiveNow && responseTotal > 0L
+                        ) {
+                            val boundedEnd = boundedRangeEnd(range, responseTotal)
+                            if (boundedEnd != null && boundedEnd + 1L < responseTotal) {
+                                activeCacheSession!!.onPlayhead(boundedEnd + 1L)
+                            }
+                        }
+                        if (measureHls && copySucceeded && hlsRelayedBytes > 0L &&
+                            hlsMeasureStartedAt > 0L && cacheActiveNow
+                        ) {
+                            val elapsed = System.nanoTime() - hlsMeasureStartedAt
+                            if (elapsed > 0L) {
+                                session.recordHlsFetch(hlsRelayedBytes, elapsed)
+                                if (session.hlsThroughputOk()) ensureHlsPrefetch(session)
                             }
                         }
                         output.flush()
@@ -423,6 +595,322 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
                 if (relayed || !shouldRetry) break
             }
         }
+    }
+
+    private fun tryServeProgressiveCache(
+        session: ProxySession,
+        method: String,
+        range: String?,
+        ifRange: String?,
+        output: BufferedOutputStream,
+    ): Boolean {
+        if (!ifRange.isNullOrBlank()) return false
+        val manager = cacheManager ?: return false
+        if (!manager.enabled) return false
+        val cacheSession = session.cacheSession ?: return false
+        if (!cacheSession.cacheEnabled()) return false
+        val meta = cacheSession.readProgressiveMeta() ?: return false
+        val byteRange = parseCacheByteRange(range, meta.totalLength) ?: return false
+        if (!cacheSession.hasCachedRange(byteRange.start, byteRange.endInclusive)) return false
+        val bodyLength = byteRange.endInclusive - byteRange.start + 1L
+        val status = if (byteRange.partial) "206 Partial Content" else "200 OK"
+        val header = buildString {
+            append("HTTP/1.1 ").append(status).append("\r\n")
+            append("Content-Type: ").append(meta.contentType).append("\r\n")
+            append("Content-Length: ").append(bodyLength).append("\r\n")
+            append("Accept-Ranges: bytes\r\n")
+            if (byteRange.partial) {
+                append("Content-Range: bytes ")
+                    .append(byteRange.start).append('-').append(byteRange.endInclusive)
+                    .append('/').append(meta.totalLength).append("\r\n")
+            }
+            append("Cache-Control: no-store\r\n")
+            append("Connection: close\r\n")
+            append("\r\n")
+        }
+        return try {
+            output.write(header.toByteArray(Charsets.ISO_8859_1))
+            if (method == "GET") {
+                if (!cacheSession.copyCachedRange(output, byteRange.start, byteRange.endInclusive)) {
+                    // Headers were already sent; close the socket instead of
+                    // appending a second HTTP response on the same stream.
+                    return true
+                }
+            }
+            val boundedEnd = boundedRangeEnd(range, meta.totalLength)
+            if (boundedEnd != null && boundedEnd + 1L < meta.totalLength) {
+                cacheSession.onPlayhead(boundedEnd + 1L)
+            }
+            output.flush()
+            true
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    private fun tryServeCachedHlsObject(
+        session: ProxySession,
+        entry: HlsSegment,
+        method: String,
+        range: String?,
+        output: BufferedOutputStream,
+    ): Boolean {
+        val manager = cacheManager ?: return false
+        if (!manager.enabled) return false
+        val cacheSession = session.cacheSession ?: return false
+        if (!cacheSession.cacheEnabled()) return false
+        val file = manager.readCachedObject(entry.cacheKey) ?: return false
+        val totalLength = file.length()
+        if (totalLength <= 0L) return false
+        val byteRange = parseCacheByteRange(range, totalLength) ?: return false
+        val bodyLength = byteRange.endInclusive - byteRange.start + 1L
+        val contentType = session.hlsContentTypes[entry.cacheKey] ?: entry.contentTypeHint
+        val status = if (byteRange.partial) "206 Partial Content" else "200 OK"
+        val header = buildString {
+            append("HTTP/1.1 ").append(status).append("\r\n")
+            append("Content-Type: ").append(contentType).append("\r\n")
+            append("Content-Length: ").append(bodyLength).append("\r\n")
+            append("Accept-Ranges: bytes\r\n")
+            if (byteRange.partial) {
+                append("Content-Range: bytes ")
+                    .append(byteRange.start).append('-').append(byteRange.endInclusive)
+                    .append('/').append(totalLength).append("\r\n")
+            }
+            append("Cache-Control: no-store\r\n")
+            append("Connection: close\r\n")
+            append("\r\n")
+        }
+        return try {
+            output.write(header.toByteArray(Charsets.ISO_8859_1))
+            if (method == "GET") {
+                streamFileRange(file, byteRange.start, bodyLength, output)
+            }
+            output.flush()
+            true
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    private fun streamFileRange(
+        file: File,
+        start: Long,
+        length: Long,
+        output: BufferedOutputStream,
+    ) {
+        FileInputStream(file).use { input ->
+            skipFully(input, start)
+            val buffer = ByteArray(256 * 1024)
+            var remaining = length
+            while (remaining > 0L) {
+                val read = input.read(buffer, 0, min(remaining, buffer.size.toLong()).toInt())
+                if (read <= 0) break
+                output.write(buffer, 0, read)
+                remaining -= read.toLong()
+            }
+        }
+    }
+
+    private fun skipFully(input: FileInputStream, bytesToSkip: Long) {
+        var remaining = bytesToSkip
+        while (remaining > 0L) {
+            val skipped = input.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+                continue
+            }
+            if (input.read() < 0) break
+            remaining--
+        }
+    }
+
+    private fun isFullSegmentRange(rangeHeader: String?): Boolean {
+        if (rangeHeader.isNullOrBlank()) return true
+        val trimmed = rangeHeader.trim()
+        if (!trimmed.startsWith("bytes=", ignoreCase = true)) return false
+        return trimmed.substringAfter('=').trim() == "0-"
+    }
+
+    private fun handleHlsPlaylist(session: ProxySession, text: String, playlistUrl: String) {
+        if (!text.contains("#EXTINF", ignoreCase = true)) return
+        val cacheSession = session.cacheSession ?: return
+        val base = playlistUrl.substringBefore('?').substringBeforeLast('/')
+        val segments = ArrayList<HlsSegment>()
+        var pendingDuration = 0.0
+        var index = 0
+        for (rawLine in text.lineSequence()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty()) continue
+            if (trimmed.startsWith("#")) {
+                if (trimmed.startsWith("#EXTINF:", ignoreCase = true)) {
+                    pendingDuration = trimmed.substringAfter(':').substringBefore(',')
+                        .trim().toDoubleOrNull() ?: 0.0
+                }
+                continue
+            }
+            val absolute = resolvePlaylistUri(trimmed, base)
+            val subPath = proxySubPathForAbsolute(absolute)
+            val canonical = canonicalCacheResource(absolute)
+            segments += HlsSegment(
+                index = index,
+                proxySubPath = subPath,
+                cacheKey = cacheSession.hlsKey(canonical),
+                durationSec = pendingDuration.coerceAtLeast(0.0),
+                contentTypeHint = guessCachedContentType(absolute),
+            )
+            pendingDuration = 0.0
+            index++
+        }
+        if (segments.isNotEmpty()) {
+            session.updateHlsPlaylist(segments)
+        }
+    }
+
+    private fun ensureHlsPrefetch(session: ProxySession) {
+        val manager = cacheManager ?: return
+        val cacheSession = session.cacheSession ?: return
+        if (!manager.enabled || !cacheSession.cacheEnabled() || !session.hlsThroughputOk()) return
+        val generation = manager.clearGeneration
+        synchronized(session) {
+            val existing = session.hlsPrefetchJob
+            if (existing?.isActive == true && session.hlsPrefetchGeneration == generation) return
+            existing?.cancel()
+            session.hlsPrefetchGeneration = generation
+            session.hlsPrefetchJob = cacheScope.launch {
+                runHlsPrefetchLoop(session, cacheSession, generation)
+            }
+        }
+    }
+
+    private suspend fun runHlsPrefetchLoop(
+        session: ProxySession,
+        cacheSession: PlaybackCacheSession,
+        generation: Long,
+    ) {
+        val manager = cacheManager ?: return
+        while (currentCoroutineContext().isActive) {
+            if (sessions[session.token] !== session) break
+            if (!manager.enabled || !cacheSession.cacheEnabled() ||
+                manager.clearGeneration != generation
+            ) {
+                break
+            }
+            if (!session.hlsThroughputOk()) {
+                delay(500)
+                continue
+            }
+            val segments = session.hlsSegments
+            val current = session.hlsCurrentIndex
+            if (segments.isEmpty() || current < 0 || current >= segments.size) {
+                delay(300)
+                continue
+            }
+            val candidates = ArrayList<HlsSegment>()
+            var duration = 0.0
+            var cursor = current + 1
+            while (cursor < segments.size && candidates.size < HLS_MAX_PREFETCH_SEGMENTS) {
+                val segment = segments[cursor]
+                candidates += segment
+                duration += if (segment.durationSec > 0.0) segment.durationSec else 2.0
+                if (duration >= HLS_PREFETCH_WINDOW_SECONDS) break
+                cursor++
+            }
+            var next: HlsSegment? = null
+            for (segment in candidates) {
+                if (manager.hasCachedObject(segment.cacheKey)) continue
+                if (session.hlsPrefetching.add(segment.index)) {
+                    next = segment
+                    break
+                }
+            }
+            if (next == null) {
+                delay(300)
+                continue
+            }
+            var succeeded = false
+            try {
+                succeeded = prefetchHlsSegment(session, next)
+            } finally {
+                session.hlsPrefetching.remove(next.index)
+            }
+            if (!succeeded) delay(1_000)
+        }
+    }
+
+    private suspend fun prefetchHlsSegment(
+        session: ProxySession,
+        segment: HlsSegment,
+    ): Boolean {
+        val currentPort = port
+        if (currentPort <= 0) return false
+        val url = "http://127.0.0.1:$currentPort/play/${session.token}/${segment.proxySubPath}"
+        val request = Request.Builder()
+            .url(url)
+            .header("X-Fntv-Prefetch", "1")
+            .get()
+            .build()
+        return suspendCancellableCoroutine { continuation ->
+            val call = prefetchClient.newCall(request)
+            session.hlsPrefetchCalls[segment.index] = call
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (session.hlsPrefetchCalls[segment.index] === call) {
+                        session.hlsPrefetchCalls.remove(segment.index)
+                    }
+                    if (continuation.isActive) continuation.resume(false)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    var ok = false
+                    try {
+                        response.use { result ->
+                            if (result.isSuccessful) {
+                                val body = result.body
+                                if (body != null) {
+                                    body.byteStream().use { input ->
+                                        val buffer = ByteArray(64 * 1024)
+                                        while (true) {
+                                            val read = input.read(buffer)
+                                            if (read <= 0) break
+                                        }
+                                    }
+                                }
+                                ok = true
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        ok = false
+                    } finally {
+                        if (session.hlsPrefetchCalls[segment.index] === call) {
+                            session.hlsPrefetchCalls.remove(segment.index)
+                        }
+                        if (continuation.isActive) continuation.resume(ok)
+                    }
+                }
+            })
+        }
+    }
+
+    private fun resolvePlaylistUri(uri: String, base: String): String {
+        return if (uri.startsWith("http://", true) || uri.startsWith("https://", true)) {
+            uri
+        } else {
+            resolveUrl("$base/", uri)
+        }
+    }
+
+    private fun proxySubPathForAbsolute(absolute: String): String {
+        val encoded = Base64.encodeToString(
+            absolute.toByteArray(Charsets.UTF_8),
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
+        )
+        return "abs/$encoded"
+    }
+
+    private fun proxyUrlFor(uri: String, base: String, proxyBase: String): String {
+        val absolute = resolvePlaylistUri(uri, base)
+        return "$proxyBase/${proxySubPathForAbsolute(absolute)}"
     }
 
     /**
@@ -450,19 +938,6 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
             val uri = match.groupValues[1]
             "URI=\"${proxyUrlFor(uri, base, proxyBase)}\""
         }
-    }
-
-    private fun proxyUrlFor(uri: String, base: String, proxyBase: String): String {
-        val absolute = if (uri.startsWith("http://", true) || uri.startsWith("https://", true)) {
-            uri
-        } else {
-            resolveUrl("$base/", uri)
-        }
-        val encoded = Base64.encodeToString(
-            absolute.toByteArray(Charsets.UTF_8),
-            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
-        )
-        return "$proxyBase/abs/$encoded"
     }
 
     private fun resolveUrl(base: String, relative: String): String {
@@ -499,16 +974,82 @@ class LocalPlaybackProxy(private val http: FntvHttp) {
         }
     }
 
-    private data class ProxySession(
+    private data class HlsSegment(
+        val index: Int,
+        val proxySubPath: String,
+        val cacheKey: String,
+        val durationSec: Double,
+        val contentTypeHint: String,
+    )
+
+    private class ProxySession(
         val token: String,
         val primary: StreamTarget,
         val fallback: StreamTarget?,
+        val cacheSession: PlaybackCacheSession? = null,
         val preferFallback: AtomicBoolean = AtomicBoolean(false),
-    )
+    ) {
+        @Volatile
+        var hlsSegments: List<HlsSegment> = emptyList()
+
+        @Volatile
+        var hlsIndexBySubPath: Map<String, Int> = emptyMap()
+
+        @Volatile
+        var hlsCurrentIndex: Int = -1
+
+        @Volatile
+        var hlsPrefetchJob: Job? = null
+
+        @Volatile
+        var hlsPrefetchGeneration: Long = -1L
+
+        @Volatile
+        private var hlsThroughputBytesPerSec: Double = 0.0
+
+        fun hlsThroughputOk(): Boolean =
+            hlsThroughputBytesPerSec >= HLS_MIN_PREFETCH_THROUGHPUT_BYTES_PER_SEC
+
+        @Synchronized
+        fun recordHlsFetch(bytes: Long, elapsedNanos: Long) {
+            if (bytes <= 0L || elapsedNanos <= 0L) return
+            val current = bytes * 1_000_000_000.0 / elapsedNanos.toDouble()
+            hlsThroughputBytesPerSec = if (hlsThroughputBytesPerSec <= 0.0) {
+                current
+            } else {
+                hlsThroughputBytesPerSec * 0.6 + current * 0.4
+            }
+        }
+
+        val hlsPrefetching: MutableSet<Int> = ConcurrentHashMap.newKeySet()
+        val hlsPrefetchCalls: MutableMap<Int, Call> = ConcurrentHashMap()
+        val hlsContentTypes = ConcurrentHashMap<String, String>()
+
+        @Synchronized
+        fun updateHlsPlaylist(segments: List<HlsSegment>) {
+            val previous = hlsSegments.getOrNull(hlsCurrentIndex)?.proxySubPath
+            hlsSegments = segments
+            hlsIndexBySubPath = segments.associate { it.proxySubPath to it.index }
+            hlsCurrentIndex = if (previous != null) {
+                segments.firstOrNull { it.proxySubPath == previous }?.index ?: -1
+            } else {
+                -1
+            }
+        }
+
+        @Synchronized
+        fun hlsEntryFor(subPath: String): HlsSegment? {
+            val index = hlsIndexBySubPath[subPath] ?: return null
+            return hlsSegments.getOrNull(index)
+        }
+    }
 
     private companion object {
         const val TAG = "FntvPlaybackProxy"
         const val MAX_REDIRECTS = 10
+        const val HLS_PREFETCH_WINDOW_SECONDS = 40.0
+        const val HLS_MAX_PREFETCH_SEGMENTS = 12
+        const val HLS_MIN_PREFETCH_THROUGHPUT_BYTES_PER_SEC = 3.0 * 1024.0 * 1024.0
         val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
     }
 }

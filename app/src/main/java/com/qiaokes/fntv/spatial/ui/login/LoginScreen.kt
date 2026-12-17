@@ -61,6 +61,7 @@ import com.qiaokes.fntv.spatial.ui.common.Glyph
 import com.qiaokes.fntv.spatial.ui.common.Glyphs
 import com.qiaokes.fntv.spatial.ui.login.components.LoginIntro
 import com.qiaokes.fntv.spatial.ui.theme.AppColors
+import com.qiaokes.fntv.spatial.ui.theme.AppThemeState
 
 @Composable
 fun LoginRoute(preview: Boolean = false) {
@@ -135,7 +136,7 @@ fun LoginScreen(
                     Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(28.dp))
-                        .background(Color.Vibrant.withVibrant(Vibrant.Light))
+                        .background(AppColors.glassSurface)
                         .border(1.dp, AppColors.border, RoundedCornerShape(28.dp))
                         .verticalScroll(rememberScrollState())
                         .padding(32.dp),
@@ -397,8 +398,8 @@ fun LoginScreen(
 
 @Composable
 private fun loginFieldColors() = TextFieldDefaults.textFieldColors(
-    backgroundColor = Color.White.copy(alpha = 0.36f),
-    focusedColor = Color.White.copy(alpha = 0.56f),
+    backgroundColor = if (AppThemeState.isDark) AppColors.surfaceControl else Color.White.copy(alpha = 0.36f),
+    focusedColor = if (AppThemeState.isDark) AppColors.surfaceElevated else Color.White.copy(alpha = 0.56f),
     textColor = AppColors.textPrimary,
     placeholderColor = AppColors.textTertiary,
     errorColor = AppColors.danger,

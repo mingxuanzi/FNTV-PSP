@@ -165,6 +165,51 @@ internal class GpuNeuralSrPipeline(
     private var measuredFrames = 0
     private var lastReportedTelemetry: SrTelemetry = SrTelemetry()
 
+    // Color enhancement / high-bit-depth dithering state pushed by the renderer each frame.
+    @Volatile private var colorVivid: Float = 0.15f
+    @Volatile private var colorDarkDetail: Boolean = true
+    @Volatile private var colorHighBitDepth: Boolean = false
+    @Volatile private var colorBlueNoiseTex: Int = 0
+    @Volatile private var colorNoiseOffsetX: Int = 0
+    @Volatile private var colorNoiseOffsetY: Int = 0
+    @Volatile private var colorNoisePhase: Float = 0f
+
+    fun updateColorPipeline(
+        vivid: Float,
+        darkDetail: Boolean,
+        highBitDepth: Boolean,
+        blueNoiseTex: Int,
+        noiseOffsetX: Int,
+        noiseOffsetY: Int,
+        noisePhase: Float,
+    ) {
+        colorVivid = vivid.coerceIn(0f, 1f)
+        colorDarkDetail = darkDetail
+        colorHighBitDepth = highBitDepth && blueNoiseTex != 0
+        colorBlueNoiseTex = blueNoiseTex
+        colorNoiseOffsetX = noiseOffsetX
+        colorNoiseOffsetY = noiseOffsetY
+        colorNoisePhase = noisePhase
+    }
+
+    private fun setColorPipelineUniforms(program: Int, withDither: Boolean) {
+        if (program == 0) return
+        val vividLoc = GLES30.glGetUniformLocation(program, "uColorVivid")
+        if (vividLoc >= 0) GLES30.glUniform1f(vividLoc, colorVivid)
+        val darkLoc = GLES30.glGetUniformLocation(program, "uHdrDarkDetail")
+        if (darkLoc >= 0) GLES30.glUniform1i(darkLoc, if (colorDarkDetail) 1 else 0)
+        val ditherLoc = GLES30.glGetUniformLocation(program, "uHighBitDepth")
+        if (ditherLoc >= 0) GLES30.glUniform1i(ditherLoc, if (withDither && colorHighBitDepth) 1 else 0)
+        if (withDither && colorHighBitDepth) {
+            val noiseLoc = GLES30.glGetUniformLocation(program, "uBlueNoise")
+            if (noiseLoc >= 0) GLES30.glUniform1i(noiseLoc, 7)
+            val offLoc = GLES30.glGetUniformLocation(program, "uNoiseOffset")
+            if (offLoc >= 0) GLES30.glUniform2i(offLoc, colorNoiseOffsetX, colorNoiseOffsetY)
+            val phaseLoc = GLES30.glGetUniformLocation(program, "uNoisePhase")
+            if (phaseLoc >= 0) GLES30.glUniform1f(phaseLoc, colorNoisePhase)
+        }
+    }
+
     /** Test/diagnostic inspection hooks (read-only). */
     internal val isUsingTiledPath: Boolean get() = useTiledCnn
     internal val lastMeasuredActiveTileRatio: Float get() = lastActiveRatio
@@ -547,6 +592,7 @@ internal class GpuNeuralSrPipeline(
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, baseYCbCrFbo)
         GLES30.glViewport(0, 0, allocW, allocH)
         GLES30.glUseProgram(prep.id)
+        setColorPipelineUniforms(prep.id, withDither = false)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
@@ -769,6 +815,7 @@ internal class GpuNeuralSrPipeline(
         if (exact2x && wipeProgress < 0f) {
             val fast = ensureFastCompositeProgram()
             GLES30.glUseProgram(fast.id)
+            setColorPipelineUniforms(fast.id, withDither = true)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lumaPackedTex)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
@@ -788,6 +835,7 @@ internal class GpuNeuralSrPipeline(
 
         val comp = ensureCompositeProgram()
         GLES30.glUseProgram(comp.id)
+        setColorPipelineUniforms(comp.id, withDither = true)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lumaPackedTex)
@@ -835,6 +883,7 @@ internal class GpuNeuralSrPipeline(
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, targetFbo)
         GLES30.glViewport(0, 0, outputW, outputH)
         GLES30.glUseProgram(prog.id)
+        setColorPipelineUniforms(prog.id, withDither = true)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
@@ -1512,6 +1561,7 @@ uniform samplerExternalOES uVideoTex;
 uniform mediump sampler2D uPairedRgbTex;
 uniform int uUsePairedTex;
 uniform highp mat4 uStMatrix;
+uniform float uColorVivid;
 void main() {
     vec3 rgb;
     if (uUsePairedTex != 0) {
@@ -1519,6 +1569,23 @@ void main() {
     } else {
         highp vec2 vUv = (uStMatrix * vec4(vTexCoord, 0.0, 1.0)).xy;
         rgb = clamp(texture(uVideoTex, vUv).rgb, 0.0, 1.0);
+    }
+    if (uUsePairedTex == 0 && uColorVivid > 0.001) {
+        vec3 lin = mix(rgb * 0.07739938, pow((rgb + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), rgb));
+        vec3 stretched = mat3(1.22494, -0.04206, -0.01964, -0.22473, 1.04189, -0.07863, 0.0, 0.0, 1.09789) * lin;
+        float hi = max(max(rgb.r, rgb.g), rgb.b);
+        float lo = min(min(rgb.r, rgb.g), rgb.b);
+        float sat = hi > 1e-4 ? (hi - lo) / hi : 0.0;
+        float hue = 0.0;
+        if (hi - lo > 1e-4) {
+            if (hi == rgb.r) hue = 60.0 * mod((rgb.g - rgb.b) / (hi - lo), 6.0);
+            else if (hi == rgb.g) hue = 60.0 * ((rgb.b - rgb.r) / (hi - lo) + 2.0);
+            else hue = 60.0 * ((rgb.r - rgb.g) / (hi - lo) + 4.0);
+        }
+        float skin = (1.0 - smoothstep(12.0, 28.0, abs(hue - 24.0))) * (1.0 - smoothstep(0.55, 0.8, sat));
+        float w = uColorVivid * smoothstep(0.12, 0.75, sat) * (1.0 - 0.85 * skin);
+        vec3 enc = clamp(mix(lin, stretched, w), 0.0, 1.0);
+        rgb = mix(enc * 12.92, 1.055 * pow(max(enc, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), enc));
     }
     float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
     float cb = (rgb.b - y) * 0.53890924 + 0.5;
@@ -1572,6 +1639,10 @@ uniform float uDetailBoost;
 uniform int uIsAnime;
 uniform float uBrightness;
 uniform int uStereoLayout;
+uniform int uHighBitDepth;
+uniform highp sampler2D uBlueNoise;
+uniform ivec2 uNoiseOffset;
+uniform float uNoisePhase;
 void main() {
     highp vec2 baseUv = vTexCoord;
     if (uStereoLayout == 1) {
@@ -1648,6 +1719,16 @@ void main() {
             float gamma = 1.0 / (1.0 + lift * 0.72);
             rgb = clamp(mix(pow(max(rgb, vec3(1e-5)), vec3(gamma)), min(rgb * (1.0 + lift * 0.45), vec3(1.0)), 0.35), 0.0, 1.0);
         }
+    }
+    if (uHighBitDepth == 1) {
+        ivec2 fp = ivec2(gl_FragCoord.xy) + uNoiseOffset;
+        highp vec3 u = fract(vec3(
+            texelFetch(uBlueNoise, (fp + ivec2(0, 0)) & 63, 0).r,
+            texelFetch(uBlueNoise, (fp + ivec2(17, 41)) & 63, 0).r,
+            texelFetch(uBlueNoise, (fp + ivec2(37, 23)) & 63, 0).r
+        ) + uNoisePhase + 0.5 / 256.0);
+        highp vec3 n = mix(sqrt(2.0 * u) - 1.0, 1.0 - sqrt(2.0 - 2.0 * u), step(0.5, u));
+        rgb = clamp(rgb + n * min(vec3(1.0), rgb * 255.0) / 255.0, 0.0, 1.0);
     }
     fragColor = vec4(rgb, 1.0);
 }
@@ -1823,7 +1904,7 @@ void main() {
     } else {
         outRgb = enhancedRgb;
     }
-    fragColor = vec4(applyVideoBrightness(outRgb, uBrightness), 1.0);
+    fragColor = vec4(applyDisplayFinish(outRgb, uBrightness), 1.0);
 }
 """
 
@@ -1895,7 +1976,7 @@ void main() {
     } else {
         outRgb = enhanced;
     }
-    fragColor = vec4(applyVideoBrightness(outRgb, uBrightness), 1.0);
+    fragColor = vec4(applyDisplayFinish(outRgb, uBrightness), 1.0);
 }
 """
     }

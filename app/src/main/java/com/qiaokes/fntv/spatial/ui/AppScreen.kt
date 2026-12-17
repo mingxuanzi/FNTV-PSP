@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import com.qiaokes.fntv.spatial.ui.account.AccountRoute
 import com.qiaokes.fntv.spatial.ui.detail.DetailRoute
 import com.qiaokes.fntv.spatial.ui.home.HomeRoute
 import com.qiaokes.fntv.spatial.ui.home.HomeTab
@@ -21,7 +22,7 @@ internal fun BrowseContent(
     pop: () -> Unit,
     openPlayer: (String, Int, Int) -> Unit,
     onBrowseDemos: (() -> Unit)?,
-    onLogout: () -> Unit,
+    onAccountSwitched: () -> Unit,
 ) {
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f)) {
@@ -44,7 +45,11 @@ internal fun BrowseContent(
                     },
                     onPlayContinue = { openPlayer(it.guid, it.tsSec, -1) },
                     onBrowseDemos = onBrowseDemos,
-                    onLogout = onLogout,
+                    onOpenAccount = { push(AppScreen.Account) },
+                )
+                AppScreen.Account -> AccountRoute(
+                    onBack = { pop() },
+                    onAccountSwitched = onAccountSwitched,
                 )
                 is AppScreen.Library -> LibraryRoute(
                     guid = screen.guid,

@@ -30,6 +30,8 @@ import com.pico.spatial.ui.foundation.vibrant.Vibrant
 import com.pico.spatial.ui.foundation.vibrant.withVibrant
 import com.pico.spatial.ui.graphics.Vibrant
 import com.qiaokes.fntv.spatial.domain.model.Episode
+import com.qiaokes.fntv.spatial.domain.model.OfflineDownloadStatus
+import com.qiaokes.fntv.spatial.domain.model.OfflineDownloadTask
 import com.qiaokes.fntv.spatial.ui.common.Glyph
 import com.qiaokes.fntv.spatial.ui.common.Glyphs
 import com.qiaokes.fntv.spatial.ui.common.Pill
@@ -43,16 +45,26 @@ private val EpisodeScrim = Brush.verticalGradient(
 )
 private val EpisodeCardShape = RoundedCornerShape(14.dp)
 
+private fun downloadStatusColor(task: OfflineDownloadTask): Color = when (task.status) {
+    OfflineDownloadStatus.WAITING -> AppColors.textSecondary
+    OfflineDownloadStatus.DOWNLOADING -> AppColors.brandBlueLight
+    OfflineDownloadStatus.PAUSED -> AppColors.warning
+    OfflineDownloadStatus.DOWNLOADED -> AppColors.success
+    OfflineDownloadStatus.FAILED -> AppColors.danger
+    OfflineDownloadStatus.MISSING -> AppColors.danger
+}
+
 @Composable
 internal fun EpisodeCard(
     episode: Episode,
     modifier: Modifier = Modifier,
+    downloadTask: OfflineDownloadTask? = null,
     onClick: () -> Unit,
 ) {
     Column(
         modifier
             .clip(EpisodeCardShape)
-            .background(Color.Vibrant.withVibrant(Vibrant.Light))
+            .background(AppColors.glassSurface)
             .border(1.dp, AppColors.border, EpisodeCardShape)
             .spatialHoverEffect()
             .clickable(onClick = onClick),
@@ -82,6 +94,34 @@ internal fun EpisodeCard(
                 contentAlignment = Alignment.Center,
             ) {
                 Glyph(Glyphs.Play, "播放", size = 20.dp, color = Color.White)
+            }
+            if (downloadTask != null) {
+                val statusColor = downloadStatusColor(downloadTask)
+                Box(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp),
+                ) {
+                    Pill(downloadTask.progressLabel, statusColor, solidDark = true)
+                }
+                if (downloadTask.status == OfflineDownloadStatus.DOWNLOADING ||
+                    downloadTask.status == OfflineDownloadStatus.PAUSED
+                ) {
+                    Box(
+                        Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .background(Color.White.copy(alpha = 0.22f)),
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth(downloadTask.progress.coerceIn(0, 100) / 100f)
+                                .height(3.dp)
+                                .background(statusColor),
+                        )
+                    }
+                }
             }
             if (episode.durationSec > 0) {
                 Box(

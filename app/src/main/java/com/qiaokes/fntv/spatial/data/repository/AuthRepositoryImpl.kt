@@ -3,10 +3,16 @@ package com.qiaokes.fntv.spatial.data.repository
 import android.util.Log
 import com.qiaokes.fntv.spatial.data.local.ConfigStore
 import com.qiaokes.fntv.spatial.data.local.PosterDiskCache
+import com.qiaokes.fntv.spatial.data.remote.ApiEnvelope
 import com.qiaokes.fntv.spatial.data.remote.FntvApi
 import com.qiaokes.fntv.spatial.data.remote.FntvHttp
+import com.qiaokes.fntv.spatial.data.remote.TaskScheduleOutcome
 import com.qiaokes.fntv.spatial.domain.model.AccountConfig
+import com.qiaokes.fntv.spatial.domain.model.AccountProfile
+import com.qiaokes.fntv.spatial.domain.model.FnConnectPreference
 import com.qiaokes.fntv.spatial.domain.model.LoginHistoryItem
+import com.qiaokes.fntv.spatial.domain.model.MediaUserInfo
+import com.qiaokes.fntv.spatial.domain.model.PasswordChangeResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -58,12 +64,80 @@ class AuthRepositoryImpl internal constructor(
             setAccount(stored, api)
             return stored
         }
+        val profile = parseAccountProfile(response)
         val sysConfig = runCatching { api.getSysConfig() }.getOrNull()
         val serverName = sysConfig?.optString("server_name").orEmpty()
-        val enriched = stored.copy(serverName = serverName.ifBlank { stored.serverName })
+        val enriched = stored.copy(
+            serverName = serverName.ifBlank { stored.serverName },
+            displayName = profile?.let { it.nickname.ifBlank { it.username } }
+                ?.takeIf { it.isNotBlank() }
+                ?: stored.displayName,
+            isAdmin = profile?.isAdmin ?: stored.isAdmin,
+        )
         configStore.saveAccount(enriched)
         setAccount(enriched, api)
         return enriched
+    }
+
+    private fun parseAccountProfile(response: ApiEnvelope): AccountProfile? {
+        if (!response.success) return null
+        val data = response.obj() ?: return null
+        val username = data.optString("username").takeIf { it.isNotBlank() }.orEmpty()
+        val nickname = data.optString("nickname").takeIf { it.isNotBlank() }.orEmpty()
+        val isAdmin = data.optBoolean("is_admin", false) || data.optInt("is_admin", 0) == 1
+        if (username.isBlank() && nickname.isBlank()) return null
+        return AccountProfile(username = username, nickname = nickname, isAdmin = isAdmin)
+    }
+
+    /** Refreshes the public account profile (nickname, admin badge) from the NAS. */
+    suspend fun fetchProfile(): AccountProfile? {
+        val account = _account.value ?: return null
+        val api = cachedApi ?: return null
+        val response = runCatching { api.getUserInfo() }.getOrNull() ?: return null
+        if (!response.success || response.tokenInvalid) return null
+        val profile = parseAccountProfile(response) ?: return null
+        val displayName = profile.nickname.ifBlank { profile.username }
+            .ifBlank { account.displayName }
+        val updated = account.copy(displayName = displayName, isAdmin = profile.isAdmin)
+        if (updated != account) {
+            configStore.saveAccount(updated)
+            _account.value = updated
+        }
+        return profile
+    }
+
+    suspend fun changePassword(newPassword: String): PasswordChangeResult {
+        val account = _account.value ?: return PasswordChangeResult(false, message = "当前未登录")
+        val api = cachedApi ?: return PasswordChangeResult(false, message = "当前会话不可用")
+        val outcome = runCatching { api.changePassword(newPassword) }.getOrElse { error ->
+            return PasswordChangeResult(false, message = error.message ?: "修改密码失败")
+        }
+        if (!outcome.success) {
+            return PasswordChangeResult(false, message = outcome.message.ifBlank { "修改密码失败" })
+        }
+        val nextToken = outcome.token.ifBlank { account.token }
+        val updated = account.copy(token = nextToken)
+        configStore.saveAccount(updated)
+        configStore.updateHistoryPassword(account.account, newPassword)
+        setAccount(updated, buildApi(updated))
+        return PasswordChangeResult(true, token = nextToken)
+    }
+
+    suspend fun switchAccountFromHistory(item: LoginHistoryItem): AccountConfig {
+        if (item.password.isBlank()) {
+            throw AuthException("该账号未保存密码，请使用其他账号登录")
+        }
+        // A saved history entry was already trusted by the user when they chose
+        // to remember it. FN Connect relay hosts and NAS self-signed LAN
+        // certificates must switch without blocking on a manual trust toggle.
+        return login(
+            server = item.domain,
+            username = item.account,
+            password = item.password,
+            accessCode = item.accessCode,
+            useHttps = item.useHttps,
+            trustAll = true,
+        )
     }
 
     override suspend fun login(
@@ -81,8 +155,9 @@ class AuthRepositoryImpl internal constructor(
 
         val fnId = extractFnId(rawServer)
         val candidates = if (fnId != null) {
-            http.resolveFnConnectUrls(fnId, trustAll)
+            val resolved = http.resolveFnConnectUrls(fnId, trustAll)
                 .ifEmpty { listOf("https://$fnId.fnos.net") }
+            orderFnConnectCandidates(resolved, currentFnConnectPreference())
         } else {
             listOf(normalizeServer(rawServer, useHttps))
         }
@@ -133,6 +208,8 @@ class AuthRepositoryImpl internal constructor(
             )
             val sysConfig = runCatching { authenticatedApi.getSysConfig() }.getOrNull()
             val serverName = sysConfig?.optString("server_name").orEmpty()
+            val profile = runCatching { authenticatedApi.getUserInfo() }.getOrNull()
+                ?.let { parseAccountProfile(it) }
             val account = AccountConfig(
                 account = username,
                 domain = resolvedBase,
@@ -141,8 +218,11 @@ class AuthRepositoryImpl internal constructor(
                 accessCookie = accessCookie,
                 useHttps = resolvedBase.startsWith("https://"),
                 isFnConnect = effectiveFnConnect,
-                displayName = username,
+                displayName = profile?.let { it.nickname.ifBlank { it.username } }
+                    ?.takeIf { it.isNotBlank() }
+                    ?: username,
                 serverName = serverName.ifBlank { result.serverName },
+                isAdmin = profile?.isAdmin == true,
             )
             if (trustAll) {
                 configStore.trustHost(resolvedBase)
@@ -180,6 +260,45 @@ class AuthRepositoryImpl internal constructor(
     override fun clearHistory() = configStore.clearHistory()
 
     override fun trustHost(host: String) = configStore.trustHost(host)
+
+    fun currentFnConnectPreference(): FnConnectPreference =
+        FnConnectPreference.fromStored(configStore.getFnConnectPreference())
+
+    /**
+     * Probes the current FN Connect account routes using the configured
+     * preference so the account settings page can show which route will win.
+     */
+    suspend fun probeFnConnectCandidates(): List<String> {
+        val account = _account.value ?: return emptyList()
+        val historyDomain = configStore.loadHistory()
+            .firstOrNull { it.account == account.account }
+            ?.domain
+            .orEmpty()
+        val lastBase = configStore.getLastBaseUrl()
+        val fnId = listOf(account.domain, historyDomain, lastBase)
+            .asSequence()
+            .mapNotNull { value ->
+                extractFnId(value)?.takeIf { it.length in 6..30 }?.takeIf {
+                    value.contains("5ddd.com", true) || !value.contains('.')
+                } ?: extractFnIdFromRelayHost(value)
+            }
+            .firstOrNull()
+            ?: account.domain.takeIf { it.length in 6..30 && !it.contains('.') && !it.startsWith("http") }
+        if (fnId.isNullOrBlank()) return emptyList()
+        val raw = http.resolveFnConnectUrls(fnId, account.domain in configStore.getTrustedHosts())
+            .ifEmpty { listOf("https://$fnId.fnos.net") }
+        return orderFnConnectCandidates(raw, currentFnConnectPreference())
+    }
+
+    suspend fun fetchMediaUsers(): List<MediaUserInfo>? {
+        val api = cachedApi ?: return null
+        return runCatching { api.getMediaUsers() }.getOrNull()
+    }
+
+    suspend fun fetchTaskSchedules(): TaskScheduleOutcome? {
+        val api = cachedApi ?: return null
+        return runCatching { api.getTaskSchedules() }.getOrNull()
+    }
 
     /**
      * Adopts a session completed by the FN Connect WebView activity. The
@@ -262,6 +381,33 @@ class AuthRepositoryImpl internal constructor(
         fun isFnConnectHost(url: String): Boolean {
             val host = runCatching { java.net.URI(url).host }.getOrNull().orEmpty().lowercase()
             return host == "5ddd.com" || host.endsWith(".5ddd.com") || host.endsWith(".fnos.net")
+        }
+
+        /** 0 = LAN/local, 1 = public/DDNS, 2 = FN Connect relay. */
+        fun fnConnectRouteKind(url: String): Int {
+            val host = runCatching { java.net.URI(url).host }.getOrNull().orEmpty().lowercase()
+            if (host.contains("5ddd.com") || host.endsWith(".fnos.net")) return 2
+            val isLan = host == "localhost" ||
+                host == "::1" ||
+                host.startsWith("127.") ||
+                host.startsWith("10.") ||
+                host.startsWith("192.168.") ||
+                (host.startsWith("172.") && host.split('.').getOrNull(1)?.toIntOrNull() in 16..31) ||
+                host.endsWith(".local") ||
+                !host.contains('.')
+            return if (isLan) 0 else 1
+        }
+
+        fun orderFnConnectCandidates(
+            candidates: List<String>,
+            preference: FnConnectPreference,
+        ): List<String> {
+            val rank = when (preference) {
+                FnConnectPreference.AUTO -> mapOf(0 to 0, 1 to 1, 2 to 2)
+                FnConnectPreference.PUBLIC_FIRST -> mapOf(1 to 0, 0 to 1, 2 to 2)
+                FnConnectPreference.RELAY_FIRST -> mapOf(2 to 0, 1 to 1, 0 to 2)
+            }
+            return candidates.sortedBy { rank[fnConnectRouteKind(it)] ?: 3 }
         }
 
         fun extractFnIdFromRelayHost(url: String): String? {

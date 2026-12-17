@@ -3,9 +3,11 @@ package com.qiaokes.fntv.spatial.ui.detail
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.qiaokes.fntv.spatial.data.download.FntvOfflineDownloadResolver
 import com.qiaokes.fntv.spatial.data.repository.MediaRepository
 import com.qiaokes.fntv.spatial.data.repository.MediaSourceCatalog
 import com.qiaokes.fntv.spatial.domain.model.MediaType
+import com.qiaokes.fntv.spatial.domain.model.OfflineDownloadRequest
 import com.qiaokes.fntv.spatial.platform.AppGraph
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +29,12 @@ class DetailViewModel(
     private var sourceJob: Job? = null
 
     init {
+        viewModelScope.launch {
+            AppGraph.offlineDownloads.state.collect { tasks ->
+                _state.value = _state.value.copy(downloadTasks = tasks)
+            }
+        }
+        AppGraph.offlineDownloads.refreshDiskStatus()
         load()
     }
 
@@ -191,11 +199,47 @@ class DetailViewModel(
         _state.value = current.copy(selectedSourceIndex = index)
     }
 
+    fun loadDownloadResolutions(targetGuid: String) {
+        if (targetGuid.isBlank() || _state.value.downloadResolutionsLoading) return
+        _state.value = _state.value.copy(downloadResolutionsLoading = true)
+        viewModelScope.launch {
+            val resolutions = withContext(Dispatchers.IO) {
+                runCatching {
+                    AppGraph.authRepository.currentApi()?.getDownloadResolutions(targetGuid)
+                }.getOrNull().orEmpty()
+            }
+            _state.value = _state.value.copy(
+                downloadResolutionsLoading = false,
+                downloadResolutions = FntvOfflineDownloadResolver.displayResolutions(resolutions),
+            )
+        }
+    }
+
+    fun enqueueDownloads(requests: List<OfflineDownloadRequest>) {
+        if (requests.isEmpty()) return
+        val owner = AppGraph.offlineDownloads.currentOwnerKey()
+        val prepared = if (owner.isBlank()) {
+            requests
+        } else {
+            requests.map { request ->
+                if (request.ownerKey.isBlank()) request.copy(ownerKey = owner) else request
+            }
+        }
+        AppGraph.offlineDownloads.enqueue(prepared)
+        _state.value = _state.value.copy(
+            actionMessage = "已添加下载（${prepared.size} 项）",
+        )
+    }
+
+    fun clearActionMessage() {
+        _state.value = _state.value.copy(actionMessage = "")
+    }
+
     fun firstPlayableGuid(): String? {
         val state = _state.value
         val item = state.item ?: return null
         return when (item.type) {
-            MediaType.TV, MediaType.SEASON -> state.episodes.firstOrNull()?.guid
+            MediaType.TV, MediaType.SEASON -> state.episodes.firstOrNull()?.guid ?: item.guid
             else -> item.guid
         }
     }

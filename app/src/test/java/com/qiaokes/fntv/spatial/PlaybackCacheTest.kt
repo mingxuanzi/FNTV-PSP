@@ -1,0 +1,336 @@
+package com.qiaokes.fntv.spatial
+
+import android.net.Uri
+import androidx.media3.common.C
+import androidx.media3.datasource.BaseDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import com.qiaokes.fntv.spatial.data.cache.CacheByteRange
+import com.qiaokes.fntv.spatial.data.cache.ContentRangeInfo
+import com.qiaokes.fntv.spatial.data.cache.PlaybackCacheManager
+import com.qiaokes.fntv.spatial.data.cache.PlaybackDiskCache
+import com.qiaokes.fntv.spatial.data.cache.boundedRangeEnd
+import com.qiaokes.fntv.spatial.data.cache.canonicalCacheResource
+import com.qiaokes.fntv.spatial.data.cache.guessCachedContentType
+import com.qiaokes.fntv.spatial.data.cache.parseCacheByteRange
+import com.qiaokes.fntv.spatial.data.cache.parseContentRangeInfo
+import com.qiaokes.fntv.spatial.data.cache.progressiveCacheRangeLength
+import com.qiaokes.fntv.spatial.data.remote.PlaybackCacheDataSource
+import com.qiaokes.fntv.spatial.data.remote.StreamTarget
+import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.FastStartMatroskaExtractor
+import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.math.min
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class PlaybackCacheTest {
+    @get:Rule
+    val folder = TemporaryFolder()
+
+    private fun newCache(maxBytes: Long = 1024 * 1024): PlaybackDiskCache =
+        PlaybackDiskCache(File(folder.root, "playback_cache"), maxBytes = maxBytes, blockSize = 40)
+
+    @Test
+    fun blockCacheSurvivesRestartEvictsByLruAndRespectsCapacity() {
+        val cache = newCache(maxBytes = 100)
+        val key = "movie|progressive"
+        assertTrue(cache.writeBlock(key, 0, ByteArray(40) { 1 }, 40))
+        assertTrue(cache.writeBlock(key, 1, ByteArray(40) { 2 }, 40))
+        assertEquals(80L, cache.usedBytes())
+        assertEquals(2, cache.fileCount())
+
+        // Touch block 0 so block 1 becomes the least recently used entry.
+        assertNotNull(cache.readBlockFile(key, 0))
+        assertTrue(cache.writeBlock(key, 2, ByteArray(40) { 3 }, 40))
+        assertEquals(80L, cache.usedBytes())
+        assertTrue(cache.hasBlock(key, 0))
+        assertFalse(cache.hasBlock(key, 1))
+        assertTrue(cache.hasBlock(key, 2))
+
+        val reloaded = PlaybackDiskCache(File(folder.root, "playback_cache"), 100, blockSize = 40)
+        assertTrue(reloaded.hasBlock(key, 0))
+        assertTrue(reloaded.hasBlock(key, 2))
+        assertEquals(80L, reloaded.usedBytes())
+
+        // Replacing an existing block must not double-count its bytes.
+        assertTrue(reloaded.writeBlock(key, 0, ByteArray(10) { 4 }, 10))
+        assertEquals(50L, reloaded.usedBytes())
+        assertEquals(10L, reloaded.readBlockFile(key, 0)!!.length())
+
+        reloaded.setMaxBytes(20)
+        assertTrue(reloaded.usedBytes() <= 20L)
+        assertTrue(reloaded.hasBlock(key, 0))
+        assertFalse(reloaded.hasBlock(key, 2))
+        assertEquals(10L, reloaded.usedBytes())
+
+        reloaded.clearAll()
+        assertEquals(0L, reloaded.usedBytes())
+        assertEquals(0, reloaded.fileCount())
+        assertFalse(reloaded.hasBlock(key, 0))
+        assertTrue(folder.root.walkTopDown().filter { it.isFile }.none())
+    }
+
+    @Test
+    fun objectWriterCommitsAtomicallyAndDiscardsAbortedStreams() {
+        val cache = newCache()
+        val writer = cache.openObjectWriter("hls/segment-0")
+        assertNotNull(writer)
+        writer!!.write(byteArrayOf(1, 2, 3), 0, 3)
+        assertTrue(writer.commit())
+        assertArrayEquals(byteArrayOf(1, 2, 3), cache.readObjectBytes("hls/segment-0"))
+        assertEquals(3L, cache.usedBytes())
+
+        val aborted = cache.openObjectWriter("hls/segment-1")
+        assertNotNull(aborted)
+        aborted!!.write(ByteArray(10), 0, 10)
+        aborted.close()
+        assertFalse(cache.hasObject("hls/segment-1"))
+        assertEquals(3L, cache.usedBytes())
+
+        assertTrue(cache.writeObject("meta", ByteArray(2) { 9 }))
+        assertEquals(5L, cache.usedBytes())
+        cache.removeObject("meta")
+        assertEquals(3L, cache.usedBytes())
+
+        cache.setMaxBytes(2)
+        assertFalse(cache.hasObject("hls/segment-0"))
+        assertEquals(0L, cache.usedBytes())
+    }
+
+    @Test
+    fun tailBlockRangesClampToKnownTotalLength() {
+        // A bounded cache block request near EOF must never run past the file:
+        // fnOS answers HTTP 416 for such ranges instead of clamping them.
+        assertEquals(4L, progressiveCacheRangeLength(91L, 10L, 95L, -1L))
+        assertEquals(9L, progressiveCacheRangeLength(91L, 10L, -1L, -1L))
+        assertEquals(0L, progressiveCacheRangeLength(95L, 10L, 95L, -1L))
+        assertEquals(3L, progressiveCacheRangeLength(0L, 10L, 100L, 3L))
+        assertEquals(0L, progressiveCacheRangeLength(0L, 10L, 100L, 0L))
+        assertEquals(10L, progressiveCacheRangeLength(0L, 10L, 0L, -1L))
+        assertEquals(0L, progressiveCacheRangeLength(100L, 0L, 100L, -1L))
+    }
+
+    @Test
+    fun rangeAndCanonicalHelpersHandleEdgeCases() {
+        assertEquals(CacheByteRange(0L, 99L, partial = false), parseCacheByteRange(null, 100L))
+        assertEquals(CacheByteRange(10L, 19L, partial = true), parseCacheByteRange("bytes=10-19", 100L))
+        assertEquals(CacheByteRange(90L, 99L, partial = true), parseCacheByteRange("bytes=-10", 100L))
+        assertNull(parseCacheByteRange("bytes=200-300", 100L))
+        assertNull(parseCacheByteRange("bytes=0-1,5-6", 100L))
+        assertNull(parseCacheByteRange("bytes=19-10", 100L))
+        assertEquals(19L, boundedRangeEnd("bytes=10-19", 100L))
+        assertNull(boundedRangeEnd("bytes=10-", 100L))
+        assertNull(boundedRangeEnd(null, 100L))
+        assertEquals(ContentRangeInfo(10L, 19L, 100L), parseContentRangeInfo("bytes 10-19/100"))
+        assertNull(parseContentRangeInfo("bytes */100"))
+        assertEquals(
+            "nas.local/v/api/v1/media/range/abc",
+            canonicalCacheResource("https://nas.local:5666/v/api/v1/media/range/abc?token=expired"),
+        )
+        assertEquals("video/mp2t", guessCachedContentType("https://cdn/00001.ts?sign=x"))
+        assertEquals("video/mp4", guessCachedContentType("https://cdn/init.mp4"))
+    }
+
+    private fun testDataSpec(position: Long, length: Long): DataSpec {
+        val field = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe").apply {
+            isAccessible = true
+        }
+        val unsafe = field.get(null)
+        val unsafeClass = unsafe.javaClass
+        val spec = unsafeClass
+            .getMethod("allocateInstance", Class::class.java)
+            .invoke(unsafe, DataSpec::class.java) as DataSpec
+        val offsetMethod = unsafeClass.getMethod("objectFieldOffset", java.lang.reflect.Field::class.java)
+        val putLong = unsafeClass.getMethod("putLong", Any::class.java, Long::class.javaPrimitiveType, Long::class.javaPrimitiveType)
+        val posOffset = offsetMethod.invoke(unsafe, DataSpec::class.java.getDeclaredField("position")) as Long
+        val lenOffset = offsetMethod.invoke(unsafe, DataSpec::class.java.getDeclaredField("length")) as Long
+        putLong.invoke(unsafe, spec, posOffset, position)
+        putLong.invoke(unsafe, spec, lenOffset, length)
+        return spec
+    }
+
+    @Test
+    fun inFlightBlockSurvivesHeaderTailProbeAndReportsKnownLength() {
+        val content = ByteArray(100) { (it % 127).toByte() }
+        val openedRanges = CopyOnWriteArrayList<Pair<Long, Long>>()
+        val upstreamFactory = DataSource.Factory {
+            object : BaseDataSource(/* isNetwork = */ false) {
+                private var pos = 0
+                private var end = 0
+
+                override fun open(dataSpec: DataSpec): Long {
+                    openedRanges += dataSpec.position to dataSpec.length
+                    pos = dataSpec.position.toInt()
+                    val len = if (dataSpec.length == C.LENGTH_UNSET.toLong()) {
+                        content.size - pos
+                    } else {
+                        min(dataSpec.length.toInt(), content.size - pos)
+                    }
+                    end = pos + len.coerceAtLeast(0)
+                    return len.toLong()
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    if (pos >= end) return C.RESULT_END_OF_INPUT
+                    // Trickle in small chunks so block 0 stays in-flight across early close.
+                    Thread.sleep(4L)
+                    val take = min(length, min(8, end - pos))
+                    System.arraycopy(content, pos, buffer, offset, take)
+                    pos += take
+                    return take
+                }
+
+                override fun getUri(): Uri? = null
+                override fun close() = Unit
+            }
+        }
+        var cacheEnabled = true
+        var capGb = 1
+        val manager = PlaybackCacheManager(
+            readEnabled = { cacheEnabled },
+            writeEnabled = { cacheEnabled = it },
+            readCapacityGb = { capGb },
+            writeCapacityGb = { capGb = it },
+            rootDir = File(folder.root, "session_cache"),
+            blockSize = 40,
+        )
+        val target = StreamTarget(
+            url = "http://192.168.0.40:5666/v/api/v1/media/range/test",
+            headers = emptyMap(),
+            isCloudDirect = false,
+            cloudType = 0,
+            fileName = "episode.mkv",
+        )
+        val session = manager.createSession("ep1", target, null, upstreamFactory)
+        session.blockSpecBuilder = { _, _, pos, len -> testDataSpec(pos, len) }
+        try {
+            session.noteProgressiveTotalLength(content.size.toLong())
+            session.warmStartInitialBlock()
+            val ds = PlaybackCacheDataSource(upstreamFactory, session)
+
+            // 1. Extractor opens at 0, receives exact known length, reads 6-byte header, then closes to seek Cues.
+            val spec0 = testDataSpec(0L, C.LENGTH_UNSET.toLong())
+            assertEquals(100L, ds.open(spec0))
+            val header = ByteArray(6)
+            var got = 0
+            while (got < header.size) {
+                got += ds.read(header, got, header.size - got)
+            }
+            assertArrayEquals(content.copyOfRange(0, 6), header)
+            ds.close()
+
+            // 2. Extractor probes tail Cues near EOF (offset 92..99, clamped to 8 bytes).
+            val specTail = testDataSpec(92L, C.LENGTH_UNSET.toLong())
+            assertEquals(8L, ds.open(specTail))
+            val tail = ByteArray(8)
+            got = 0
+            while (got < tail.size) {
+                got += ds.read(tail, got, tail.size - got)
+            }
+            assertArrayEquals(content.copyOfRange(92, 100), tail)
+            ds.close()
+
+            // 3. Extractor seeks back to byte 6 inside block 0 — must hit the single in-flight/cached block 0!
+            val specResume = testDataSpec(6L, 34L)
+            assertEquals(34L, ds.open(specResume))
+            val restOfBlock0 = ByteArray(34)
+            got = 0
+            while (got < restOfBlock0.size) {
+                got += ds.read(restOfBlock0, got, restOfBlock0.size - got)
+            }
+            assertArrayEquals(content.copyOfRange(6, 40), restOfBlock0)
+            ds.close()
+
+            // Wait briefly for async block 0 disk commit to finish.
+            val deadline = System.currentTimeMillis() + 1_000L
+            while (!session.hasBlock(0L) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10L)
+            }
+            assertTrue("Full 40-byte block 0 must be committed to disk", session.hasBlock(0L))
+            assertEquals(40L, session.readBlockFile(0L)!!.length())
+            // Block 0 (position 0) was opened ONLY ONCE despite early close + seek back!
+            assertEquals(1, openedRanges.count { it.first < 40L })
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun fastStartMatroskaExtractorSeeksPastLargeFontAttachmentsInsteadOfDownloading() {
+        assertEquals(
+            8_012L + 41_943_040L,
+            FastStartMatroskaExtractor.resolveLargeAttachmentSkipTarget(
+                id = FastStartMatroskaExtractor.ID_ATTACHMENTS,
+                contentPosition = 8_012L,
+                contentSize = 41_943_040L,
+            ),
+        )
+        // Small attachments (< 128 KiB), unknown lengths, and non-attachment elements are not seek-skipped.
+        assertEquals(
+            -1L,
+            FastStartMatroskaExtractor.resolveLargeAttachmentSkipTarget(
+                id = FastStartMatroskaExtractor.ID_ATTACHMENTS,
+                contentPosition = 8_012L,
+                contentSize = 16_384L,
+            ),
+        )
+        assertEquals(
+            -1L,
+            FastStartMatroskaExtractor.resolveLargeAttachmentSkipTarget(
+                id = FastStartMatroskaExtractor.ID_ATTACHMENTS,
+                contentPosition = 8_012L,
+                contentSize = C.LENGTH_UNSET.toLong(),
+            ),
+        )
+        assertEquals(
+            -1L,
+            FastStartMatroskaExtractor.resolveLargeAttachmentSkipTarget(
+                id = FastStartMatroskaExtractor.ID_SEGMENT,
+                contentPosition = 40L,
+                contentSize = 500_000_000L,
+            ),
+        )
+
+        // Verify binary Matroska Cues parser produces exact keyframe Cluster offsets & timestamps.
+        // CuePoint 1: CueTime=0 (0xB3, size 1, 0x00), CueTrackPositions (0xB7, size 4): CueClusterPosition=500 (0xF1, size 2, 0x01F4)
+        // CuePoint 2: CueTime=5000ms (0xB3, size 2, 0x1388), CueTrackPositions (0xB7, size 5): CueClusterPosition=2_000_000 (0xF1, size 3, 0x1E8480)
+        val cp1 = byteArrayOf(
+            0xBB.toByte(), 0x89.toByte(),
+            0xB3.toByte(), 0x81.toByte(), 0x00,
+            0xB7.toByte(), 0x84.toByte(), 0xF1.toByte(), 0x82.toByte(), 0x01, 0xF4.toByte(),
+        )
+        val cp2 = byteArrayOf(
+            0xBB.toByte(), 0x8B.toByte(),
+            0xB3.toByte(), 0x82.toByte(), 0x13, 0x88.toByte(),
+            0xB7.toByte(), 0x85.toByte(), 0xF1.toByte(), 0x83.toByte(), 0x1E, 0x84.toByte(), 0x80.toByte(),
+        )
+        val cuesBody = cp1 + cp2
+        val cuesElement = byteArrayOf(
+            0x1C, 0x53, 0xBB.toByte(), 0x6B,
+            (0x80 or cuesBody.size).toByte(),
+        ) + cuesBody
+        assertEquals(cuesElement.size, FastStartMatroskaExtractor.peekCuesElementTotalBytes(cuesElement))
+        val chunkIndex = FastStartMatroskaExtractor.parseMkvCuesSeekMap(
+            data = cuesElement,
+            segmentContentPosition = 52L,
+            timecodeScaleNs = 1_000_000L,
+            durationUs = 10_000_000L,
+        )
+        assertNotNull(chunkIndex)
+        assertEquals(2, chunkIndex!!.length)
+        assertEquals(0L, chunkIndex.timesUs[0])
+        assertEquals(5_000_000L, chunkIndex.timesUs[1])
+        assertEquals(52L + 500L, chunkIndex.offsets[0])
+        assertEquals(52L + 2_000_000L, chunkIndex.offsets[1])
+        assertEquals(5_000_000L, chunkIndex.getSeekPoints(6_000_000L).first.timeUs)
+        assertEquals(52L + 2_000_000L, chunkIndex.getSeekPoints(6_000_000L).first.position)
+    }
+}

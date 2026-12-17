@@ -151,4 +151,5 @@ object Glyphs {
     const val Unlock = "🔓"
     const val Sparkle = "✦"
     const val Brightness = "☀"
+    const val Download = "↓"
 }

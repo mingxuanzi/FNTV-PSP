@@ -25,7 +25,9 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -44,6 +46,9 @@ import com.pico.spatial.ui.design.CircularProgressIndicator
 import com.pico.spatial.ui.design.Text
 import com.qiaokes.fntv.spatial.domain.model.MediaSourceOption
 import com.qiaokes.fntv.spatial.domain.model.MediaType
+import com.qiaokes.fntv.spatial.domain.model.OfflineDownloadRequest
+import com.qiaokes.fntv.spatial.domain.model.OfflineDownloadTask
+import com.qiaokes.fntv.spatial.platform.AppGraph
 import com.qiaokes.fntv.spatial.ui.common.BACKDROP_WIDTH
 import com.qiaokes.fntv.spatial.ui.common.ErrorState
 import com.qiaokes.fntv.spatial.ui.common.Glyph
@@ -59,6 +64,7 @@ import com.qiaokes.fntv.spatial.ui.common.formatDurationLong
 import com.qiaokes.fntv.spatial.ui.common.formatFileSize
 import com.qiaokes.fntv.spatial.ui.common.formatRating
 import com.qiaokes.fntv.spatial.ui.common.formatYear
+import com.qiaokes.fntv.spatial.ui.detail.components.DownloadSheet
 import com.qiaokes.fntv.spatial.ui.detail.components.EpisodeCard
 import com.qiaokes.fntv.spatial.ui.theme.AppColors
 
@@ -82,6 +88,13 @@ fun DetailRoute(
         factory = DetailViewModel.factory(guid),
     )
     val state by viewModel.state.collectAsStateWithLifecycle()
+    var showDownloadSheet by remember { mutableStateOf(false) }
+    val ownerKey = AppGraph.offlineDownloads.currentOwnerKey()
+    val downloadTasks: Map<String, OfflineDownloadTask> = remember(state.downloadTasks, ownerKey) {
+        state.downloadTasks
+            .filter { ownerKey.isBlank() || it.ownerKey.isBlank() || it.ownerKey == ownerKey }
+            .associateBy { it.guid.ifBlank { it.id } }
+    }
     DetailScreen(
         state = state,
         onBack = onBack,
@@ -90,11 +103,84 @@ fun DetailRoute(
         onSelectSource = { viewModel.dispatch(DetailEvent.SelectSource(it)) },
         onToggleFavorite = { viewModel.dispatch(DetailEvent.ToggleFavorite) },
         onToggleWatched = { viewModel.dispatch(DetailEvent.ToggleWatched) },
-        onOpenEpisode = onOpenDetail,
+        onOpenEpisode = { episodeGuid ->
+            onPlay(episodeGuid, viewModel.firstPlayableSourceIndex(episodeGuid))
+        },
         onPlayFirst = {
             viewModel.firstPlayableGuid()?.let { targetGuid ->
                 onPlay(targetGuid, viewModel.firstPlayableSourceIndex(targetGuid))
             }
+        },
+        downloadTasks = downloadTasks,
+        showDownloadSheet = showDownloadSheet,
+        onDownloadClick = {
+            state.item?.let { item ->
+                val targetGuid = if (item.type == MediaType.TV || item.type == MediaType.SEASON) {
+                    state.episodes.firstOrNull()?.guid ?: item.guid
+                } else {
+                    item.guid
+                }
+                viewModel.loadDownloadResolutions(targetGuid)
+                showDownloadSheet = true
+            }
+        },
+        onDismissDownloadSheet = { showDownloadSheet = false },
+        onConfirmDownload = { selectedGuids, resolution ->
+            val item = state.item
+            if (item != null && selectedGuids.isNotEmpty()) {
+                val currentOwner = AppGraph.offlineDownloads.currentOwnerKey()
+                val requests = buildList {
+                    if (item.type == MediaType.TV || item.type == MediaType.SEASON) {
+                        state.episodes
+                            .filter { it.guid in selectedGuids }
+                            .forEach { episode ->
+                                add(
+                                    OfflineDownloadRequest(
+                                        itemGuid = episode.guid,
+                                        title = episode.title,
+                                        parentGuid = if (item.type == MediaType.TV) {
+                                            item.guid
+                                        } else {
+                                            item.parentGuid.ifBlank { item.guid }
+                                        },
+                                        parentTitle = if (item.type == MediaType.TV) {
+                                            item.title
+                                        } else {
+                                            item.parentTitle.ifBlank { item.tvTitle }.ifBlank { item.title }
+                                        },
+                                        cover = episode.poster.ifBlank { item.poster },
+                                        parentCover = item.poster,
+                                        seasonNumber = episode.seasonNumber,
+                                        episodeNumber = episode.episodeNumber,
+                                        durationSec = episode.durationSec,
+                                        mediaType = MediaType.EPISODE.name,
+                                        resolution = resolution,
+                                        ownerKey = currentOwner,
+                                    ),
+                                )
+                            }
+                    } else if (item.guid in selectedGuids) {
+                        add(
+                            OfflineDownloadRequest(
+                                itemGuid = item.guid,
+                                title = item.title,
+                                parentGuid = item.parentGuid,
+                                parentTitle = item.tvTitle.ifBlank { item.parentTitle }.ifBlank { item.title },
+                                cover = item.poster,
+                                parentCover = item.poster,
+                                seasonNumber = item.seasonNumber,
+                                episodeNumber = item.episodeNumber,
+                                durationSec = item.durationSec,
+                                mediaType = item.type.name,
+                                resolution = resolution,
+                                ownerKey = currentOwner,
+                            ),
+                        )
+                    }
+                }
+                viewModel.enqueueDownloads(requests)
+            }
+            showDownloadSheet = false
         },
     )
 }
@@ -111,8 +197,14 @@ fun DetailScreen(
     onToggleWatched: () -> Unit,
     onOpenEpisode: (String) -> Unit,
     onPlayFirst: () -> Unit,
+    downloadTasks: Map<String, OfflineDownloadTask> = emptyMap(),
+    showDownloadSheet: Boolean = false,
+    onDownloadClick: () -> Unit = {},
+    onDismissDownloadSheet: () -> Unit = {},
+    onConfirmDownload: (Set<String>, String) -> Unit = { _, _ -> },
 ) {
     val item = state.item
+    Box(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize()) {
         ScreenTitle(
             title = item?.title.orEmpty().ifBlank { "详情" },
@@ -256,6 +348,44 @@ fun DetailScreen(
                                             },
                                         ) {
                                             Text("播放", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                        val singleDownloadTask = if (item.type != MediaType.TV && item.type != MediaType.SEASON) {
+                                            downloadTasks[item.guid]
+                                        } else {
+                                            null
+                                        }
+                                        val downloadLabel = when {
+                                            singleDownloadTask == null -> "下载"
+                                            singleDownloadTask.status == com.qiaokes.fntv.spatial.domain.model.OfflineDownloadStatus.DOWNLOADED -> "已下载"
+                                            singleDownloadTask.status == com.qiaokes.fntv.spatial.domain.model.OfflineDownloadStatus.DOWNLOADING ->
+                                                "下载中 ${singleDownloadTask.progress}%"
+                                            singleDownloadTask.status == com.qiaokes.fntv.spatial.domain.model.OfflineDownloadStatus.PAUSED -> "已暂停"
+                                            singleDownloadTask.status == com.qiaokes.fntv.spatial.domain.model.OfflineDownloadStatus.WAITING -> "等待下载"
+                                            singleDownloadTask.status == com.qiaokes.fntv.spatial.domain.model.OfflineDownloadStatus.MISSING ||
+                                                singleDownloadTask.status == com.qiaokes.fntv.spatial.domain.model.OfflineDownloadStatus.FAILED -> "下载异常"
+                                            else -> "下载"
+                                        }
+                                        Button(
+                                            onClick = onDownloadClick,
+                                            size = ButtonDefaults.Regular,
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = Color.White.copy(alpha = 0.20f),
+                                                contentColor = Color.White,
+                                            ),
+                                            leadingIcon = {
+                                                Glyph(
+                                                    if (singleDownloadTask?.status == com.qiaokes.fntv.spatial.domain.model.OfflineDownloadStatus.DOWNLOADED) {
+                                                        Glyphs.Check
+                                                    } else {
+                                                        Glyphs.Download
+                                                    },
+                                                    null,
+                                                    size = 17.dp,
+                                                    color = Color.White,
+                                                )
+                                            },
+                                        ) {
+                                            Text(downloadLabel, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                                         }
                                         Button(
                                             onClick = onToggleFavorite,
@@ -422,6 +552,7 @@ fun DetailScreen(
                                     EpisodeCard(
                                         episode = episode,
                                         modifier = Modifier.weight(1f),
+                                        downloadTask = downloadTasks[episode.guid],
                                     ) { onOpenEpisode(episode.guid) }
                                 }
                                 repeat(episodeColumns - row.size) {
@@ -446,6 +577,18 @@ fun DetailScreen(
                     }
                 }
             }
+        }
+    }
+        if (showDownloadSheet && item != null) {
+            DownloadSheet(
+                item = item,
+                episodes = state.episodes,
+                tasksByGuid = downloadTasks,
+                resolutions = state.downloadResolutions,
+                resolutionsLoading = state.downloadResolutionsLoading,
+                onDismiss = onDismissDownloadSheet,
+                onConfirm = onConfirmDownload,
+            )
         }
     }
 }

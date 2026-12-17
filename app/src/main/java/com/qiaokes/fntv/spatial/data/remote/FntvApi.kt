@@ -2,15 +2,22 @@ package com.qiaokes.fntv.spatial.data.remote
 
 import android.util.Base64
 import android.util.Log
+import com.qiaokes.fntv.spatial.domain.model.AdminMediaLibrary
 import com.qiaokes.fntv.spatial.domain.model.AudioTrack
+import com.qiaokes.fntv.spatial.domain.model.AuthorizedDir
 import com.qiaokes.fntv.spatial.domain.model.CloudStorageInfo
+import com.qiaokes.fntv.spatial.domain.model.DefaultMediaPermission
 import com.qiaokes.fntv.spatial.domain.model.DirectLink
 import com.qiaokes.fntv.spatial.domain.model.Episode
+import com.qiaokes.fntv.spatial.domain.model.GpuInfo
 import com.qiaokes.fntv.spatial.domain.model.ItemListPage
 import com.qiaokes.fntv.spatial.domain.model.MediaItem
 import com.qiaokes.fntv.spatial.domain.model.MediaLibrary
+import com.qiaokes.fntv.spatial.domain.model.MediaServerInfo
 import com.qiaokes.fntv.spatial.domain.model.MediaType
+import com.qiaokes.fntv.spatial.domain.model.MediaUserInfo
 import com.qiaokes.fntv.spatial.domain.model.PlayInfo
+import com.qiaokes.fntv.spatial.domain.model.TaskScheduleItem
 import com.qiaokes.fntv.spatial.domain.model.PlayListItem
 import com.qiaokes.fntv.spatial.domain.model.Season
 import com.qiaokes.fntv.spatial.domain.model.StreamFileInfo
@@ -50,6 +57,68 @@ data class StreamTarget(
     val isHlsStream: Boolean
         get() = isHls || url.contains(".m3u8", ignoreCase = true)
 }
+
+data class PasswordChangeOutcome(
+    val success: Boolean,
+    val token: String = "",
+    val message: String = "",
+)
+
+data class TaskScheduleOutcome(
+    val success: Boolean,
+    val items: List<TaskScheduleItem> = emptyList(),
+    val message: String = "",
+)
+
+data class TaskScheduleSettingOutcome(
+    val success: Boolean,
+    val enabled: Boolean = false,
+    val message: String = "",
+)
+
+data class MediaUsersOutcome(
+    val success: Boolean,
+    val users: List<MediaUserInfo> = emptyList(),
+    val message: String = "",
+)
+
+data class DefaultPermissionOutcome(
+    val success: Boolean,
+    val permission: DefaultMediaPermission? = null,
+    val message: String = "",
+)
+
+data class AdminLibrariesOutcome(
+    val success: Boolean,
+    val libraries: List<AdminMediaLibrary> = emptyList(),
+    val message: String = "",
+)
+
+data class AdminLibraryOutcome(
+    val success: Boolean,
+    val library: AdminMediaLibrary? = null,
+    val message: String = "",
+)
+
+data class AuthorizedDirsOutcome(
+    val success: Boolean,
+    val isFnOS: Boolean = true,
+    val dirs: List<AuthorizedDir> = emptyList(),
+    val message: String = "",
+)
+
+data class ServerInfoOutcome(
+    val success: Boolean,
+    val info: MediaServerInfo? = null,
+    val gpus: List<GpuInfo> = emptyList(),
+    val message: String = "",
+)
+
+data class ApiActionResult(
+    val success: Boolean,
+    val message: String = "",
+    val code: Int = 0,
+)
 
 class FntvApi(
     private val http: FntvHttp,
@@ -125,6 +194,422 @@ class FntvApi(
     }
 
     suspend fun getUserInfo(): ApiEnvelope = call("/v/api/v1/user/info", "GET")
+
+    /** Changes the media account password; v2 hashes the password like login. */
+    suspend fun changePassword(newPassword: String): PasswordChangeOutcome {
+        val v1 = call(
+            "/v/api/v1/user/passwd",
+            "POST",
+            body = JSONObject().put("password", newPassword),
+        )
+        if (v1.success) {
+            return PasswordChangeOutcome(success = true, token = extractPasswordToken(v1))
+        }
+        val v2 = call(
+            "/v/api/v2/user/passwd",
+            "POST",
+            body = JSONObject().put("password", FntvHttp.sha256(newPassword)),
+        )
+        if (v2.success) {
+            return PasswordChangeOutcome(success = true, token = extractPasswordToken(v2))
+        }
+        return PasswordChangeOutcome(
+            success = false,
+            message = v2.message.ifBlank { v1.message }.ifBlank { "修改密码失败" },
+        )
+    }
+
+    private fun extractPasswordToken(envelope: ApiEnvelope): String =
+        envelope.string()?.takeIf { it.isNotBlank() }
+            ?: envelope.obj()?.str("token")?.takeIf { it.isNotBlank() }
+            ?: ""
+
+    suspend fun getMediaUsersOutcome(): MediaUsersOutcome {
+        val response = call("/v/api/v1/manager/user/list", "GET")
+        if (!response.success) {
+            return MediaUsersOutcome(
+                success = false,
+                message = response.message.ifBlank { "无法读取用户列表" },
+            )
+        }
+        val array = response.array()
+            ?: response.obj()?.arr("list")
+            ?: response.obj()?.arr("users")
+        return MediaUsersOutcome(
+            success = true,
+            users = array?.let(::parseMediaUserList).orEmpty(),
+        )
+    }
+
+    suspend fun getMediaUsers(): List<MediaUserInfo> = getMediaUsersOutcome().users
+
+    suspend fun createMediaUser(
+        username: String,
+        password: String,
+        mediaPermission: Int,
+        mediaDbGuids: List<String>,
+    ): ApiActionResult {
+        val body = JSONObject()
+            .put("username", username.trim())
+            .put("password", password)
+            .put("is_admin", 0)
+            .put("media_permission", mediaPermission)
+            .put("mediadb_list", JSONArray(mediaDbGuids))
+        val v1 = call("/v/api/v1/manager/user/create", "PUT", body = body)
+        if (v1.success) return ApiActionResult(true)
+        if (isUnsupportedEndpoint(v1)) {
+            val v2Body = JSONObject(body.toString()).put("password", FntvHttp.sha256(password))
+            val v2 = call("/v/api/v2/manager/user/create", "PUT", body = v2Body)
+            if (v2.success) return ApiActionResult(true)
+            if (!isUnsupportedEndpoint(v2)) {
+                return ApiActionResult(false, v2.message.ifBlank { "新增用户失败" }, v2.code)
+            }
+        }
+        return ApiActionResult(false, v1.message.ifBlank { "新增用户失败" }, v1.code)
+    }
+
+    suspend fun updateMediaUser(
+        guid: String,
+        username: String,
+        password: String,
+        mediaPermission: Int,
+        mediaDbGuids: List<String>,
+    ): ApiActionResult {
+        val body = JSONObject()
+            .put("guid", guid)
+            .put("username", username.trim())
+            .put("is_admin", 0)
+            .put("media_permission", mediaPermission)
+            .put("mediadb_list", JSONArray(mediaDbGuids))
+        if (password.isNotBlank()) body.put("password", password)
+        val v1 = call("/v/api/v1/manager/user/$guid", "POST", body = body)
+        if (v1.success) return ApiActionResult(true)
+        if (isUnsupportedEndpoint(v1)) {
+            val v2Body = JSONObject(body.toString())
+            if (password.isNotBlank()) v2Body.put("password", FntvHttp.sha256(password))
+            val v2 = call("/v/api/v2/manager/user/$guid", "POST", body = v2Body)
+            if (v2.success) return ApiActionResult(true)
+            if (!isUnsupportedEndpoint(v2)) {
+                return ApiActionResult(false, v2.message.ifBlank { "更新用户失败" }, v2.code)
+            }
+        }
+        return ApiActionResult(false, v1.message.ifBlank { "更新用户失败" }, v1.code)
+    }
+
+    suspend fun deleteMediaUser(guid: String): ApiActionResult {
+        val response = call(
+            "/v/api/v1/manager/user/$guid",
+            "DELETE",
+            body = JSONObject().put("guid", guid),
+        )
+        return response.toActionResult("删除用户失败")
+    }
+
+    suspend fun unlockMediaUser(guid: String): ApiActionResult {
+        val response = call(
+            "/v/api/v1/manager/user/unlock",
+            "POST",
+            body = JSONObject().put("guid", guid),
+        )
+        return response.toActionResult("解除封禁失败")
+    }
+
+    suspend fun getDefaultUserPermissionOutcome(): DefaultPermissionOutcome {
+        val response = call("/v/api/v1/manager/template/permission", "GET")
+        if (!response.success) {
+            return DefaultPermissionOutcome(
+                success = false,
+                message = response.message.ifBlank { "无法读取默认权限" },
+            )
+        }
+        val data = response.obj() ?: return DefaultPermissionOutcome(true, DefaultMediaPermission())
+        val permission = DefaultMediaPermission(
+            mediaPermission = data.int("media_permission"),
+            mediaDbGuids = parseGuidList(data.arr("mediadb_list")),
+        )
+        return DefaultPermissionOutcome(true, permission)
+    }
+
+    suspend fun updateDefaultUserPermission(
+        mediaPermission: Int,
+        mediaDbGuids: List<String>,
+    ): ApiActionResult {
+        val body = JSONObject().put("media_permission", mediaPermission)
+        if (mediaPermission == MediaUserInfo.PERMISSION_PART) {
+            body.put("mediadb_list", JSONArray(mediaDbGuids))
+        }
+        val response = call("/v/api/v1/manager/template/permission", "POST", body = body)
+        return response.toActionResult("更新默认权限失败")
+    }
+
+    suspend fun getAdminMediaLibrariesOutcome(): AdminLibrariesOutcome {
+        val response = call("/v/api/v1/mdb/list", "GET")
+        if (!response.success) {
+            return AdminLibrariesOutcome(
+                success = false,
+                message = response.message.ifBlank { "无法读取媒体库列表" },
+            )
+        }
+        val array = response.array()
+            ?: response.obj()?.arr("list")
+            ?: response.obj()?.arr("mdbs")
+            ?: JSONArray()
+        val libraries = buildList {
+            for (index in 0 until array.length()) {
+                val json = array.optJSONObject(index) ?: continue
+                add(parseAdminMediaLibrary(json))
+            }
+        }
+        return AdminLibrariesOutcome(true, libraries)
+    }
+
+    suspend fun getAdminMediaLibraryOutcome(guid: String): AdminLibraryOutcome {
+        val response = call("/v/api/v1/mdb/$guid", "GET")
+        if (!response.success) {
+            return AdminLibraryOutcome(
+                success = false,
+                message = response.message.ifBlank { "无法读取媒体库详情" },
+            )
+        }
+        val data = response.obj()?.obj("mdb") ?: response.obj()
+            ?: return AdminLibraryOutcome(false, message = "媒体库不存在")
+        return AdminLibraryOutcome(true, parseAdminMediaLibrary(data))
+    }
+
+    suspend fun createMediaLibrary(library: AdminMediaLibrary): ApiActionResult {
+        val response = call(
+            "/v/api/v1/mdb/create",
+            "PUT",
+            body = buildAdminLibraryBody(library, includeGuid = false),
+        )
+        return response.toActionResult("创建媒体库失败")
+    }
+
+    suspend fun updateMediaLibrary(library: AdminMediaLibrary): ApiActionResult {
+        if (library.guid.isBlank()) return ApiActionResult(false, "媒体库标识为空")
+        val response = call(
+            "/v/api/v1/mdb/${library.guid}",
+            "POST",
+            body = buildAdminLibraryBody(library, includeGuid = true),
+        )
+        return response.toActionResult("更新媒体库失败")
+    }
+
+    suspend fun deleteMediaLibrary(guid: String): ApiActionResult {
+        val response = call(
+            "/v/api/v1/mdb/$guid",
+            "DELETE",
+            body = JSONObject().put("guid", guid),
+        )
+        return response.toActionResult("删除媒体库失败")
+    }
+
+    suspend fun scanMediaLibrary(guid: String, dirList: List<String> = emptyList()): ApiActionResult {
+        val body = JSONObject().put("guid", guid)
+        if (dirList.isNotEmpty()) body.put("dir_list", JSONArray(dirList))
+        val response = call("/v/api/v1/mdb/scan/$guid", "POST", body = body)
+        return response.toActionResult("扫描媒体库失败")
+    }
+
+    suspend fun scanAllMediaLibraries(): ApiActionResult {
+        val response = call("/v/api/v1/mdb/scanall", "POST", body = JSONObject())
+        return response.toActionResult("扫描全部媒体库失败")
+    }
+
+    suspend fun refreshMediaLibrary(guid: String): ApiActionResult {
+        val response = call(
+            "/v/api/v1/mdb/refresh",
+            "POST",
+            body = JSONObject().put("mdb_guid", guid),
+        )
+        return response.toActionResult("刷新元数据失败")
+    }
+
+    suspend fun getAuthorizedDirsOutcome(): AuthorizedDirsOutcome {
+        val response = call("/v/api/v1/server/getAppAuthorizedDir", "GET")
+        if (!response.success) {
+            return AuthorizedDirsOutcome(
+                success = false,
+                message = response.message.ifBlank { "无法读取可访问目录" },
+            )
+        }
+        val data = response.obj()
+        val array = data?.arr("authDirList") ?: response.array()
+        val dirs = buildList {
+            if (array != null) {
+                for (index in 0 until array.length()) {
+                    val json = array.optJSONObject(index) ?: continue
+                    val path = json.str("path")
+                    if (path.isBlank()) continue
+                    add(
+                        AuthorizedDir(
+                            path = path,
+                            storageType = json.int("storageType"),
+                            type = json.int("type"),
+                            comment = json.str("comment"),
+                        ),
+                    )
+                }
+            }
+        }
+        return AuthorizedDirsOutcome(
+            success = true,
+            isFnOS = data?.bool("isFnOS") != false,
+            dirs = dirs,
+        )
+    }
+
+    suspend fun getServerInfoOutcome(): ServerInfoOutcome {
+        val response = call("/v/api/v1/server/info", "GET")
+        if (!response.success) {
+            return ServerInfoOutcome(
+                success = false,
+                message = response.message.ifBlank { "无法读取服务器设置" },
+            )
+        }
+        val data = response.obj()
+            ?: return ServerInfoOutcome(false, message = "服务器未返回设置数据")
+        val gpusResponse = call("/v/api/v1/server/gpu/list", "GET")
+        val gpusArray = gpusResponse.array()
+            ?: gpusResponse.obj()?.arr("list")
+        val gpus = buildList {
+            if (gpusArray != null) {
+                for (index in 0 until gpusArray.length()) {
+                    val json = gpusArray.optJSONObject(index) ?: continue
+                    add(
+                        GpuInfo(
+                            sequence = json.int("sequence").takeIf { it > 0 } ?: (index + 1),
+                            model = json.str("model"),
+                        ),
+                    )
+                }
+            }
+        }
+        return ServerInfoOutcome(true, parseMediaServerInfo(data), gpus)
+    }
+
+    suspend fun updateServerInfo(info: MediaServerInfo): ApiActionResult {
+        val data = runCatching { JSONObject(info.rawJson) }.getOrElse { JSONObject() }
+        data.put("name", info.name.trim())
+        data.put("lan", info.language)
+        data.put("gpu_acc", if (info.gpuAcc) 1 else 0)
+        data.put("gpu_prefer", info.gpuPrefer)
+        data.put("cpu_allow_decoding", if (info.cpuAllowDecoding) 1 else 0)
+        data.put("file_monitor", if (info.fileMonitor) 1 else 0)
+        data.put("direct_link_enable", if (info.directLinkEnable) 1 else 0)
+        data.put("direct_link_allowed_level", info.directLinkAllowedLevel)
+        data.put("meta_dir_vol_index", info.metaDirVolIndex)
+        data.put("mediasrv_cache_vol_index", info.cacheVolIndex)
+        val response = call("/v/api/v1/server/info", "POST", body = data)
+        return response.toActionResult("保存服务器设置失败")
+    }
+
+    suspend fun getTaskSchedules(): TaskScheduleOutcome {
+        val response = call("/v/api/v1/task/schedule/list", "GET")
+        if (!response.success) {
+            return TaskScheduleOutcome(
+                success = false,
+                message = response.message.ifBlank { "无法读取任务计划" },
+            )
+        }
+        val array = response.array()
+            ?: response.obj()?.arr("list")
+            ?: response.obj()?.arr("plans")
+            ?: response.obj()?.arr("schedules")
+            ?: response.obj()?.arr("items")
+        val items = buildList {
+            if (array != null) {
+                for (index in 0 until array.length()) {
+                    val json = array.optJSONObject(index) ?: continue
+                    val name = json.str("name")
+                    val type = json.str("type")
+                    val fallbackTitle = json.str("title")
+                        .ifBlank { json.str("plan_name") }
+                        .ifBlank { json.str("task_name") }
+                        .ifBlank { json.str("label") }
+                    val title = (taskTitle(name, type).ifBlank { fallbackTitle })
+                        .ifBlank { "计划任务 ${index + 1}" }
+                    val detail = json.str("description")
+                        .ifBlank { json.str("desc") }
+                        .ifBlank { json.str("remark") }
+                        .ifBlank { taskDescription(name, type) }
+                    val schedule = json.str("schedule")
+                        .ifBlank { json.str("cron") }
+                        .ifBlank { json.str("time") }
+                        .ifBlank { json.optJSONObject("schedule")?.toString().orEmpty() }
+                        .ifBlank { json.str("plan") }
+                    val enabled = when {
+                        json.has("enabled") -> json.bool("enabled")
+                        json.has("is_enabled") -> json.bool("is_enabled")
+                        json.has("status") -> json.int("status") != 0
+                        else -> null
+                    }
+                    add(
+                        TaskScheduleItem(
+                            title = title,
+                            description = detail,
+                            schedule = schedule,
+                            enabled = enabled,
+                            name = name,
+                            type = type,
+                            status = json.int("status"),
+                            interval = json.int("interval"),
+                            totalCount = json.int("total_count"),
+                            finishedCount = json.int("finished_count"),
+                            lastRunStartTimeMs = json.long("last_run_start_time"),
+                            lastRunEndTimeMs = json.long("last_run_end_time"),
+                        ),
+                    )
+                }
+            }
+        }
+        return TaskScheduleOutcome(success = true, items = items)
+    }
+
+    suspend fun getTaskScheduleSettingOutcome(): TaskScheduleSettingOutcome {
+        val response = call(
+            "/v/api/v1/task/schedule/getSetting",
+            "POST",
+            body = JSONObject(),
+        )
+        if (!response.success) {
+            return TaskScheduleSettingOutcome(
+                success = false,
+                message = response.message.ifBlank { "无法读取任务计划开关" },
+            )
+        }
+        val raw = response.obj()?.opt("task_switch")
+        val enabled = when (raw) {
+            is Boolean -> raw
+            is Number -> raw.toInt() != 0
+            is String -> raw == "1" || raw.equals("true", ignoreCase = true)
+            else -> false
+        }
+        return TaskScheduleSettingOutcome(success = true, enabled = enabled)
+    }
+
+    suspend fun setTaskScheduleSetting(enabled: Boolean): ApiActionResult {
+        val response = call(
+            "/v/api/v1/task/schedule/set",
+            "POST",
+            body = JSONObject().put("task_switch", if (enabled) "1" else "0"),
+        )
+        return response.toActionResult(if (enabled) "开启任务计划失败" else "关闭任务计划失败")
+    }
+
+    /** Available transcode download quality tiers for an item, e.g. 1080p / 720p / 480p. */
+    suspend fun getDownloadResolutions(itemGuid: String): List<String> {
+        if (itemGuid.isBlank()) return emptyList()
+        val response = call("/v/api/v1/download/resolution/$itemGuid", "GET")
+        if (!response.success) return emptyList()
+        val array = response.array() ?: response.obj()?.arr("list") ?: return emptyList()
+        return buildList {
+            for (index in 0 until array.length()) {
+                val value = array.optString(index).trim()
+                if (value.isNotBlank() && value !in this) add(value)
+            }
+        }
+    }
 
     suspend fun logout(): ApiEnvelope = call("/v/api/v1/user/logout", "POST", body = JSONObject())
 
@@ -1155,3 +1640,209 @@ private fun parseFile(json: JSONObject): StreamFileInfo = StreamFileInfo(
     canPlay = json.int("can_play") != 0 || !json.has("can_play"),
     playError = json.str("play_error"),
 )
+
+private fun ApiEnvelope.toActionResult(fallback: String): ApiActionResult {
+    if (success) return ApiActionResult(true)
+    val msg = message.ifBlank { fallback }
+    return ApiActionResult(false, msg, code)
+}
+
+private fun isUnsupportedEndpoint(envelope: ApiEnvelope): Boolean =
+    envelope.httpCode == 404 || envelope.httpCode == 405 || envelope.httpCode == 501
+
+private fun parseGuidList(array: JSONArray?): List<String> {
+    if (array == null) return emptyList()
+    return buildList {
+        for (index in 0 until array.length()) {
+            val raw = array.opt(index)
+            val guid = when (raw) {
+                is String -> raw
+                is JSONObject -> raw.str("guid")
+                else -> ""
+            }
+            if (guid.isNotBlank() && guid !in this) add(guid)
+        }
+    }
+}
+
+private fun parseMediaUserList(array: JSONArray): List<MediaUserInfo> = buildList {
+    for (index in 0 until array.length()) {
+        val json = array.optJSONObject(index) ?: continue
+        val isAdmin = json.bool("is_admin") || json.int("is_admin") == 1
+        val mediaDbArray = json.arr("mediadb_list")
+        val dbGuids = buildList {
+            if (mediaDbArray != null) {
+                for (dbIndex in 0 until mediaDbArray.length()) {
+                    val item = mediaDbArray.optJSONObject(dbIndex) ?: continue
+                    val guid = item.str("guid")
+                    if (guid.isNotBlank()) add(guid)
+                }
+            }
+        }
+        val dbTitles = buildList {
+            if (mediaDbArray != null) {
+                for (dbIndex in 0 until mediaDbArray.length()) {
+                    val item = mediaDbArray.optJSONObject(dbIndex) ?: continue
+                    val title = item.str("title").ifBlank { item.str("name") }
+                    if (title.isNotBlank()) add(title)
+                }
+            }
+        }
+        val sourceName = run {
+            val sources = json.arr("sources")
+            var fallback = ""
+            if (sources != null) {
+                for (sourceIndex in 0 until sources.length()) {
+                    val source = sources.optJSONObject(sourceIndex) ?: continue
+                    val name = source.str("source_name").ifBlank { source.str("name") }
+                    if (name.isBlank()) continue
+                    if (source.str("source").equals("Trim-NAS", ignoreCase = true)) {
+                        fallback = name
+                        break
+                    }
+                    if (fallback.isBlank()) fallback = name
+                }
+            }
+            fallback
+        }
+        add(
+            MediaUserInfo(
+                guid = json.str("guid"),
+                username = json.str("username").ifBlank { json.str("account") },
+                nickname = json.str("nickname"),
+                isAdmin = isAdmin,
+                isBanned = json.bool("is_banned") || json.int("is_banned") == 1,
+                bannedUntil = json.long("banned_until"),
+                mediaPermission = if (json.has("media_permission")) {
+                    json.int("media_permission")
+                } else if (isAdmin) {
+                    MediaUserInfo.PERMISSION_ALL
+                } else {
+                    MediaUserInfo.PERMISSION_NONE
+                },
+                mediaDbGuids = dbGuids,
+                mediaDbTitles = dbTitles,
+                sourceName = sourceName,
+                lastLoginTimeSec = json.long("last_login_time"),
+            ),
+        )
+    }
+}
+
+private fun parseAdminMediaLibrary(json: JSONObject): AdminMediaLibrary {
+    val dirs = buildList {
+        val array = json.arr("dir_list")
+        if (array != null) {
+            for (index in 0 until array.length()) {
+                val path = array.optString(index).trim()
+                if (path.isNotBlank()) add(path)
+            }
+        } else {
+            val single = json.str("dir").trim()
+            if (single.isNotBlank()) add(single)
+        }
+    }
+    val posters = buildList {
+        val array = json.arr("posters")
+        if (array != null) {
+            for (index in 0 until array.length()) {
+                val poster = array.optString(index).trim()
+                if (poster.isNotBlank()) add(poster)
+            }
+        }
+    }
+    val language = json.str("lan").ifBlank { json.str("language") }.ifBlank { "zh-CN" }
+    return AdminMediaLibrary(
+        guid = json.str("guid"),
+        name = json.str("name").ifBlank { json.str("title") },
+        category = json.str("category").ifBlank { "Movie" },
+        dirList = dirs,
+        language = language,
+        includeAdult = json.bool("include_adult"),
+        autoScrapSubtitle = if (json.has("auto_scrap_subtitle")) json.bool("auto_scrap_subtitle") else true,
+        subtitleLanguage = json.str("subtitle_lan").ifBlank { language },
+        preferLocalNfo = if (json.has("prefer_local_nfo")) json.bool("prefer_local_nfo") else true,
+        skipFileSize = if (json.has("skip_filesize")) json.int("skip_filesize") else 0,
+        autoProgressThumb = if (json.has("auto_progress_thumb")) json.bool("auto_progress_thumb") else true,
+        viewType = json.int("view_type"),
+        poster = json.str("poster"),
+        posters = posters,
+        posterType = json.int("poster_type"),
+        refreshDisabled = json.bool("refresh_disabled"),
+        rawJson = json.toString(),
+    )
+}
+
+private fun buildAdminLibraryBody(
+    library: AdminMediaLibrary,
+    includeGuid: Boolean,
+): JSONObject {
+    val body = JSONObject()
+        .put("name", library.name.trim())
+        .put("category", library.category)
+        .put("dir_list", JSONArray(library.dirList))
+        .put("lan", library.language)
+        .put("include_adult", library.includeAdult)
+        .put("skip_filesize", library.skipFileSize)
+        .put("auto_progress_thumb", if (library.autoProgressThumb) 1 else 0)
+        .put("prefer_local_nfo", if (library.preferLocalNfo) 1 else 0)
+        .put("view_type", library.viewType)
+        .put("subtitle_lan", library.subtitleLanguage)
+        .put("auto_scrap_subtitle", if (library.autoScrapSubtitle) 1 else 0)
+    if (includeGuid) body.put("guid", library.guid)
+    return body
+}
+
+private fun parseMediaServerInfo(data: JSONObject): MediaServerInfo {
+    val supported = buildList {
+        val array = data.arr("supported_languages")
+        if (array != null) {
+            for (index in 0 until array.length()) {
+                val value = array.optString(index).trim()
+                if (value.isNotBlank() && value !in this) add(value)
+            }
+        }
+    }.ifEmpty { listOf("zh-CN") }
+    val language = data.str("lan").ifBlank { data.str("language") }.ifBlank { supported.first() }
+    return MediaServerInfo(
+        guid = data.str("guid"),
+        name = data.str("name"),
+        language = language,
+        supportedLanguages = supported,
+        defaultLanguage = data.str("default_language").ifBlank { language },
+        gpuAcc = if (data.has("gpu_acc")) data.bool("gpu_acc") || data.int("gpu_acc") == 1 else true,
+        gpuPrefer = data.int("gpu_prefer").takeIf { it > 0 } ?: 1,
+        cpuAllowDecoding = if (data.has("cpu_allow_decoding")) {
+            data.bool("cpu_allow_decoding") || data.int("cpu_allow_decoding") == 1
+        } else {
+            true
+        },
+        directLinkEnable = if (data.has("direct_link_enable")) {
+            data.bool("direct_link_enable") || data.int("direct_link_enable") == 1
+        } else {
+            true
+        },
+        directLinkAllowedLevel = data.int("direct_link_allowed_level"),
+        fileMonitor = data.bool("file_monitor") || data.int("file_monitor") == 1,
+        metaDir = data.str("meta_dir"),
+        metaDirVolIndex = data.int("meta_dir_vol_index"),
+        cacheDir = data.str("mediasrv_cache_dir"),
+        cacheVolIndex = data.int("mediasrv_cache_vol_index"),
+        region = data.str("region"),
+        rawJson = data.toString(),
+    )
+}
+
+private fun taskTitle(name: String, type: String): String = when {
+    name == "scrap-item" || type == "TaskItemScrap" -> "刮削媒体库"
+    name == "extra-subtitle" || type == "TaskSubtitleExtra" -> "提取内置字幕"
+    else -> ""
+}
+
+private fun taskDescription(name: String, type: String): String = when {
+    name == "scrap-item" || type == "TaskItemScrap" ->
+        "自动扫描媒体库并匹配影片元数据、海报与演员信息"
+    name == "extra-subtitle" || type == "TaskSubtitleExtra" ->
+        "自动提取媒体文件的内置字幕，供播放时直接选择使用"
+    else -> ""
+}

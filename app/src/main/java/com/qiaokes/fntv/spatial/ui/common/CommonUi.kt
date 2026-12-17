@@ -50,8 +50,13 @@ private val MetricChipShape = RoundedCornerShape(14.dp)
 
 @Composable
 fun AppBackdrop(content: @Composable () -> Unit) {
-    // Let the WindowContainer material background provide native frosted glass.
-    Box(Modifier.fillMaxSize()) {
+    // Light mode keeps the WindowContainer frosted glass; dark appearance paints
+    // this panel so the dynamic dark palette stays legible.
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(AppColors.backdrop),
+    ) {
         content()
     }
 }
@@ -216,7 +221,7 @@ fun MetricChip(label: String, value: String) {
     Column(
         Modifier
             .clip(MetricChipShape)
-            .background(Color.Vibrant.withVibrant(Vibrant.Light))
+            .background(AppColors.glassSurface)
             .border(1.dp, AppColors.border, MetricChipShape)
             .padding(horizontal = 18.dp, vertical = 12.dp),
     ) {

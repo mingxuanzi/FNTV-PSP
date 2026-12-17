@@ -37,6 +37,7 @@ internal enum class ToneMapMode(val uniformValue: Int) {
     NONE(0),
     PQ_BT2020(1),
     HLG_BT2020(2),
+    SDR_BT2020(3),
 }
 
 /**
@@ -70,6 +71,21 @@ internal class Stereo2D3DRenderer(
     @Volatile var videoSaturation: Float = 0.5f
     @Volatile var videoContrast: Float = 0.5f
     @Volatile var highNitsClip: Int = 0
+    @Volatile var colorVivid: Float = 0.15f
+    @Volatile var hdrDarkDetail: Boolean = true
+    @Volatile var highBitDepth: Boolean = true
+    private var blueNoiseTex = 0
+    private var colorFrameCounter = 0L
+    private val colorProgramLocations = HashMap<Int, ColorProgramLocs>()
+
+    private class ColorProgramLocs(
+        val vivid: Int,
+        val darkDetail: Int,
+        val highBitDepth: Int,
+        val blueNoise: Int,
+        val noiseOffset: Int,
+        val noisePhase: Int,
+    )
     @Volatile private var subtitleBitmap: Bitmap? = null
     @Volatile private var subtitleBitmapVersion: Int = 0
     @Volatile private var pgsBitmap: Bitmap? = null
@@ -89,13 +105,14 @@ internal class Stereo2D3DRenderer(
     @Volatile var sourceVideoHeight: Int = 1080
     @Volatile private var isAnimeMetadataHint: Boolean = false
     @Volatile private var activeSrProfile: SmartSrProfile = SmartSrProfile.CINEMA
+    private var lastLoggedDataSpace: Int = 0
 
     private val glThread = HandlerThread("fntv-cinema-gl").apply { start() }
     private val glHandler = Handler(glThread.looper)
 
-    private val aiHandler: Handler = SharedDepthEngine.handler()
-    private val prepHandler: Handler = SharedDepthEngine.prepHandler()
-    private val estimator: DepthAnythingEstimator = SharedDepthEngine.estimator(appContext, depthModel)
+    private val aiHandler: Handler by lazy { SharedDepthEngine.handler() }
+    private val prepHandler: Handler by lazy { SharedDepthEngine.prepHandler() }
+    private val estimator: DepthAnythingEstimator by lazy { SharedDepthEngine.estimator(appContext, depthModel) }
     private val modelWidth = depthModel.width
     private val modelHeight = depthModel.height
     private val aiWarmupRequested = AtomicBoolean(false)
@@ -108,9 +125,12 @@ internal class Stereo2D3DRenderer(
     private val aiBusy = AtomicBoolean(false)
     private val prepBusy = AtomicBoolean(false)
     private val npuStageLock = Any()
-    private val rgbaReadBuffer: ByteBuffer =
+    private val rgbaReadBuffer: ByteBuffer by lazy {
         ByteBuffer.allocateDirect(modelWidth * modelHeight * 4).order(ByteOrder.nativeOrder())
-    private val rgbaStagingBuffers = Array(2) { ByteArray(modelWidth * modelHeight * 4) }
+    }
+    private val rgbaStagingBuffers: Array<ByteArray> by lazy {
+        Array(2) { ByteArray(modelWidth * modelHeight * 4) }
+    }
 
     @Volatile private var inFlightNpuSlot = -1
     @Volatile private var npuLaunchNs = 0L
@@ -123,8 +143,10 @@ internal class Stereo2D3DRenderer(
     @Volatile private var stagedReadyBuf = -1
 
     // Per-slot CPU copy of the finished raw model output (written on the AI thread, uploaded on GL).
-    private val slotRawDepthCpu: Array<FloatBuffer> = Array(NUM_SLOTS) {
-        ByteBuffer.allocateDirect(modelWidth * modelHeight * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+    private val slotRawDepthCpu: Array<FloatBuffer> by lazy {
+        Array(NUM_SLOTS) {
+            ByteBuffer.allocateDirect(modelWidth * modelHeight * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        }
     }
 
     // Presentation queue state (GL thread only).
@@ -575,11 +597,17 @@ internal class Stereo2D3DRenderer(
         saturation: Float,
         contrast: Float,
         highNitsClip: Int,
+        colorVivid: Float = this.colorVivid,
+        hdrDarkDetail: Boolean = this.hdrDarkDetail,
+        highBitDepth: Boolean = this.highBitDepth,
     ) {
         this.hdrBrightness = hdrBrightness.coerceIn(0f, 1f)
         videoSaturation = saturation.coerceIn(0f, 1f)
         videoContrast = contrast.coerceIn(0f, 1f)
         this.highNitsClip = highNitsClip.coerceIn(0, 3)
+        this.colorVivid = colorVivid.coerceIn(0f, 1f)
+        this.hdrDarkDetail = hdrDarkDetail
+        this.highBitDepth = highBitDepth
         requestRedraw()
     }
 
@@ -672,9 +700,11 @@ internal class Stereo2D3DRenderer(
             processedGuideSeq = 0L
             awaitExactAfterCut = true
         }
-        aiHandler.post {
-            if (!released.get()) {
-                estimator.resetTemporalState()
+        if (aiWarmupRequested.get()) {
+            aiHandler.post {
+                if (!released.get()) {
+                    estimator.resetTemporalState()
+                }
             }
         }
     }
@@ -705,8 +735,10 @@ internal class Stereo2D3DRenderer(
         glLatch.await(3, TimeUnit.SECONDS)
         glThread.quitSafely()
 
-        aiHandler.post {
-            estimator.resetTemporalState()
+        if (aiWarmupRequested.get()) {
+            aiHandler.post {
+                estimator.resetTemporalState()
+            }
         }
     }
 
@@ -1311,6 +1343,18 @@ internal class Stereo2D3DRenderer(
             }
             st.updateTexImage()
             st.getTransformMatrix(stMatrix)
+            val frameDataSpace = runCatching { st.dataSpace }.getOrDefault(0)
+            if (frameDataSpace != lastLoggedDataSpace && frameDataSpace != 0) {
+                lastLoggedDataSpace = frameDataSpace
+                Log.i(
+                    TAG,
+                    "video frame dataSpace=0x${Integer.toHexString(frameDataSpace)} " +
+                        "transfer=${(frameDataSpace ushr 22) and 0x3f} " +
+                        "standard=${(frameDataSpace ushr 16) and 0x3f} " +
+                        "range=${(frameDataSpace ushr 27) and 0x3} " +
+                        "toneMap=$toneMapMode src=${sourceVideoWidth}x${sourceVideoHeight}",
+                )
+            }
             val nowMs = SystemClock.elapsedRealtime()
             val nowNs = System.nanoTime()
             // MediaCodec queues each frame ~35-50ms before its display time with the intended
@@ -1467,6 +1511,7 @@ internal class Stereo2D3DRenderer(
         val targetSurface = outputEglSurface
         if (targetSurface == EGL14.EGL_NO_SURFACE) return
         makeCurrent(targetSurface)
+        applyColorStateToAll()
 
         val nowMs = SystemClock.elapsedRealtime()
         val level = stereoLevel
@@ -3000,7 +3045,100 @@ internal class Stereo2D3DRenderer(
         GLES30.glDeleteShader(vs)
         GLES30.glDeleteShader(fs)
         check(status[0] != 0) { "Shader link failed: ${GLES30.glGetProgramInfoLog(prog)}" }
+        if (fragmentSrc.contains("uColorVivid")) {
+            val locs = ColorProgramLocs(
+                vivid = GLES30.glGetUniformLocation(prog, "uColorVivid"),
+                darkDetail = GLES30.glGetUniformLocation(prog, "uHdrDarkDetail"),
+                highBitDepth = GLES30.glGetUniformLocation(prog, "uHighBitDepth"),
+                blueNoise = GLES30.glGetUniformLocation(prog, "uBlueNoise"),
+                noiseOffset = GLES30.glGetUniformLocation(prog, "uNoiseOffset"),
+                noisePhase = GLES30.glGetUniformLocation(prog, "uNoisePhase"),
+            )
+            colorProgramLocations[prog] = locs
+            applyColorProgram(prog, locs)
+        }
         return prog
+    }
+
+    private var currentNoiseOx = 0
+    private var currentNoiseOy = 0
+    private var currentNoisePhase = 0f
+
+    private fun ensureBlueNoiseTexture() {
+        if (blueNoiseTex != 0) return
+        val ids = IntArray(1)
+        GLES30.glGenTextures(1, ids, 0)
+        blueNoiseTex = ids[0]
+        val data = ByteBuffer.allocateDirect(BlueNoiseMask.bytes.size)
+            .order(ByteOrder.nativeOrder())
+            .apply { put(BlueNoiseMask.bytes); position(0) }
+        val prevActive = IntArray(1)
+        GLES30.glGetIntegerv(GLES30.GL_ACTIVE_TEXTURE, prevActive, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE7)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blueNoiseTex)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_R8,
+            BlueNoiseMask.SIZE, BlueNoiseMask.SIZE, 0,
+            GLES30.GL_RED, GLES30.GL_UNSIGNED_BYTE, data,
+        )
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        GLES30.glActiveTexture(prevActive[0])
+    }
+
+    private fun applyColorUniforms(locs: ColorProgramLocs) {
+        if (locs.vivid >= 0) GLES30.glUniform1f(locs.vivid, colorVivid)
+        if (locs.darkDetail >= 0) GLES30.glUniform1i(locs.darkDetail, if (hdrDarkDetail) 1 else 0)
+        if (locs.highBitDepth >= 0) GLES30.glUniform1i(locs.highBitDepth, if (highBitDepth) 1 else 0)
+        if (locs.blueNoise >= 0) GLES30.glUniform1i(locs.blueNoise, 7)
+        if (locs.noiseOffset >= 0) GLES30.glUniform2i(locs.noiseOffset, currentNoiseOx, currentNoiseOy)
+        if (locs.noisePhase >= 0) GLES30.glUniform1f(locs.noisePhase, currentNoisePhase)
+    }
+
+    private fun applyColorProgram(program: Int, locs: ColorProgramLocs) {
+        val prev = IntArray(1)
+        GLES30.glGetIntegerv(GLES30.GL_CURRENT_PROGRAM, prev, 0)
+        GLES30.glUseProgram(program)
+        applyColorUniforms(locs)
+        GLES30.glUseProgram(prev[0])
+    }
+
+    private fun applyColorStateToAll() {
+        ensureBlueNoiseTexture()
+        if (blueNoiseTex != 0) {
+            val prevActive = IntArray(1)
+            GLES30.glGetIntegerv(GLES30.GL_ACTIVE_TEXTURE, prevActive, 0)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE7)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blueNoiseTex)
+            GLES30.glActiveTexture(prevActive[0])
+        }
+        val f = (colorFrameCounter++).toDouble()
+        currentNoiseOx = ((f * 0.7548776662466927) % 1.0 * BlueNoiseMask.SIZE).toInt() and (BlueNoiseMask.SIZE - 1)
+        currentNoiseOy = ((f * 0.5698402909980532) % 1.0 * BlueNoiseMask.SIZE).toInt() and (BlueNoiseMask.SIZE - 1)
+        currentNoisePhase = ((f * 0.6180339887498949) % 1.0).toFloat()
+        if (colorProgramLocations.isNotEmpty()) {
+            val prev = IntArray(1)
+            GLES30.glGetIntegerv(GLES30.GL_CURRENT_PROGRAM, prev, 0)
+            for ((program, locs) in colorProgramLocations) {
+                GLES30.glUseProgram(program)
+                applyColorUniforms(locs)
+            }
+            GLES30.glUseProgram(prev[0])
+        }
+        gpuSrPipeline.updateColorPipeline(
+            vivid = colorVivid,
+            darkDetail = hdrDarkDetail,
+            highBitDepth = highBitDepth && blueNoiseTex != 0,
+            blueNoiseTex = blueNoiseTex,
+            noiseOffsetX = currentNoiseOx,
+            noiseOffsetY = currentNoiseOy,
+            noisePhase = currentNoisePhase,
+        )
     }
 
     private fun compileShader(type: Int, src: String): Int {
@@ -3049,6 +3187,7 @@ internal class Stereo2D3DRenderer(
             ).forEach { prog ->
                 if (prog != 0) GLES30.glDeleteProgram(prog)
             }
+            colorProgramLocations.clear()
             val texList = mutableListOf(
                 oesTextureId,
                 prevModelGuideTex,
@@ -3061,7 +3200,9 @@ internal class Stereo2D3DRenderer(
                 ambientTex,
                 subtitleTex,
                 pgsTex,
+                blueNoiseTex,
             )
+            blueNoiseTex = 0
             for (slot in 0 until NUM_SLOTS) {
                 texList.add(downsampleTex[slot])
                 texList.add(guideHiResTex[slot])
@@ -3275,7 +3416,19 @@ void main() {
 """
 
         /**
-         * Shared highp HDR-safe color block + left-to-right luminous wipe scanline.
+         * Shared highp HDR-safe color block + high-bit-depth dithering + color look.
+         *
+         * HDR tone mapping follows the HB/high-bit-depth player's "cinema" approach:
+         * decode PQ/HLG to linear BT.2020 (203-nit reference white), convert into the
+         * wider Display-P3 working gamut, compress highlights on peak(R,G,B) with a
+         * Mobius curve so hue/saturation survive, optionally lift near-black shadows
+         * along luminance, then map into BT.709 with smooth constant-hue gamut mapping
+         * and sRGB encoding. SDR is decoded/encoded accurately and can receive the same
+         * skin-protected P3 color expansion via uColorVivid.
+         *
+         * High bit depth: internal math stays highp float and the final 8-bit output is
+         * dithered with an animated 64x64 blue-noise triangular PDF (fades to zero at
+         * exact black). This hides banding from the 8-bit headset compositor.
          */
         internal const val GLSL_HDR_FINALIZE = """
 uniform int uHdrContent;
@@ -3284,6 +3437,12 @@ uniform float uVideoSaturation;
 uniform float uVideoContrast;
 uniform int uHighNitsClip;
 uniform int uApplyLook;
+uniform float uColorVivid;
+uniform int uHdrDarkDetail;
+uniform int uHighBitDepth;
+uniform highp sampler2D uBlueNoise;
+uniform ivec2 uNoiseOffset;
+uniform float uNoisePhase;
 
 vec3 sanitizeRgb(vec3 c) {
     vec3 safe = vec3(
@@ -3294,10 +3453,103 @@ vec3 sanitizeRgb(vec3 c) {
     return clamp(safe, 0.0, 1.0);
 }
 
+vec3 srgbDecode3(vec3 c) {
+    vec3 x = clamp(c, 0.0, 1.0);
+    return mix(x / 12.92, pow((x + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), x));
+}
+
+vec3 srgbEncode3(vec3 c) {
+    vec3 x = clamp(c, 0.0, 1.0);
+    return mix(x * 12.92, 1.055 * pow(max(x, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), x));
+}
+
+const mat3 HB_BT2020_TO_P3 = mat3(
+    1.3435783, -0.0652975,  0.0028218,
+   -0.2821797,  1.0757879, -0.0195985,
+   -0.0613986, -0.0104904,  1.0167767
+);
+const mat3 HB_P3_TO_BT709 = mat3(
+    1.22494, -0.04206, -0.01964,
+   -0.22473,  1.04189, -0.07863,
+    0.0,      0.0,      1.09789
+);
+const mat3 HB_BT2020_TO_BT709 = mat3(
+    1.6605, -0.1246, -0.0182,
+   -0.5876,  1.1329, -0.1006,
+   -0.0728, -0.0083,  1.1187
+);
+
+// HB-style cinema HDR mapping: BT.2020 linear (reference white = 1.0 at 203 nits) -> BT.709 linear.
+vec3 hbCinemaToneMap(vec3 lin2020) {
+    vec3 p3 = HB_BT2020_TO_P3 * lin2020;
+    // 1000-nit source peak mapped into the SDR reference-white range via Mobius j=0.6.
+    const float PEAK = 4.9261084;
+    const float J = 0.6;
+    float a = -J * J * (PEAK - 1.0) / (J * J - 2.0 * J + PEAK);
+    float b = (J * J - 2.0 * J * PEAK + PEAK) / (PEAK - 1.0);
+    float scale = (b * b + 2.0 * b * J + J * J) / (b - a);
+    float sig = max(max(p3.r, p3.g), p3.b);
+    float mapped = sig > J ? scale * (sig + a) / (sig + b) : sig;
+    p3 *= sig > 1e-6 ? mapped / sig : 1.0;
+    if (uHdrDarkDetail != 0) {
+        float yl = dot(p3, vec3(0.2289746, 0.6917385, 0.0792869));
+        p3 *= exp2(0.65 * (1.0 - smoothstep(-7.0, -1.75, log2(max(yl, 1e-7)))));
+    }
+    vec3 p709 = HB_P3_TO_BT709 * p3;
+    float y = dot(p709, vec3(0.2126, 0.7152, 0.0722));
+    float lo = min(p709.r, min(p709.g, p709.b));
+    if (lo < 0.0 && y > 0.0) {
+        p709 = mix(vec3(y), p709, y / (y - lo));
+    }
+    p709 = max(p709, 0.0);
+    float mx = max(p709.r, max(p709.g, p709.b));
+    if (mx > 1.0) p709 /= mx;
+    return p709;
+}
+
+vec3 hbVividize(vec3 lin709) {
+    if (uColorVivid <= 0.001) return lin709;
+    vec3 encoded = srgbEncode3(max(lin709, 0.0));
+    vec3 stretched = HB_P3_TO_BT709 * max(lin709, 0.0);
+    float hi = max(max(encoded.r, encoded.g), encoded.b);
+    float lo = min(min(encoded.r, encoded.g), encoded.b);
+    float sat = hi > 1e-4 ? (hi - lo) / hi : 0.0;
+    float hue = 0.0;
+    if (hi - lo > 1e-4) {
+        if (hi == encoded.r) hue = 60.0 * mod((encoded.g - encoded.b) / (hi - lo), 6.0);
+        else if (hi == encoded.g) hue = 60.0 * ((encoded.b - encoded.r) / (hi - lo) + 2.0);
+        else hue = 60.0 * ((encoded.r - encoded.g) / (hi - lo) + 4.0);
+    }
+    float skin = (1.0 - smoothstep(12.0, 28.0, abs(hue - 24.0))) * (1.0 - smoothstep(0.55, 0.8, sat));
+    float w = uColorVivid * smoothstep(0.12, 0.75, sat) * (1.0 - 0.85 * skin);
+    return mix(lin709, stretched, w);
+}
+
 vec3 finalizeColor(vec3 rawRgb, int toneMapMode) {
     vec3 clean = sanitizeRgb(rawRgb);
     if (toneMapMode == 0) {
-        return clean;
+        if (uColorVivid <= 0.001) return clean;
+        vec3 lin = hbVividize(srgbDecode3(clean));
+        return sanitizeRgb(srgbEncode3(lin));
+    }
+    if (toneMapMode == 3) {
+        // SDR BT.2020 container (e.g. PICO's Dolby Vision service outputs SDR
+        // full/limited BT.2020 RGB after DV processing). Convert primaries to
+        // BT.709 with smooth constant-hue gamut mapping; otherwise reds/skins
+        // look washed-out and slightly yellow when the wide-gamut numbers are
+        // shown directly as BT.709.
+        vec3 lin2020 = srgbDecode3(clean);
+        vec3 p709 = HB_BT2020_TO_BT709 * lin2020;
+        float y = dot(p709, vec3(0.2126, 0.7152, 0.0722));
+        float lo = min(p709.r, min(p709.g, p709.b));
+        if (lo < 0.0 && y > 0.0) {
+            p709 = mix(vec3(y), p709, y / (y - lo));
+        }
+        p709 = max(p709, 0.0);
+        float mx = max(p709.r, max(p709.g, p709.b));
+        if (mx > 1.0) p709 /= mx;
+        vec3 lin709 = hbVividize(p709);
+        return sanitizeRgb(srgbEncode3(lin709));
     }
     vec3 lin2020;
     if (toneMapMode == 1) {
@@ -3318,27 +3570,10 @@ vec3 finalizeColor(vec3 rawRgb, int toneMapMode) {
         vec3 hi = (exp((clean - c) / a) + b) / 12.0;
         vec3 sig = mix(lo, hi, step(vec3(0.5), clean));
         float yH = max(dot(sig, vec3(0.2627, 0.6780, 0.0593)), 1e-5);
-        lin2020 = sig * pow(yH, 0.2) * 4.5;
+        lin2020 = sig * pow(yH, 0.2) * (1000.0 / 203.0);
     }
-    float yIn = max(dot(lin2020, vec3(0.2627, 0.6780, 0.0593)), 1e-6);
-    float s = yIn * 0.88;
-    float yOut = clamp((s * (2.51 * s + 0.03)) / max(s * (2.43 * s + 0.59) + 0.14, 1e-5), 0.0, 1.0);
-    vec3 mapped2020 = lin2020 * (yOut / yIn);
-    mapped2020 = mix(mapped2020, vec3(yOut), smoothstep(1.6, 14.0, yIn) * 0.42);
-    const mat3 BT2020_TO_709 = mat3(
-         1.6604910, -0.1245505, -0.0181508,
-        -0.5876411,  1.1328999, -0.1005789,
-        -0.0728499, -0.0083494,  1.1187297
-    );
-    vec3 rgb709 = BT2020_TO_709 * mapped2020;
-    float minCh = min(min(rgb709.r, rgb709.g), rgb709.b);
-    if (minCh < 0.0) {
-        float y709 = max(dot(rgb709, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
-        rgb709 = mix(vec3(y709), rgb709, clamp(y709 / max(y709 - minCh, 1e-5), 0.0, 1.0));
-    }
-    vec3 x = clamp(rgb709, 0.0, 1.0);
-    vec3 srgb = mix(x * 12.92, 1.055 * pow(max(x, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), x));
-    return sanitizeRgb(srgb);
+    vec3 lin709 = hbVividize(hbCinemaToneMap(lin2020));
+    return sanitizeRgb(srgbEncode3(lin709));
 }
 
 vec3 blendWipeEffect(vec3 enhancedRgb, vec3 baselineRgb, float xCoord, float progress) {
@@ -3398,6 +3633,29 @@ vec3 applyVideoBrightness(vec3 rgb, float brightness) {
     vec3 gained = min(c * (1.0 + lift * 0.45), vec3(1.0));
     return clamp(mix(lifted, gained, 0.35), 0.0, 1.0);
 }
+
+float hbBlueNoise(ivec2 shift) {
+    return texelFetch(uBlueNoise, (ivec2(gl_FragCoord.xy) + uNoiseOffset + shift) & 63, 0).r;
+}
+
+vec3 hbTpdfNoise() {
+    vec3 u = fract(vec3(hbBlueNoise(ivec2(0)), hbBlueNoise(ivec2(17, 41)), hbBlueNoise(ivec2(37, 23))) + uNoisePhase + 0.5 / 256.0);
+    return mix(sqrt(2.0 * u) - 1.0, 1.0 - sqrt(2.0 - 2.0 * u), step(0.5, u));
+}
+
+vec3 applyHighBitDepthDither(vec3 srgb) {
+    vec3 e = sanitizeRgb(srgb);
+    vec3 d = e + hbTpdfNoise() * min(vec3(1.0), e * 255.0) / 255.0;
+    return clamp(d, 0.0, 1.0);
+}
+
+vec3 applyDisplayFinish(vec3 rgb, float brightness) {
+    vec3 c = applyVideoBrightness(rgb, brightness);
+    if (uHighBitDepth == 1) {
+        c = applyHighBitDepthDither(c);
+    }
+    return c;
+}
 """
 
         /** Program 1: Ultra-fast 1-tap lossless 4K passthrough + HDR-safe finalize + brightness. */
@@ -3414,7 +3672,7 @@ uniform float uBrightness;
 void main() {
     vec2 vUv = (uStMatrix * vec4(vTexCoord, 0.0, 1.0)).xy;
     vec3 rgb = finalizeColor(texture(uVideoTex, vUv).rgb, uToneMapMode);
-    fragColor = vec4(applyVideoBrightness(rgb, uBrightness), 1.0);
+    fragColor = vec4(applyDisplayFinish(rgb, uBrightness), 1.0);
 }
 """
 
@@ -3474,7 +3732,7 @@ void main() {
 
     mediump vec3 c = sampleSt(stC);
     if (uClarityStrength <= 0.001) {
-        fragColor = vec4(applyVideoBrightness(c, uBrightness), 1.0);
+        fragColor = vec4(applyDisplayFinish(c, uBrightness), 1.0);
         return;
     }
 
@@ -3532,7 +3790,7 @@ void main() {
     mediump vec3 sCurve = clamp((rgbSharp - 0.5) * microContrast + 0.5, 0.0, 1.0);
     rgbSharp = mix(rgbSharp, sCurve, 0.65);
 
-    fragColor = vec4(applyVideoBrightness(rgbSharp, uBrightness), 1.0);
+    fragColor = vec4(applyDisplayFinish(rgbSharp, uBrightness), 1.0);
 }
 """
 
@@ -5296,7 +5554,7 @@ void main() {
     vec2 eyeUv = vec2(isRightEye ? (vTexCoord.x - 0.5) * 2.0 : vTexCoord.x * 2.0, vTexCoord.y);
 
     if (uSbsBypass != 0) {
-        fragColor = vec4(applyVideoBrightness(sampleBase2D(eyeUv), uBrightness), 1.0);
+        fragColor = vec4(applyDisplayFinish(sampleBase2D(eyeUv), uBrightness), 1.0);
         return;
     }
 
@@ -5309,7 +5567,7 @@ void main() {
     mediump vec3 finalRgb = (uRevealProgress >= 0.0)
         ? blendWipeEffect(c, sampleBase2D(eyeUv), eyeUv.x, uRevealProgress)
         : c;
-    fragColor = vec4(applyVideoBrightness(finalRgb, uBrightness), 1.0);
+    fragColor = vec4(applyDisplayFinish(finalRgb, uBrightness), 1.0);
 }
 """
 
@@ -5418,7 +5676,7 @@ void main() {
     mediump vec3 finalRgb = (uRevealProgress >= 0.0)
         ? blendWipeEffect(outColor, sampleBase2D(eyeUv), eyeUv.x, uRevealProgress)
         : outColor;
-    fragColor = vec4(applyVideoBrightness(finalRgb, uBrightness), 1.0);
+    fragColor = vec4(applyDisplayFinish(finalRgb, uBrightness), 1.0);
 }
 """
 
@@ -5878,7 +6136,7 @@ void main() {
     vec2 eyeUv = vec2(isRightEye ? (vTexCoord.x - 0.5) * 2.0 : vTexCoord.x * 2.0, vTexCoord.y);
 
     if (uSbsBypass != 0) {
-        fragColor = vec4(applyVideoBrightness(sampleBase2D(eyeUv), uBrightness), 1.0);
+        fragColor = vec4(applyDisplayFinish(sampleBase2D(eyeUv), uBrightness), 1.0);
         return;
     }
 
@@ -5972,7 +6230,7 @@ void main() {
     vec3 finalRgb = (uRevealProgress >= 0.0)
         ? blendWipeEffect(outColor, sampleBase2D(eyeUv), eyeUv.x, uRevealProgress)
         : outColor;
-    fragColor = vec4(applyVideoBrightness(finalRgb, uBrightness), 1.0);
+    fragColor = vec4(applyDisplayFinish(finalRgb, uBrightness), 1.0);
 }
 """
     }

@@ -103,6 +103,7 @@ data class PlaybackPlan(
     val sourceOptions: List<MediaSourceOption> = emptyList(),
     val qualityOptions: List<PlaybackQualityOption> = listOf(PlaybackQualityOption.ORIGINAL),
     val selectedQualityId: String = PlaybackQualityOption.ORIGINAL_ID,
+    val contentLength: Long = -1L,
 ) {
     val isDemo: Boolean get() = target.url.startsWith("asset:///demo/") && DemoLibrary.byId(itemGuid)?.uri == target.url
 }

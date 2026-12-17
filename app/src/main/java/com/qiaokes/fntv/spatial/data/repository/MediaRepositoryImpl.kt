@@ -2,6 +2,8 @@ package com.qiaokes.fntv.spatial.data.repository
 
 import android.util.Log
 import com.qiaokes.fntv.spatial.data.remote.FntvApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import com.qiaokes.fntv.spatial.data.remote.FntvHttp
 import com.qiaokes.fntv.spatial.domain.model.AudioTrack
 import com.qiaokes.fntv.spatial.domain.model.Episode
@@ -139,9 +141,22 @@ class MediaRepositoryImpl(
         }
         val api = api()
         val account = authRepository.currentAccount() ?: throw IllegalStateException("尚未登录")
-        val playInfo = api.getPlayInfo(itemGuid)
-            ?: throw IllegalStateException("无法获取播放信息")
-        val streamList = api.getStreamList(playInfo.guid.ifBlank { itemGuid })
+        val (playInfo, streamList) = coroutineScope {
+            val playInfoDeferred = async { api.getPlayInfo(itemGuid) }
+            val speculativeStreamList = async {
+                runCatching { api.getStreamList(itemGuid) }.getOrNull()
+            }
+            val resolvedPlayInfo = playInfoDeferred.await()
+                ?: throw IllegalStateException("无法获取播放信息")
+            val targetGuid = resolvedPlayInfo.guid.ifBlank { itemGuid }
+            val resolvedStreams = if (targetGuid == itemGuid) {
+                speculativeStreamList.await() ?: api.getStreamList(targetGuid)
+            } else {
+                speculativeStreamList.cancel()
+                api.getStreamList(targetGuid)
+            }
+            resolvedPlayInfo to resolvedStreams
+        }
         val rawVideoTracks = streamList.videoStreams
         val catalogOptions = MediaSourceCatalog.buildSourceOptions(rawVideoTracks, streamList.files)
         val (videoTracks, selectedIndex, streamInfo) = if (rawVideoTracks.isNotEmpty()) {
@@ -511,6 +526,13 @@ class MediaRepositoryImpl(
             requestedQuality != null && (isTranscoding || requestedQuality.directLinkUrl != null) -> requestedQuality.id
             else -> PlaybackQualityOption.ORIGINAL_ID
         }
+        val knownContentLength = if (!isTranscoding && !target.isHlsStream && requestedQuality == null) {
+            (selectedSourceFile?.size?.takeIf { it > 0L }
+                ?: streamInfo.fileStream?.size?.takeIf { it > 0L }
+                ?: -1L)
+        } else {
+            -1L
+        }
         return PlaybackPlan(
             itemGuid = playInfo.guid.ifBlank { itemGuid },
             playInfo = playInfo,
@@ -548,6 +570,7 @@ class MediaRepositoryImpl(
             sourceOptions = resolvedSourceOptions,
             qualityOptions = qualityOptions,
             selectedQualityId = effectiveQualityId,
+            contentLength = knownContentLength,
         )
     }
 

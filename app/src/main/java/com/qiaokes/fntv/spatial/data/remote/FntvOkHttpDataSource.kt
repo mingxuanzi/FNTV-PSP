@@ -134,11 +134,13 @@ internal class FntvOkHttpDataSource(
         )
     }
 
-    private var activeCall: Call? = null
-    private var activeResponse: Response? = null
-    private var responseStream: InputStream? = null
-    private var opened = false
-    private var currentUri: Uri? = null
+    private val stateLock = Any()
+    @Volatile private var closedByCaller = false
+    @Volatile private var activeCall: Call? = null
+    @Volatile private var activeResponse: Response? = null
+    @Volatile private var responseStream: InputStream? = null
+    @Volatile private var opened = false
+    @Volatile private var currentUri: Uri? = null
     private var bytesToRead: Long = C.LENGTH_UNSET.toLong()
     private var bytesRead: Long = 0L
 
@@ -151,6 +153,10 @@ internal class FntvOkHttpDataSource(
     private var activeDataSpec: DataSpec? = null
 
     override fun open(dataSpec: DataSpec): Long {
+        synchronized(stateLock) {
+            closeActiveResponseLocked(cancelCall = true)
+            closedByCaller = false
+        }
         transferInitializing(dataSpec)
         activeDataSpec = dataSpec
         resetChunkState()
@@ -167,14 +173,17 @@ internal class FntvOkHttpDataSource(
         var attemptedFallback = startOnFallback
         var redirects = 0
         var retriedWithoutRange = false
+        var retriedOpenEnded = false
         var url = attemptTarget.url
 
         while (true) {
-            val useQuarkChunking = attemptTarget.isCloudDirect &&
+            val useQuarkChunking = !retriedOpenEnded &&
+                attemptTarget.isCloudDirect &&
                 attemptTarget.cloudType == CloudStorageInfo.TYPE_QUARK &&
                 dataSpec.httpMethod != DataSpec.HTTP_METHOD_HEAD
             val rangeHeader = when {
                 retriedWithoutRange -> null
+                retriedOpenEnded -> "bytes=${dataSpec.position}-"
                 useQuarkChunking -> buildQuarkRangeHeader(dataSpec.position, dataSpec.length)
                 dataSpec.position == 0L && dataSpec.length == C.LENGTH_UNSET.toLong() &&
                     sessionState.stripInitialRange.get() -> null
@@ -195,11 +204,23 @@ internal class FntvOkHttpDataSource(
                     httpMethod = dataSpec.httpMethod,
                 ),
             )
-            activeCall = call
+            synchronized(stateLock) {
+                if (closedByCaller) {
+                    throw HttpDataSource.HttpDataSourceException(
+                        IOException("DataSource closed before execute"),
+                        dataSpec,
+                        PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+                        HttpDataSource.HttpDataSourceException.TYPE_OPEN,
+                    )
+                }
+                activeCall = call
+            }
             val response = try {
                 call.execute()
             } catch (error: IOException) {
-                activeCall = null
+                synchronized(stateLock) {
+                    if (activeCall === call) activeCall = null
+                }
                 val cancelledByCaller = call.isCanceled() || Thread.currentThread().isInterrupted
                 if (isPrimaryStream && !attemptedFallback && fallback != null && !cancelledByCaller) {
                     Log.w(
@@ -213,6 +234,7 @@ internal class FntvOkHttpDataSource(
                     url = attemptTarget.url
                     redirects = 0
                     retriedWithoutRange = false
+                    retriedOpenEnded = false
                     continue
                 }
                 throw HttpDataSource.HttpDataSourceException.createForIOException(
@@ -237,6 +259,7 @@ internal class FntvOkHttpDataSource(
                         url = attemptTarget.url
                         redirects = 0
                         retriedWithoutRange = false
+                        retriedOpenEnded = false
                         continue
                     }
                     throw HttpDataSource.HttpDataSourceException(
@@ -274,6 +297,22 @@ internal class FntvOkHttpDataSource(
                 sessionState.stripInitialRange.set(true)
                 continue
             }
+            if (code == 416 && rangeHeader != null && dataSpec.position > 0L &&
+                !retriedOpenEnded && (dataSpec.length != C.LENGTH_UNSET.toLong() || useQuarkChunking)
+            ) {
+                // fnOS rejects a bounded Range whose end passes EOF with HTTP 416
+                // instead of clamping it (common for MP4 moov / MKV Cues near the
+                // tail). Retry from the same offset to EOF so those reads succeed.
+                Log.w(
+                    TAG,
+                    "Upstream rejected bounded Range ($rangeHeader) with HTTP 416; " +
+                        "retrying open-ended from ${dataSpec.position}",
+                )
+                response.close()
+                activeCall = null
+                retriedOpenEnded = true
+                continue
+            }
 
             if (isPrimaryStream && isFallbackHttpStatus(code) && !attemptedFallback && fallback != null) {
                 Log.w(
@@ -289,6 +328,7 @@ internal class FntvOkHttpDataSource(
                 url = attemptTarget.url
                 redirects = 0
                 retriedWithoutRange = false
+                retriedOpenEnded = false
                 continue
             }
 
@@ -325,6 +365,7 @@ internal class FntvOkHttpDataSource(
                     url = attemptTarget.url
                     redirects = 0
                     retriedWithoutRange = false
+                    retriedOpenEnded = false
                     continue
                 }
                 throw HttpDataSource.HttpDataSourceException(
@@ -366,6 +407,7 @@ internal class FntvOkHttpDataSource(
                     url = attemptTarget.url
                     redirects = 0
                     retriedWithoutRange = false
+                    retriedOpenEnded = false
                     continue
                 }
                 throw HttpDataSource.HttpDataSourceException(
@@ -376,43 +418,60 @@ internal class FntvOkHttpDataSource(
                 )
             }
 
-            activeResponse = response
-            responseStream = response.body?.byteStream()
-            currentUri = Uri.parse(finalUrl)
-
-            if (bytesToSkip > 0L) {
-                skipFully(bytesToSkip, dataSpec)
+            synchronized(stateLock) {
+                if (closedByCaller) {
+                    response.close()
+                    if (activeCall === call) activeCall = null
+                    throw HttpDataSource.HttpDataSourceException(
+                        IOException("DataSource closed during execute"),
+                        dataSpec,
+                        PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+                        HttpDataSource.HttpDataSourceException.TYPE_OPEN,
+                    )
+                }
+                activeResponse = response
+                responseStream = response.body?.byteStream()
+                currentUri = Uri.parse(finalUrl)
             }
 
-            val contentLength = response.body?.contentLength() ?: -1L
-            val contentRangeHeader = response.header("Content-Range")
-            val contentRangeTotal = parseContentRangeTotalLength(contentRangeHeader)
-            val effectiveChunkLength = contentLength.takeIf { it > 0L }
-                ?: parseContentRangeSpanLength(contentRangeHeader)
-            if (useQuarkChunking && code == 206 && contentRangeTotal > 0L && effectiveChunkLength > 0L) {
-                val remainingFromPos = (contentRangeTotal - dataSpec.position).coerceAtLeast(0L)
-                bytesToRead = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
-                    min(dataSpec.length, remainingFromPos)
-                } else {
-                    remainingFromPos
+            try {
+                if (bytesToSkip > 0L) {
+                    skipFully(bytesToSkip, dataSpec)
                 }
-                chunkedTarget = attemptTarget.copy(url = finalUrl)
-                chunkTotalLength = contentRangeTotal
-                chunkRemainingInResponse = effectiveChunkLength
-                chunkNextPosition = dataSpec.position + effectiveChunkLength
-            } else {
-                bytesToRead = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
-                    dataSpec.length
-                } else if (contentLength >= 0L) {
-                    (contentLength - bytesToSkip).coerceAtLeast(0L)
+
+                val contentLength = response.body?.contentLength() ?: -1L
+                val contentRangeHeader = response.header("Content-Range")
+                val contentRangeTotal = parseContentRangeTotalLength(contentRangeHeader)
+                val effectiveChunkLength = contentLength.takeIf { it > 0L }
+                    ?: parseContentRangeSpanLength(contentRangeHeader)
+                if (useQuarkChunking && code == 206 && contentRangeTotal > 0L && effectiveChunkLength > 0L) {
+                    val remainingFromPos = (contentRangeTotal - dataSpec.position).coerceAtLeast(0L)
+                    bytesToRead = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                        min(dataSpec.length, remainingFromPos)
+                    } else {
+                        remainingFromPos
+                    }
+                    chunkedTarget = attemptTarget.copy(url = finalUrl)
+                    chunkTotalLength = contentRangeTotal
+                    chunkRemainingInResponse = effectiveChunkLength
+                    chunkNextPosition = dataSpec.position + effectiveChunkLength
                 } else {
-                    C.LENGTH_UNSET.toLong()
+                    bytesToRead = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                        dataSpec.length
+                    } else if (contentLength >= 0L) {
+                        (contentLength - bytesToSkip).coerceAtLeast(0L)
+                    } else {
+                        C.LENGTH_UNSET.toLong()
+                    }
                 }
+                bytesRead = 0L
+                opened = true
+                transferStarted(dataSpec)
+                return bytesToRead
+            } catch (error: Throwable) {
+                closeActiveResponse(cancelCall = true)
+                throw error
             }
-            bytesRead = 0L
-            opened = true
-            transferStarted(dataSpec)
-            return bytesToRead
         }
     }
 
@@ -542,9 +601,16 @@ internal class FntvOkHttpDataSource(
             val receivedLen = response.body?.contentLength()?.takeIf { it > 0L }
                 ?: parseContentRangeSpanLength(response.header("Content-Range")).takeIf { it > 0L }
                 ?: chunkLen
-            activeResponse = response
-            responseStream = response.body?.byteStream()
-            currentUri = Uri.parse(response.request.url.toString())
+            synchronized(stateLock) {
+                if (closedByCaller) {
+                    response.close()
+                    if (activeCall === call) activeCall = null
+                    return false
+                }
+                activeResponse = response
+                responseStream = response.body?.byteStream()
+                currentUri = Uri.parse(response.request.url.toString())
+            }
             chunkRemainingInResponse = receivedLen
             chunkNextPosition += receivedLen
             return responseStream != null
@@ -564,7 +630,10 @@ internal class FntvOkHttpDataSource(
         } else {
             bytesToRead == C.LENGTH_UNSET.toLong() || bytesRead < bytesToRead
         }
-        closeActiveResponse(cancelCall = incomplete)
+        synchronized(stateLock) {
+            closedByCaller = true
+            closeActiveResponseLocked(cancelCall = incomplete)
+        }
         resetChunkState()
         activeDataSpec = null
         currentUri = null
@@ -574,14 +643,23 @@ internal class FntvOkHttpDataSource(
     }
 
     private fun closeActiveResponse(cancelCall: Boolean) {
-        if (cancelCall) {
-            runCatching { activeCall?.cancel() }
+        synchronized(stateLock) {
+            closeActiveResponseLocked(cancelCall)
         }
-        runCatching { responseStream?.close() }
-        runCatching { activeResponse?.close() }
+    }
+
+    private fun closeActiveResponseLocked(cancelCall: Boolean) {
+        val call = activeCall
+        val stream = responseStream
+        val response = activeResponse
+        activeCall = null
         responseStream = null
         activeResponse = null
-        activeCall = null
+        if (cancelCall) {
+            runCatching { call?.cancel() }
+        }
+        runCatching { stream?.close() }
+        runCatching { response?.close() }
     }
 
     private fun resetChunkState() {

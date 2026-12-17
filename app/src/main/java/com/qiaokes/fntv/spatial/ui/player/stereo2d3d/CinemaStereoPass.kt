@@ -256,7 +256,7 @@ void main() {
     bool right = vTexCoord.x >= 0.5;
     vec2 uv = vec2(2.0 * vTexCoord.x - (right ? 1.0 : 0.0), vTexCoord.y);
     if (uMaxShift <= 0.0) {
-        fragColor = vec4(applyVideoBrightness(sampleVideo(uv), uBrightness), 1.0);
+        fragColor = vec4(applyDisplayFinish(sampleVideo(uv), uBrightness), 1.0);
         return;
     }
     vec2 d = smoothMap(uv);
@@ -274,7 +274,7 @@ void main() {
     if (uRevealProgress >= 0.0) {
         rgb = blendWipeEffect(rgb, sampleVideo(uv), uv.x, uRevealProgress);
     }
-    fragColor = vec4(applyVideoBrightness(rgb, uBrightness), 1.0);
+    fragColor = vec4(applyDisplayFinish(rgb, uBrightness), 1.0);
 }
 """
     }

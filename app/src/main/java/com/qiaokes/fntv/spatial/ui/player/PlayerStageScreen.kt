@@ -143,10 +143,29 @@ fun PlayerStageScreen() {
     val activity = LocalActivity.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
+    val stageAttachElapsedMs = remember { android.os.SystemClock.elapsedRealtime() }
+    var resumeStageOnForeground by remember { mutableStateOf(false) }
     DisposableEffect(lifecycleOwner, model) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) {
-                model.onEvent(PlayerStageEvent.Paused)
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    // Minimizing FNTVMainWindow on Stage entry can emit a transient
+                    // ON_PAUSE on the shared Activity lifecycle; do not pause the
+                    // newly opened Stage during that container handoff window.
+                    if (android.os.SystemClock.elapsedRealtime() - stageAttachElapsedMs >= 1_200L) {
+                        val active = controller.state.value
+                        val wasActive = active.playing || active.autoPlayPending
+                        resumeStageOnForeground = wasActive
+                        if (wasActive) {
+                            model.onEvent(PlayerStageEvent.Paused)
+                        }
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> if (resumeStageOnForeground) {
+                    resumeStageOnForeground = false
+                    controller.resume()
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -219,6 +238,10 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
     val latestController by rememberUpdatedState(controller)
 
     val videoEntity = remember { Entity() }
+    DisposableEffect(controller, videoEntity) {
+        controller.setSpatialAudioEntity(videoEntity)
+        onDispose { controller.clearSpatialAudioEntity(videoEntity) }
+    }
     val hudEntity = remember { Entity() }
     val hudAnchorColliderEntity = remember { Entity() }
     val lockOrbEntity = remember { Entity() }
@@ -797,6 +820,7 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
                 else Vector3(0f, 0.15f, -3.0f),
             )
             content.addEntity(videoEntity)
+            controller.setSpatialAudioEntity(videoEntity)
             hudEntity.placeFacingViewer(hudDrag.position)
             val hudPanel = attachments.entity("player-hud")
             if (hudPanel != null) {

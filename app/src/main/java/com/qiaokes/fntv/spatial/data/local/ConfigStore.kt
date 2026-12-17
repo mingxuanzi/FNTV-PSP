@@ -57,6 +57,7 @@ class ConfigStore(context: Context) {
                 isFnConnect = json.optBoolean("isFnConnect"),
                 displayName = json.optString("displayName"),
                 serverName = json.optString("serverName"),
+                isAdmin = json.optBoolean("isAdmin"),
             )
         }.getOrNull()?.takeIf { it.domain.isNotBlank() }
     }
@@ -72,6 +73,7 @@ class ConfigStore(context: Context) {
             .put("isFnConnect", account.isFnConnect)
             .put("displayName", account.displayName)
             .put("serverName", account.serverName)
+            .put("isAdmin", account.isAdmin)
         prefs.edit().putString(KEY_ACCOUNT, json.toString()).apply()
     }
 
@@ -124,6 +126,20 @@ class ConfigStore(context: Context) {
 
     fun clearHistory() {
         writeHistory(emptyList())
+    }
+
+    fun updateHistoryPassword(accountName: String, newPassword: String) {
+        val current = loadHistory()
+        var changed = false
+        val updated = current.map { item ->
+            if (item.account == accountName) {
+                changed = true
+                item.copy(password = newPassword)
+            } else {
+                item
+            }
+        }
+        if (changed) writeHistory(updated)
     }
 
     private fun writeHistory(items: List<LoginHistoryItem>) {
@@ -189,6 +205,31 @@ class ConfigStore(context: Context) {
 
     fun setHighNitsClip(value: Int) {
         prefs.edit().putInt(KEY_HIGH_NITS_CLIP, value.coerceIn(0, 3)).apply()
+    }
+
+    fun getColorVivid(): Float =
+        prefs.getFloat(KEY_COLOR_VIVID, 0.15f).coerceIn(0f, 1f)
+
+    fun setColorVivid(value: Float) {
+        prefs.edit().putFloat(KEY_COLOR_VIVID, value.coerceIn(0f, 1f)).apply()
+    }
+
+    fun getHdrDarkDetail(): Boolean = prefs.getBoolean(KEY_HDR_DARK_DETAIL, true)
+
+    fun setHdrDarkDetail(value: Boolean) {
+        prefs.edit().putBoolean(KEY_HDR_DARK_DETAIL, value).apply()
+    }
+
+    fun getHighBitDepth(): Boolean = prefs.getBoolean(KEY_HIGH_BIT_DEPTH, true)
+
+    fun setHighBitDepth(value: Boolean) {
+        prefs.edit().putBoolean(KEY_HIGH_BIT_DEPTH, value).apply()
+    }
+
+    fun getSpatialAudio(): Boolean = prefs.getBoolean(KEY_SPATIAL_AUDIO, false)
+
+    fun setSpatialAudio(value: Boolean) {
+        prefs.edit().putBoolean(KEY_SPATIAL_AUDIO, value).apply()
     }
 
     fun getSubtitleSettings() = SubtitleSettings(
@@ -325,6 +366,45 @@ class ConfigStore(context: Context) {
         prefs.edit().putBoolean(KEY_NAS_LOCAL, value).apply()
     }
 
+    fun getPlaybackCacheEnabled(): Boolean =
+        prefs.getBoolean(KEY_PLAYBACK_CACHE_ENABLED, true)
+
+    fun setPlaybackCacheEnabled(value: Boolean) {
+        prefs.edit().putBoolean(KEY_PLAYBACK_CACHE_ENABLED, value).apply()
+    }
+
+    fun getPlaybackCacheCapacityGb(): Int =
+        prefs.getInt(KEY_PLAYBACK_CACHE_CAPACITY_GB, DEFAULT_PLAYBACK_CACHE_CAPACITY_GB)
+            .coerceIn(1, MAX_PLAYBACK_CACHE_CAPACITY_GB)
+
+    fun setPlaybackCacheCapacityGb(value: Int) {
+        prefs.edit()
+            .putInt(KEY_PLAYBACK_CACHE_CAPACITY_GB, value.coerceIn(1, MAX_PLAYBACK_CACHE_CAPACITY_GB))
+            .apply()
+    }
+
+    fun getFnConnectPreference(): String =
+        prefs.getString(KEY_FN_CONNECT_PREFERENCE, "AUTO") ?: "AUTO"
+
+    fun setFnConnectPreference(value: String) {
+        prefs.edit().putString(KEY_FN_CONNECT_PREFERENCE, value).apply()
+    }
+
+    fun getAppearanceMode(): String =
+        prefs.getString(KEY_APPEARANCE_MODE, "LIGHT") ?: "LIGHT"
+
+    fun setAppearanceMode(value: String) {
+        prefs.edit().putString(KEY_APPEARANCE_MODE, value).apply()
+    }
+
+    fun getDiagnosticDeviceId(): String {
+        val existing = prefs.getString(KEY_DIAGNOSTIC_DEVICE_ID, null)
+        if (!existing.isNullOrBlank()) return existing
+        val generated = java.util.UUID.randomUUID().toString()
+        prefs.edit().putString(KEY_DIAGNOSTIC_DEVICE_ID, generated).apply()
+        return generated
+    }
+
     fun getLastBaseUrl(): String = prefs.getString(KEY_LAST_BASE, "") ?: ""
 
     fun setLastBaseUrl(value: String) {
@@ -355,6 +435,10 @@ class ConfigStore(context: Context) {
         private const val KEY_VIDEO_SATURATION = "player_video_saturation"
         private const val KEY_VIDEO_CONTRAST = "player_video_contrast"
         private const val KEY_HIGH_NITS_CLIP = "player_high_nits_clip"
+        private const val KEY_COLOR_VIVID = "player_color_vivid"
+        private const val KEY_HDR_DARK_DETAIL = "player_hdr_dark_detail"
+        private const val KEY_HIGH_BIT_DEPTH = "player_high_bit_depth"
+        private const val KEY_SPATIAL_AUDIO = "player_spatial_audio_v2"
         private const val KEY_SUBTITLE_3D_DISTANCE = "player_subtitle_3d_distance"
         private const val KEY_SUBTITLE_HEIGHT = "player_subtitle_height_percent"
         private const val KEY_SUBTITLE_DELAY_MS = "player_subtitle_delay_ms"
@@ -379,6 +463,14 @@ class ConfigStore(context: Context) {
         private const val KEY_DEPTH_MODEL = "player_depth_model"
         private const val KEY_SUPER_RES_MODE = "player_super_res_mode"
         private const val KEY_NAS_LOCAL = "player_nas_local"
+        private const val KEY_PLAYBACK_CACHE_ENABLED = "player_playback_cache_enabled"
+        private const val KEY_PLAYBACK_CACHE_CAPACITY_GB = "player_playback_cache_capacity_gb"
+        private const val DEFAULT_PLAYBACK_CACHE_CAPACITY_GB = 5
+        private const val MAX_PLAYBACK_CACHE_CAPACITY_GB = 50
+        val PLAYBACK_CACHE_CAPACITY_OPTIONS_GB = listOf(1, 2, 5, 10, 20)
+        private const val KEY_FN_CONNECT_PREFERENCE = "fn_connect_preference"
+        private const val KEY_APPEARANCE_MODE = "appearance_mode"
+        private const val KEY_DIAGNOSTIC_DEVICE_ID = "diagnostic_device_id"
         private const val KEY_LAST_BASE = "last_base_url"
         private const val KEY_TRUSTED = "trusted_hosts"
     }

@@ -315,11 +315,15 @@ private fun Controls(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             HudButton(Glyphs.Rewind, "-10s") { controller.seekBy(-10_000L) }
+            val showingPause = state.playing ||
+                (state.phase == PlayerPhase.LOADING && state.autoPlayPending)
             HudButton(
-                symbol = if (state.playing) Glyphs.Pause else Glyphs.Play,
-                label = if (state.playing) "暂停" else "播放",
+                symbol = if (showingPause) Glyphs.Pause else Glyphs.Play,
+                label = if (showingPause) "暂停" else "播放",
                 primary = true,
-            ) { controller.togglePlay() }
+            ) {
+                if (state.phase != PlayerPhase.LOADING) controller.togglePlay()
+            }
             HudButton(Glyphs.FastForward, "+10s") { controller.seekBy(10_000L) }
             Spacer(Modifier.weight(1f))
             if (!state.effectiveFormat().isImmersive) {

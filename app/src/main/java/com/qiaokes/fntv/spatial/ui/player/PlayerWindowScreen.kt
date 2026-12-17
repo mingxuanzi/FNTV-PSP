@@ -5,24 +5,34 @@ import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.pico.spatial.ui.design.CircularProgressIndicator
+import com.pico.spatial.ui.design.Text
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.pico.spatial.core.ecs.Entity
@@ -84,6 +94,12 @@ fun PlayerWindowScreen(onExit: () -> Unit) {
     val shell by model.shell.collectAsStateWithLifecycle(initialValue = PlayerWindowUiState())
     val captions = model.captions.collectAsStateWithLifecycle(
         initialValue = remember(model) { controller.state.value.windowCaptions() },
+    )
+    val buffering = model.buffering.collectAsStateWithLifecycle(
+        initialValue = remember(model) {
+            val s = controller.state.value
+            s.plan != null && !s.shouldUseStage && s.phase == PlayerPhase.LOADING && s.error == null
+        },
     )
     val isLocked by model.locked.collectAsStateWithLifecycle(initialValue = controller.state.value.locked)
     var controlsVisible by remember(isLocked) { mutableStateOf(true) }
@@ -154,6 +170,7 @@ fun PlayerWindowScreen(onExit: () -> Unit) {
                 if (shell.showsCaptionOverlay) {
                     WindowSubtitles(captions, windowWidthDp, windowHeightDp)
                 }
+                WindowBufferingIndicator(buffering)
             }
         } else {
             PlayerWindowLoading(shell.error, onExit)
@@ -194,6 +211,24 @@ private fun WindowMovieLayer(width: Dp, height: Dp, content: @Composable () -> U
 }
 
 @Composable
+private fun WindowBufferingIndicator(buffering: State<Boolean>) {
+    if (!buffering.value) return
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Row(
+            Modifier
+                .clip(RoundedCornerShape(20.dp))
+                .background(Color(0xCC121722))
+                .padding(horizontal = 22.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            CircularProgressIndicator()
+            Text("正在加载影片…", color = Color.White, fontSize = 15.sp)
+        }
+    }
+}
+
+@Composable
 private fun WindowVideoSurface(
     controller: PlayerController,
     lightBrightness: Float,
@@ -222,6 +257,11 @@ private fun WindowVideoSurface(
     val videoEntity = remember { Entity() }
     val ambientPointLightEntity = remember { Entity() }
     val ambientSpotLightEntity = remember { Entity() }
+
+    DisposableEffect(controller, videoEntity) {
+        controller.setSpatialAudioEntity(videoEntity)
+        onDispose { controller.clearSpatialAudioEntity(videoEntity) }
+    }
 
     val pointLightComp = remember {
         PointLightComponent(
@@ -421,6 +461,7 @@ private fun WindowVideoSurface(
                 .depth(0.dp),
             initial = { content, _ ->
                 content.addEntity(videoEntity)
+                controller.setSpatialAudioEntity(videoEntity)
                 content.addEntity(ambientPointLightEntity)
                 content.addEntity(ambientSpotLightEntity)
             },

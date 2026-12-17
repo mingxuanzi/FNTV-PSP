@@ -146,6 +146,12 @@ internal class AppViewModel(
             debugIntent?.getIntExtra("debug_high_nits_clip", -1)
                 ?.takeIf { it >= 0 }
                 ?.let { player.setHighNitsClip(it) }
+            if (debugIntent?.hasExtra("debug_dolby_vision") == true) {
+                player.setDolbyVision(debugIntent.getBooleanExtra("debug_dolby_vision", false))
+            }
+            if (debugIntent?.hasExtra("debug_spatial_audio") == true) {
+                player.setSpatialAudio(debugIntent.getBooleanExtra("debug_spatial_audio", false))
+            }
             player.debugFrameCapturePath =
                 debugIntent?.getStringExtra("debug_frame_path")
             onOpen(guid, debugStartSec, debugIntent?.getStringExtra("debug_subtitle"))
