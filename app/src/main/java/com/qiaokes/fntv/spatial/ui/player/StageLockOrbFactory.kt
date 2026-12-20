@@ -42,21 +42,37 @@ internal class StageLockOrbRig(
     private val outerGlassMaterial: PhysicallyBasedMaterial,
     private val innerGlassMaterial: PhysicallyBasedMaterial,
     private val keyLight: PointLightComponent,
+    private val fillLight: PointLightComponent,
+    private val rimLight: PointLightComponent,
     private val ownedMeshes: List<MeshResource>,
     private val ownedMaterials: List<Material>,
 ) {
+    private var lastVisible: Boolean? = null
+    private var draggingVisual: Boolean = false
+
     fun setDraggingVisual(dragging: Boolean) {
+        if (draggingVisual == dragging) return
+        draggingVisual = dragging
         val scale = if (dragging) 1.14f else 1.0f
         rootEntity.components[TransformComponent::class.java]
             ?.setScaleVector(Vector3(scale, scale, scale))
         outerGlassMaterial.setOpacity(if (dragging) 0.25f else 0.16f)
         innerGlassMaterial.setOpacity(if (dragging) 0.16f else 0.10f)
-        keyLight.intensity = if (dragging) 980f else 680f
+        if (lastVisible == true) {
+            keyLight.intensity = if (dragging) 980f else 680f
+        }
     }
 
     fun setVisible(visible: Boolean) {
+        if (lastVisible == visible) return
+        lastVisible = visible
         rootEntity.enabled = visible
         childEntities.forEach { it.enabled = visible }
+        // Zero all three point lights when hidden so the Stage renderer skips
+        // evaluating dormant PBR lights during immersive cinema playback.
+        keyLight.intensity = if (visible) (if (draggingVisual) 980f else 680f) else 0f
+        fillLight.intensity = if (visible) 380f else 0f
+        rimLight.intensity = if (visible) 340f else 0f
     }
 
     fun dispose() {
@@ -264,33 +280,31 @@ internal object StageLockOrbFactory {
             )
             components.set(keyLight)
         }
+        val fillLight = PointLightComponent(
+            color = Color4(0.32f, 0.72f, 1.0f, 1.0f),
+            intensity = 0f,
+            attenuationRadius = 0.60f,
+        )
         val fillLightEntity = Entity().apply {
             components.set(
                 TransformComponent().apply {
                     setPosition(Vector3(0.16f, -0.10f, 0.13f))
                 },
             )
-            components.set(
-                PointLightComponent(
-                    color = Color4(0.32f, 0.72f, 1.0f, 1.0f),
-                    intensity = 380f,
-                    attenuationRadius = 0.60f,
-                ),
-            )
+            components.set(fillLight)
         }
+        val rimLight = PointLightComponent(
+            color = Color4(0.55f, 0.86f, 1.0f, 1.0f),
+            intensity = 0f,
+            attenuationRadius = 0.60f,
+        )
         val rimLightEntity = Entity().apply {
             components.set(
                 TransformComponent().apply {
                     setPosition(Vector3(0.06f, 0.14f, -0.15f))
                 },
             )
-            components.set(
-                PointLightComponent(
-                    color = Color4(0.55f, 0.86f, 1.0f, 1.0f),
-                    intensity = 340f,
-                    attenuationRadius = 0.60f,
-                ),
-            )
+            components.set(rimLight)
         }
         rootEntity.addChild(keyLightEntity)
         rootEntity.addChild(fillLightEntity)
@@ -305,6 +319,8 @@ internal object StageLockOrbFactory {
             outerGlassMaterial = outerGlassMat,
             innerGlassMaterial = innerGlassMat,
             keyLight = keyLight,
+            fillLight = fillLight,
+            rimLight = rimLight,
             ownedMeshes = meshes,
             ownedMaterials = materials,
         )

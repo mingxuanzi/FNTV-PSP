@@ -19,7 +19,21 @@ data class AmbientLightSample(
     val right: ScreenLight = ScreenLight(),
     val top: ScreenLight = ScreenLight(),
     val bottom: ScreenLight = ScreenLight(),
+    val reflection: ScreenRadiance? = null,
 )
+
+/** A bottom-up, eye-averaged 16x9 light field. It never references the renderer's reusable PBO. */
+class ScreenRadiance internal constructor(internal val rgb: FloatArray) {
+    internal companion object {
+        const val WIDTH = 16
+        const val HEIGHT = 9
+    }
+
+    override fun equals(other: Any?): Boolean =
+        this === other || (other is ScreenRadiance && rgb.contentEquals(other.rgb))
+
+    override fun hashCode(): Int = rgb.contentHashCode()
+}
 
 /** Shares the renderer's tiny RGBA readback with the existing scene classifier. */
 internal class AmbientLightSampler(private val width: Int, private val height: Int) {
@@ -33,6 +47,11 @@ internal class AmbientLightSampler(private val width: Int, private val height: I
     fun sample(rgba: ByteArray, layout: StereoMode): AmbientLightSample {
         val eyeWidth = if (layout == StereoMode.SIDE_BY_SIDE) width / 2 else width
         val eyeHeight = if (layout == StereoMode.TOP_AND_DOWN) height / 2 else height
+        // One cell covers four input samples for mono, SBS and top/bottom alike.
+        // Fold in the existing readback loop. No extra GPU read or video texture is needed.
+        val light = if (width == 2 * ScreenRadiance.WIDTH && height == 2 * ScreenRadiance.HEIGHT) {
+            FloatArray(ScreenRadiance.WIDTH * ScreenRadiance.HEIGHT * 3)
+        } else null
         for (y in 0 until height) {
             // GL readback starts at the bottom. Fold both eyes into the same display space.
             val v = ((y % eyeHeight) + 0.5f) / eyeHeight
@@ -42,6 +61,14 @@ internal class AmbientLightSampler(private val width: Int, private val height: I
                 val r = (rgba[i * 4].toInt() and 255) / 255f
                 val g = (rgba[i * 4 + 1].toInt() and 255) / 255f
                 val b = (rgba[i * 4 + 2].toInt() and 255) / 255f
+                if (light != null) {
+                    val cell = ((v * ScreenRadiance.HEIGHT).toInt() * ScreenRadiance.WIDTH +
+                        (u * ScreenRadiance.WIDTH).toInt()) * 3
+                    // Approximate linear light before averaging. Dark picture bars stay black.
+                    light[cell] += r * r * .25f
+                    light[cell + 1] += g * g * .25f
+                    light[cell + 2] += b * b * .25f
+                }
                 val peak = maxOf(r, g, b)
                 luma[i] = r * 0.2126f + g * 0.7152f + b * 0.0722f
                 saturation[i] = peak - minOf(r, g, b)
@@ -53,7 +80,10 @@ internal class AmbientLightSampler(private val width: Int, private val height: I
                 bottom.add(r, g, b, weight, 1f - v)
             }
         }
-        return AmbientLightSample(left.finish(), right.finish(), top.finish(), bottom.finish())
+        return AmbientLightSample(
+            left.finish(), right.finish(), top.finish(), bottom.finish(),
+            reflection = light?.let(::ScreenRadiance),
+        )
     }
 
     private class Edge {

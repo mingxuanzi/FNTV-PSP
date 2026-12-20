@@ -20,8 +20,8 @@ android {
         applicationId = "com.qiaokes.fntv.spatial"
         minSdk = 35
         targetSdk = 35
-        versionCode = 7
-        versionName = "V1.1.5"
+        versionCode = 8
+        versionName = "V1.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters.add("arm64-v8a") }
@@ -50,8 +50,8 @@ android {
         compose = true
     }
     androidResources {
-        // Keep Depth Anything 3 ONNX model files uncompressed for fast asset streaming.
-        noCompress += listOf("onnx", "data")
+        // Keep Depth Anything 3 ONNX models and 3D cinema environment GLB/HDR assets uncompressed.
+        noCompress += listOf("onnx", "data", "glb", "hdr", "ktx")
     }
     packaging {
         jniLibs {

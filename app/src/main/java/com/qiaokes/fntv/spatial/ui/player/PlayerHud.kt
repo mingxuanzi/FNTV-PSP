@@ -7,10 +7,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -25,6 +28,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -43,9 +47,12 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -62,8 +69,10 @@ import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.foundation.gesture.SpatialDragValue
 import com.pico.spatial.ui.foundation.gesture.detectSpatialDragGesture
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
-import com.qiaokes.fntv.spatial.domain.model.ProjectionMode
 import com.qiaokes.fntv.spatial.domain.model.DepthModel
+import com.qiaokes.fntv.spatial.domain.model.ImmersiveSeat
+import com.qiaokes.fntv.spatial.domain.model.ImmersiveEnvironment
+import com.qiaokes.fntv.spatial.domain.model.ProjectionMode
 import com.qiaokes.fntv.spatial.domain.model.Stereo3DLevel
 import com.qiaokes.fntv.spatial.domain.model.SuperResolutionMode
 import com.qiaokes.fntv.spatial.domain.model.VideoFormat
@@ -71,14 +80,16 @@ import com.qiaokes.fntv.spatial.domain.model.VrProjectionType
 import com.qiaokes.fntv.spatial.ui.common.Glyph
 import com.qiaokes.fntv.spatial.ui.common.Glyphs
 import com.qiaokes.fntv.spatial.ui.common.formatFileSize
-import com.qiaokes.fntv.spatial.ui.common.formatPosition
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.DepthAccelerator
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.SrAccelerator
 import com.qiaokes.fntv.spatial.ui.theme.AppColors
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
+internal val HudHorizontalPadding = 24.dp
+
 /**
- * Normalized bounds of the active VR HUD anchor drag handle relative to the
+ * Normalized bounds of an element in the VR HUD relative to the
  * centered `PlayerHud` panel root (`+X` right, `+Y` up in 3D).
  */
 data class AnchorBounds(
@@ -94,10 +105,12 @@ fun PlayerHud(
     controller: PlayerController,
     onExit: () -> Unit = {},
     onInteraction: () -> Unit = {},
+    controlsVisible: Boolean = true,
     isAnchorDragging: Boolean = false,
     onAnchorBoundsChanged: (AnchorBounds) -> Unit = {},
     onToggleLock: () -> Unit = {},
     onLockBoundsChanged: (AnchorBounds) -> Unit = {},
+    onTimelineBoundsChanged: ((AnchorBounds) -> Unit)? = null,
 ) {
     var rootSizePx by remember { mutableStateOf(IntSize.Zero) }
     val latestOnBounds by rememberUpdatedState(onAnchorBoundsChanged)
@@ -107,6 +120,15 @@ fun PlayerHud(
         Modifier
             .fillMaxSize()
             .onSizeChanged { rootSizePx = it }
+            // Keep the Stage attachment and drag coordinates stable. Only the
+            // visible AI panel shrinks as controls become unavailable.
+            .then(
+                if (state.panel == PlayerPanel.AI) {
+                    Modifier.wrapContentSize().widthIn(max = 616.dp)
+                } else {
+                    Modifier
+                },
+            )
             .pointerInput(Unit) {
                 awaitPointerEventScope {
                     var wasPressed = false
@@ -121,19 +143,22 @@ fun PlayerHud(
             .clip(RoundedCornerShape(28.dp))
             .background(Color(0xF0F4F7FC))
             .border(1.dp, Color.White.copy(alpha = 0.65f), RoundedCornerShape(28.dp))
-            .padding(horizontal = 24.dp, vertical = 18.dp),
+            .padding(horizontal = HudHorizontalPadding, vertical = 18.dp),
     ) {
         when (state.panel) {
             PlayerPanel.CONTROLS -> Controls(
                 state = state,
                 controller = controller,
                 rootSizePx = rootSizePx,
+                visible = controlsVisible,
                 isAnchorDragging = isAnchorDragging,
                 onExit = onExit,
                 onAnchorBoundsChanged = { latestOnBounds(it) },
                 onToggleLock = onToggleLock,
                 onLockBoundsChanged = { latestOnLockBounds(it) },
+                onTimelineBoundsChanged = onTimelineBoundsChanged,
             )
+            PlayerPanel.ENVIRONMENT -> EnvironmentPanel(state, controller)
             PlayerPanel.SETTINGS -> Settings(state, controller)
             PlayerPanel.AI -> AiQualityPanel(state, controller)
             PlayerPanel.EPISODES -> Episodes(state, controller)
@@ -176,24 +201,71 @@ internal fun HudAnchorInput(
 }
 
 @Composable
+private fun HudFormatLine(state: PlayerUiState, controller: PlayerController, visible: Boolean) {
+    val plan = state.plan
+    val episode = plan?.episodes?.getOrNull(plan.currentIndex)
+    Text(
+        text = listOfNotNull(
+            plan?.subtitle?.takeIf { it.isNotBlank() },
+            episode?.let {
+                if (it.seasonNumber > 0) "第 ${it.seasonNumber} 季 第 ${it.episodeNumber} 集" else it.title
+            },
+            if (state.ai2dTo3dActive) {
+                val tel = if (visible) {
+                    controller.depthTelemetry.collectAsStateWithLifecycle().value
+                } else {
+                    // An invisible panel needs a single snapshot until it reopens.
+                    remember(controller) { controller.depthTelemetry.value }
+                }
+                if (tel.inferenceMs > 0f) {
+                    "3D·${state.stereo3DLevel.label} (${tel.accelerator.displayName} ${tel.inferenceMs.roundToInt()}ms)"
+                } else {
+                    "3D·${state.stereo3DLevel.label} (${tel.accelerator.displayName})"
+                }
+            } else {
+                state.effectiveFormat().label
+            },
+            if (state.isImmersiveCinemaActive) {
+                "${state.immersiveEnvironment.title} · ${state.currentImmersiveSeat.label}"
+            } else {
+                null
+            },
+            if (state.superResolutionMode.isEnabled) {
+                "智能超分·${state.smartSrProfile.label.removeSuffix(" 4K")}"
+            } else {
+                null
+            },
+        ).joinToString("  ·  "),
+        color = AppColors.textSecondary,
+        fontSize = 13.sp,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+@Composable
 private fun Controls(
     state: PlayerUiState,
     controller: PlayerController,
     rootSizePx: IntSize,
+    visible: Boolean,
     isAnchorDragging: Boolean,
     onExit: () -> Unit,
     onAnchorBoundsChanged: (AnchorBounds) -> Unit,
     onToggleLock: () -> Unit,
     onLockBoundsChanged: (AnchorBounds) -> Unit,
+    onTimelineBoundsChanged: ((AnchorBounds) -> Unit)?,
 ) {
-    val progress by controller.progress.collectAsStateWithLifecycle()
-    val tel by controller.depthTelemetry.collectAsStateWithLifecycle()
+    // The transport polls at 5 Hz. The title, buttons and spatial anchor
+    // bounds only need an update when their own data changes.
+    val progress = if (visible) {
+        controller.progress.collectAsStateWithLifecycle()
+    } else {
+        remember(controller) { mutableStateOf(controller.progress.value) }
+    }
+    val canSkipIntro by remember(progress) { derivedStateOf { progress.value.canSkipIntro } }
+    val canSkipOutro by remember(progress) { derivedStateOf { progress.value.canSkipOutro } }
     val plan = state.plan
-    val duration = progress.durationMs.coerceAtLeast(1L)
-    val episode = plan?.episodes?.getOrNull(plan.currentIndex)
-    var scrubPreviewMs by remember { mutableStateOf<Long?>(null) }
-    val displayPos = scrubPreviewMs ?: progress.positionMs
-    val canReturnToWindow = !state.effectiveFormat().isImmersive
 
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(
@@ -220,43 +292,13 @@ private fun Controls(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    text = listOfNotNull(
-                        plan?.subtitle?.takeIf { it.isNotBlank() },
-                        episode?.let {
-                            if (it.seasonNumber > 0) "第 ${it.seasonNumber} 季 第 ${it.episodeNumber} 集" else it.title
-                        },
-                        if (state.ai2dTo3dActive) {
-                            if (tel.inferenceMs > 0f) {
-                                "3D·${state.stereo3DLevel.label} (${tel.accelerator.displayName} ${tel.inferenceMs.roundToInt()}ms)"
-                            } else {
-                                "3D·${state.stereo3DLevel.label} (${tel.accelerator.displayName})"
-                            }
-                        } else {
-                            state.effectiveFormat().label
-                        },
-                        if (state.superResolutionMode.isEnabled) {
-                            "智能超分·${state.smartSrProfile.label.removeSuffix(" 4K")}"
-                        } else {
-                            null
-                        },
-                    ).joinToString("  ·  "),
-                    color = AppColors.textSecondary,
-                    fontSize = 13.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                HudFormatLine(state, controller, visible)
             }
-            if (progress.canSkipIntro) {
+            if (canSkipIntro) {
                 HudPrimaryAction("跳过片头") { controller.skipIntro() }
             }
-            if (progress.canSkipOutro) {
+            if (canSkipOutro) {
                 HudPrimaryAction("跳过片尾") { controller.skipOutro() }
-            }
-            if (canReturnToWindow) {
-                HudButton(Glyphs.Window, "窗口播放") {
-                    controller.setCinemaMode(false)
-                }
             }
             Box(
                 Modifier.size(48.dp).onGloballyPositioned { coords ->
@@ -273,45 +315,21 @@ private fun Controls(
             )
         }
 
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(
-                text = formatPosition(displayPos),
-                style = TextStyle(
-                    color = if (scrubPreviewMs != null) AppColors.brandBlue else AppColors.textPrimary,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 17.sp,
-                    fontFeatureSettings = "tnum",
-                ),
-                textAlign = TextAlign.End,
-                modifier = Modifier.widthIn(min = 76.dp),
-            )
-            PrecisionSeekBar(
-                positionMs = progress.positionMs,
-                durationMs = progress.durationMs,
-                enabled = plan != null && progress.durationMs > 0L,
-                onScrubPreview = { scrubPreviewMs = it },
-                onSeekCommit = { controller.seekTo(it) },
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = formatPosition(duration),
-                style = TextStyle(
-                    color = AppColors.textSecondary,
-                    fontWeight = FontWeight.Medium,
-                    fontSize = 17.sp,
-                    fontFeatureSettings = "tnum",
-                ),
-                modifier = Modifier.widthIn(min = 76.dp),
+        if (onTimelineBoundsChanged == null) {
+            PlaybackTimeline(controller, hasPlan = plan != null, progress = progress)
+        } else {
+            // The Stage owns a small transparent attachment over this exact row.
+            // Measure its centre after text layout, including accessibility scaling.
+            Spacer(
+                Modifier.fillMaxWidth().height(PlaybackTimelineHeight).onGloballyPositioned { coords ->
+                    reportAnchorBounds(coords.boundsInRoot(), rootSizePx, onTimelineBoundsChanged)
+                },
             )
         }
 
         Row(
             Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             HudButton(Glyphs.Rewind, "-10s") { controller.seekBy(-10_000L) }
@@ -327,11 +345,16 @@ private fun Controls(
             HudButton(Glyphs.FastForward, "+10s") { controller.seekBy(10_000L) }
             Spacer(Modifier.weight(1f))
             if (!state.effectiveFormat().isImmersive) {
+                HudButton(
+                    symbol = Glyphs.Fullscreen,
+                    label = state.immersiveEnvironment.tag,
+                    primary = true,
+                ) { controller.setPanel(PlayerPanel.ENVIRONMENT) }
                 val aiActive = state.ai2dTo3dActive || state.superResolutionMode.isEnabled
                 HudButton(
                     symbol = Glyphs.ThreeD,
                     label = when {
-                        state.ai2dTo3dActive && state.superResolutionMode.isEnabled -> "AI 3D + 4K"
+                        state.ai2dTo3dActive && state.superResolutionMode.isEnabled -> "AI 3D+4K"
                         state.ai2dTo3dActive -> "3D·${state.stereo3DLevel.label}"
                         state.superResolutionMode.isEnabled -> "4K超分"
                         else -> "AI 画质"
@@ -342,7 +365,7 @@ private fun Controls(
             HudButton(Glyphs.ThreeD, state.effectiveFormat().label) {
                 controller.setPanel(PlayerPanel.SETTINGS)
             }
-            HudButton(Glyphs.Subtitles, "字幕/音轨") { controller.setPanel(PlayerPanel.SUBTITLES) }
+            HudButton(Glyphs.Subtitles, "字幕") { controller.setPanel(PlayerPanel.SUBTITLES) }
             if (plan?.episodes?.isNotEmpty() == true) {
                 HudButton(Glyphs.Episodes, "选集") { controller.setPanel(PlayerPanel.EPISODES) }
             }
@@ -358,6 +381,253 @@ private fun Controls(
             HudButton(Glyphs.Settings, "设置") { controller.setPanel(PlayerPanel.SETTINGS) }
             if (state.endedWithNext) {
                 HudPrimaryAction("下一集") { controller.nextEpisode() }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EnvironmentPanel(state: PlayerUiState, controller: PlayerController) {
+    val currentEnv = state.immersiveEnvironment
+    val currentSeat = state.currentImmersiveSeat
+
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        CinemaHeader(currentEnv, currentSeat, state.cinemaMode, controller)
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            CinemaCards(currentEnv, controller)
+
+            Column(
+                modifier = Modifier
+                    .weight(0.84f)
+                    .fillMaxHeight(),
+                verticalArrangement = Arrangement.SpaceBetween,
+            ) {
+                CinemaSeats(currentEnv, currentSeat, controller)
+
+                CinemaBrightness(state.immersiveEnvBrightness, controller)
+
+                CinemaLighting(state.screenLightIntensity, controller)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CinemaHeader(currentEnv: ImmersiveEnvironment, currentSeat: ImmersiveSeat, enabled: Boolean, controller: PlayerController) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(
+                onClick = { controller.setPanel(PlayerPanel.CONTROLS) },
+                size = IconButtonDefaults.Regular,
+                colors = IconButtonDefaults.iconButtonColors(
+                    containerColor = AppColors.surfaceElevated,
+                    contentColor = AppColors.textPrimary,
+                ),
+            ) {
+                Glyph(Glyphs.Back, "返回", size = 22.dp)
+            }
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = "沉浸式环境",
+                color = AppColors.textPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp,
+            )
+            Spacer(Modifier.width(12.dp))
+            Switch(
+                checked = enabled,
+                onCheckedChange = controller::setCinemaMode,
+                modifier = Modifier.semantics { contentDescription = "沉浸式环境" },
+            )
+            Spacer(Modifier.width(10.dp))
+            Text("关闭后回到主控室", color = AppColors.textSecondary, fontSize = 13.sp)
+        }
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(AppColors.brandBlue.copy(alpha = 0.12f))
+                .padding(horizontal = 12.dp, vertical = 5.dp),
+        ) {
+            Text(
+                text = "当前：${currentEnv.title} · ${currentSeat.label}",
+                color = AppColors.brandBlue,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+    }
+}
+
+@Composable
+private fun RowScope.CinemaCards(currentEnv: ImmersiveEnvironment, controller: PlayerController) {
+    Row(
+        modifier = Modifier
+            .weight(1.16f)
+            .fillMaxHeight(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        ImmersiveEnvironment.entries.forEach { env ->
+            val selected = currentEnv == env
+            ImmersiveEnvironmentPreviewCard(
+                environment = env,
+                selected = selected,
+                activeInStage = selected,
+                imageHeight = 166.dp,
+                compact = true,
+                modifier = Modifier.weight(1f),
+            ) {
+                controller.selectImmersiveEnvironment(env, enterIfInactive = true)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CinemaSeats(currentEnv: ImmersiveEnvironment, currentSeat: ImmersiveSeat, controller: PlayerController) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = "观影位 · ${currentEnv.title}",
+            color = AppColors.textPrimary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Text(
+            text = currentSeat.description,
+            color = AppColors.textTertiary,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .padding(start = 10.dp),
+        )
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        currentEnv.seats.chunked(2).forEach { rowSeats ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                rowSeats.forEach { seat ->
+                    val selected = seat.id == currentSeat.id
+                    val shape = RoundedCornerShape(10.dp)
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(shape)
+                            .background(
+                                if (selected) AppColors.brandBlue else AppColors.surfaceElevated,
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = if (selected) AppColors.brandBlue else AppColors.divider,
+                                shape = shape,
+                            )
+                            .spatialHoverEffect()
+                            .clickable { controller.selectImmersiveSeat(seat) }
+                            .clearAndSetSemantics {
+                                role = Role.Button
+                                this.selected = selected
+                                contentDescription = "${seat.label}，${seat.badge}，${seat.description}"
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = seat.label,
+                            color = if (selected) Color.White else AppColors.textPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                        Text(
+                            text = seat.badge.substringAfter(" · "),
+                            color = if (selected) Color.White.copy(alpha = 0.85f) else AppColors.textTertiary,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CinemaBrightness(brightness: Float, controller: PlayerController) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = "环境亮度",
+            color = AppColors.textSecondary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        PrecisionSlider(
+            value = brightness,
+            valueRange = 0.15f..1.35f,
+            onValueChange = { controller.setImmersiveEnvBrightness(it) },
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = "${(brightness * 100f).roundToInt()}%",
+            color = AppColors.brandBlue,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.widthIn(min = 38.dp),
+            textAlign = TextAlign.End,
+        )
+    }
+}
+
+@Composable
+private fun CinemaLighting(intensity: Float, controller: PlayerController) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = "银幕光影",
+            color = AppColors.textSecondary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        SCREEN_LIGHT_PRESETS.forEach { (presetLabel, presetVal) ->
+            val selected = abs(intensity - presetVal) < 0.18f
+            Button(
+                onClick = { controller.setScreenLightIntensity(presetVal) },
+                size = ButtonDefaults.Small,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (selected) AppColors.brandBlue else AppColors.surfaceElevated,
+                    contentColor = if (selected) Color.White else AppColors.textPrimary,
+                ),
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(presetLabel, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
             }
         }
     }
@@ -461,17 +731,19 @@ private fun Settings(state: PlayerUiState, controller: PlayerController) {
                 )
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("巨幕尺寸", color = AppColors.textSecondary, fontSize = 14.sp)
-                    Text("${(scaleDraft * 100).roundToInt()}%", color = AppColors.brandBlue, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                if (!state.isImmersiveCinemaActive) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("巨幕尺寸", color = AppColors.textSecondary, fontSize = 14.sp)
+                        Text("${(scaleDraft * 100).roundToInt()}%", color = AppColors.brandBlue, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    PrecisionSlider(
+                        value = scaleDraft,
+                        onValueChange = { scaleDraft = it },
+                        onValueChangeFinished = { controller.setScreenScale(scaleDraft) },
+                        valueRange = PlayerController.MIN_SCREEN_SCALE..PlayerController.MAX_SCREEN_SCALE,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
-                PrecisionSlider(
-                    value = scaleDraft,
-                    onValueChange = { scaleDraft = it },
-                    onValueChangeFinished = { controller.setScreenScale(scaleDraft) },
-                    valueRange = PlayerController.MIN_SCREEN_SCALE..PlayerController.MAX_SCREEN_SCALE,
-                    modifier = Modifier.fillMaxWidth(),
-                )
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("画面亮度", color = AppColors.textSecondary, fontSize = 14.sp)
                     Text("${(brightnessDraft * 100).roundToInt()}%", color = AppColors.brandBlue, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
@@ -530,10 +802,9 @@ private fun Settings(state: PlayerUiState, controller: PlayerController) {
 @Composable
 private fun AiQualityPanel(state: PlayerUiState, controller: PlayerController) {
     val tel by controller.depthTelemetry.collectAsStateWithLifecycle()
-    val srTel by controller.srTelemetry.collectAsStateWithLifecycle()
     Column(
         Modifier
-            .fillMaxSize()
+            .fillMaxWidth()
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
@@ -582,31 +853,34 @@ private fun AiQualityPanel(state: PlayerUiState, controller: PlayerController) {
                 }
             }
         }
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("AI 4K 超分", color = AppColors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                Text(
-                    if (state.superResolutionMode.isEnabled) {
-                        "${srTel.accelerator.modelLabel} · GPU"
-                    } else {
-                        "全分辨率 GPU 神经网络 4K 超分"
+        if (state.superResolutionAvailable) {
+            val srTel by controller.srTelemetry.collectAsStateWithLifecycle()
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("AI 4K 超分", color = AppColors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (state.superResolutionMode.isEnabled) {
+                            "${srTel.accelerator.modelLabel} · GPU"
+                        } else {
+                            "全分辨率 GPU 神经网络 4K 超分"
+                        },
+                        color = if (state.superResolutionMode.isEnabled) AppColors.brandBlue else AppColors.textTertiary,
+                        fontSize = 12.sp,
+                    )
+                }
+                Switch(
+                    checked = state.superResolutionMode.isEnabled,
+                    onCheckedChange = { enabled ->
+                        controller.setSuperResolutionMode(
+                            if (enabled) SuperResolutionMode.SMART else SuperResolutionMode.OFF,
+                        )
                     },
-                    color = if (state.superResolutionMode.isEnabled) AppColors.brandBlue else AppColors.textTertiary,
-                    fontSize = 12.sp,
                 )
             }
-            Switch(
-                checked = state.superResolutionMode.isEnabled,
-                onCheckedChange = { enabled ->
-                    controller.setSuperResolutionMode(
-                        if (enabled) SuperResolutionMode.SMART else SuperResolutionMode.OFF,
-                    )
-                },
-            )
         }
     }
 }

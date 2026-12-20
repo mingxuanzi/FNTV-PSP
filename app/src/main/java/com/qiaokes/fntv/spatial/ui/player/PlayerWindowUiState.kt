@@ -12,7 +12,6 @@ internal data class PlayerWindowUiState(
     val stereoEngine: Stereo2D3DPlaybackEngine? = null,
     val ai2dTo3dActive: Boolean = false,
     val nativeStereoContent: Boolean = false,
-    val ambientLightEnabled: Boolean = false,
     val superResolutionMode: SuperResolutionMode = SuperResolutionMode.OFF,
     val planKey: String? = null,
     val backendGeneration: Int = 0,
@@ -37,8 +36,6 @@ internal fun PlayerUiState.windowState(
         stereoEngine = if (windowOwned) engine else null,
         ai2dTo3dActive = ai2dTo3dActive,
         nativeStereoContent = effectiveFormat().stereo != StereoMode.MONO,
-        ambientLightEnabled = windowOwned && ambientLightEnabled &&
-            engine?.directSurfaceMode == false,
         superResolutionMode = superResolutionMode,
         planKey = plan?.let { "${it.itemGuid}:${it.sourceIndex}:${it.target.url}" },
         backendGeneration = backendGeneration,

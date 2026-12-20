@@ -60,35 +60,92 @@ client (`QiaoKes/fntv-electron`).
   stays transparent so the window material background (frosted glass) shows
   through. Brand artwork lives in `drawable/fntv_logo.png`; the launcher icon is
   the FeiNiu icon and the 3D icon layers are generated from it.
-- Player UX: 2D / SBS / OU content plays in the normal Spatial window with a
-  planar video panel. Only VR180 / VR360 open the immersive Stage. The browse
-  window defaults to `1920x1200` and can grow to `2700x1800`; the whole 2D UI is
-  scaled from a `1440dp` design baseline so text and controls grow with the
-  window. During flat playback the window is resized to the video eye aspect so
-  the panel fills it with no black bars and no larger window left behind; after
-  a short settle it switches to min/max constraints so the user can enlarge the
-  playback window too. Half-SBS / half-OU frames keep the full-frame eye aspect;
-  only true full-SBS/full-OU frames use the 2x split. Keep the window itself
-  planar with an opaque black backing. Hosting the video `SpatialView` directly
-  in the main window removes its system floor shadow on PICO. `WindowMovieLayer`
-  centers a window-sized `Augment` over the backing to host the video.
-  The attachment sits 4dp in front of the backing. Its `SpatialView` uses
-  `depth(0.dp)` + `alignDepth(DepthBack)`. Keep the mesh 1.5mm behind the
-  attachment's tap target and captions so it cannot occlude them.
-  There is no top-left back button; the bar's left back is the only exit.
-  Planar playback uses a single `Augment` above the window for the title,
-  lock, timeline and all controls. Menus open downwards. The bar hides after
-  5.5s of inactivity while playing. Locking replaces the bar with a button
-  centered 12dp above the movie. It hides after 5s, even while paused.
-  A panel click or PlayerInputBus tap shows it again or restarts the timer.
-  Only the button unlocks and restores the bar.
-  The 82dp Canvas seek bar previews drags and seeks on release.
-  MainWindow.kt uses CaptionBarType.AutomaticHide for the bottom system logo during
-  planar playback. Window taps wake it even while locked. Restore Default
-  on exit. Keep the manifest material and the shared environment's floor shadow.
-  `WindowLightSpill` draws a separate edge shadow and non-focusable outer glows using the
-  GPU renderer's existing 32x18 readback. The brightness popup saves the
-  影片氛围光 switch. Cypress MV-HEVC has no color samples. Player
+- Player UX: 2D, SBS, OU and MV-HEVC use the saved cinema switch.
+  Turning it off returns the same player to the system room window and
+  preserves position and pause. VR180/360 always use the Full-Space
+  Stage (`FNTVPlayerStage`). While the Stage is opening, `AppRoot`
+  shows `StageLaunchOverlay` (with Cancel/Back) and waits for `ON_RESUME` + live
+  `player.state.value` before calling `openStage` so cold-start wakeups never
+  race or bounce back. The browse window defaults to `1920x1200` and can grow to
+  `2700x1800`; the whole 2D UI is scaled from a `1440dp` design baseline so text
+  and controls grow with the window. Half-SBS / half-OU frames keep the
+  full-frame eye aspect; only true full-SBS/full-OU frames use the 2x split.
+  The planar window ambient spill (`WindowLightSpill` / 影片氛围光) has been removed;
+  the GPU renderer's 32x18 readback (`AmbientLightSampler`) now drives real-time
+  screen light bounce inside the Full-Space Immersive Cinema Environments.
+  `ImmersiveCinemaRig` rigidly parents `videoEntity` under `cinemaRig.rootEntity`
+  (room-local screen slot coords, single-matrix seat teleport, atomic same-frame
+  environment+mesh+pose swap, aspect-keyed mesh reuse, and memoized
+  `InteractionTargetCache` for zero-JNI `SpatialView.update` on subtitle ticks)
+  so screen positioning never jitters when switching seats, environments, or
+  bitrate/resolution variants.
+  The Stage `PlayerHud` exposes a dedicated「沉浸环境」entry
+  (`PlayerPanel.ENVIRONMENT`) with 3 preview cards side-by-side (remembering the
+  last-selected environment, defaulting to `IMAX_THEATER`). Rebuild and check
+  the v8 rooms using `tools/environments/README.md`. Keep Cycles-authored
+  architectural lighting, linear HDR probes (64 px cubemap faces at runtime)
+  and real-time movie light separate. Previews use the project's local demo
+  film on a temporary screen removed before probe capture and GLB export.
+  1) `imax_theater.glb` (7.01 MiB, 13 primitives including both templates)
+     and `imax_ibl.hdr` use a curved 15.6 m screen, lit velvet drapes, acoustic
+     panels, 4K baked wool carpet, sconces and a projection booth. The 130 seats use
+     two `MeshInstancesResource` batches. The nearest 16 use the original
+     9,897-triangle Tripo P2.0 template, the other 114 use a 746-triangle
+     template. Choose both batches on seat changes, never on head movement.
+  2) `penthouse_cinema.glb` (21.95 MiB, 20 primitives, 70,903 triangles)
+     and `penthouse_ibl.hdr` use five native Tripo P2.0 furniture/plant assets,
+     smoked oak, wool, travertine, walnut, linen, cove lighting, speakers and
+     a rear bar. The sofa has 9,257 triangles including 24 armrest repairs in one draw. At the
+     rear bar sample its UV1 diffuse bake with the shadow of the woven throw.
+     Other seats use the original PBR finish. Six panes engage the bronze
+     frame by 18 mm on each edge. Keep the 12,288×4,752 ASTC night backdrop
+     (`victoria_peak.ktx`, 14 mips) independent of the dimmer. Retain the
+     CC BY-SA 4.0 photo attribution in `assets/credits/VictoriaPeak.txt` and
+     the 3,072 px embedded fallback. Load and release the KTX with this room.
+  3) `void_cinema.glb` (1.52 MiB, one two-triangle PBR floor) uses no IBL.
+     Bounded spotlights fade into black. `ObsidianReflection` uses the existing
+     32×18 sampler, combines stereo eyes into 16×9 colours and updates 1,972
+     vertex-colour bytes on a blurred virtual reflection of the fitted screen.
+  All rooms retain four seat IDs and 15%–135% room brightness. For IMAX and
+  Penthouse keep one shadow-free directional light for real-time PBR, UV0
+  tiling with clamped UV1 room irradiance where needed, and colour-modulated
+  diffuse bakes on matte architecture. `ImmersiveCinemaRig` stages room changes
+  while the previous room remains active. Keep the video decoder and surface
+  alive during moves and keep movie exposure independent of the room dimmer.
+  `CinemaResolution` treats 2560×1440 as the inclusive fnOS 2K limit, allowing
+  rotation. Above it on the selected original OR the decoded stream, hide SR,
+  persist OFF and render at native size. Unknown dimensions keep SR pending.
+  Check this before stereo splitting. Preserve the separate 2D→3D controls.
+  `CinemaHandoff` opens a soft spherical iris from the centre outwards.
+  During a live change of room, keep a central opening for the movie and
+  animate the iris with the architectural light once the new room is ready.
+  Keep the bound output and camera fixed. Seat changes stay immediate.
+  When resolving a new episode, source or quality inside a revealed cinema,
+  retain the SpatialView and its room across the temporary empty playback
+  plan. Release the old video binding and bind the new decoder at its own size.
+  For native cinema outputs above 4096×2160 pixels,
+  `NativeCinemaColorLut` caches the display transform, evaluates high-curvature
+  colours and the moving reveal edge directly and
+  retains the full output size in eight preemptible strips. Fall back to the
+  normal shader on setup failure. The direct YUV path requires a ten-bit
+  decoder format, a matching limited-range BT.2020 PQ or HLG frame and
+  `GL_EXT_YUV_target`. Keep the RGB path for other buffers, including
+  SDR compatibility transcodes. Keep blue noise on texture unit 7 when
+  combining AI stereo and 4K SR. Hold the Media3 transport until the first
+  reveal, including direct VR180 and VR360 output. Keep the fallback timer
+  tied to a usable surface and respect user pause. Never rearm the clock
+  hold for seat or environment changes.
+  The Stage timeline uses the same Compose seek control in a separate,
+  transparent attachment mapped to the measured HUD row. It shares the
+  visual HUD parent and holds the hide timer during scrubbing. Keep Android
+  setProgress on that control. Never duplicate it on the attachment.
+  The room picker and controls share their HUD parent. Only the active
+  panel receives input. Keep live progress and telemetry off hidden panels.
+  Verify Spatial FPS, PxrMetric and actual film cadence on hardware.
+  Regression coverage includes `ImmersiveEnvironmentTest.kt`,
+  `CinemaHandoffTest.kt`, `CinemaResolutionTest.kt`, `CinemaSignalTest.kt`,
+  `ObsidianReflectionTest.kt`, `CinemaStartTest.kt`, `Stereo2D3DTemporalHarnessTest.kt` and
+  `tools/environments/verify_cinema_assets.py`. Player
   shell, video and toolbar state are split so progress ticks do not recompose the
   video surface or the whole app. Settings/format/subtitle/episode/source panels
   open as `SpatialPopup`s from the bar; the settings panel includes the FeiNiu
@@ -223,10 +280,10 @@ client (`QiaoKes/fntv-electron`).
   height). The Stage HUD is `panelSize(960.dp, 260.dp)` with CENTER alignment
   at `VrHudPosition.Home` by default, exit button inside
   the bar, subtitles at `(0, 1.33..1.97, -1.40)` according to subtitle height.
-  The bar auto-hides after 5s while
-  playing; a small “显示控制条” pill remains at the HUD position and a global
-  tap/key bridge in `LaunchActivity` brings the bar back, so the next pinch or
-  click does not need to hit a specific panel. The cross-shaped anchor supports
+  The bar auto-hides after 5s while playing. A tap on the distant shell
+  can also hide it in cinema or VR. Keep controls in front of the shell
+  and use the global tap/key bridge to bring the bar back when hidden.
+  The cross-shaped anchor supports
   direct dragging only. It moves freely in three Stage axes, faces the viewer
   and saves XYZ in metres on release. Keep the anchor input panel and collider
   fixed in Stage space throughout a pinch. A moving attachment reports its own

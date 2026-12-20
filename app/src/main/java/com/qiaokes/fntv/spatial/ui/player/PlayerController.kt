@@ -3,6 +3,8 @@ package com.qiaokes.fntv.spatial.ui.player
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.AssetDataSource
 import androidx.media3.datasource.DataSource
 import com.pico.spatial.core.ecs.video.CypressMediaPlayer
@@ -19,6 +21,8 @@ import com.qiaokes.fntv.spatial.data.repository.MediaRepository
 import com.qiaokes.fntv.spatial.data.repository.PlaybackPlan
 import com.qiaokes.fntv.spatial.domain.model.CloudStorageInfo
 import com.qiaokes.fntv.spatial.domain.model.DecoderMode
+import com.qiaokes.fntv.spatial.domain.model.ImmersiveEnvironment
+import com.qiaokes.fntv.spatial.domain.model.ImmersiveSeat
 import com.qiaokes.fntv.spatial.domain.model.PlaybackQualityOption
 import com.qiaokes.fntv.spatial.domain.model.SmartSrProfile
 import com.qiaokes.fntv.spatial.domain.model.DepthModel
@@ -65,6 +69,7 @@ enum class PlayerPhase {
 
 enum class PlayerPanel {
     CONTROLS,
+    ENVIRONMENT,
     SETTINGS,
     AI,
     EPISODES,
@@ -93,7 +98,6 @@ data class PlayerUiState(
     val autoPlayPending: Boolean = false,
     val volume: Float = 0.7f,
     val brightness: Float = 1.0f,
-    val ambientLightEnabled: Boolean = true,
     val hdrBrightness: Float = 0.5f,
     val videoSaturation: Float = 0.5f,
     val videoContrast: Float = 0.5f,
@@ -126,7 +130,11 @@ data class PlayerUiState(
     val vrScreenDistance: Float = 20f,
     val vrProjection: VrProjectionType = VrProjectionType.ERP,
     val vrHudPosition: VrHudPosition = VrHudPosition.Home,
-    val cinemaMode: Boolean = false,
+    val cinemaMode: Boolean = true,
+    val immersiveEnvironment: ImmersiveEnvironment = ImmersiveEnvironment.DEFAULT,
+    val immersiveSeatId: String = ImmersiveEnvironment.DEFAULT.defaultSeatId,
+    val immersiveEnvBrightness: Float = 1.0f,
+    val screenLightIntensity: Float = 1.0f,
     val autoSkip: Boolean = true,
     val forceHevcToH264: Boolean = false,
     val forceSdr: Boolean = true,
@@ -152,9 +160,16 @@ data class PlayerUiState(
     val usesCinemaEngine: Boolean
         get() = effectiveFormat() != VideoFormat.MV_HEVC_3D
 
-    /** True when playback should run inside the unbounded Full-Space Stage. */
+    /** VR always needs a dome, even when flat movies use the system room. */
     val shouldUseStage: Boolean
-        get() = cinemaMode || (!stereo3DLevel.isEnabled && (format.isImmersive || (plan?.format?.isImmersive == true)))
+        get() = cinemaMode || effectiveFormat().isImmersive
+
+    val isImmersiveCinemaActive: Boolean
+        get() = cinemaMode && !effectiveFormat().isImmersive
+
+    /** Active viewing seat inside [immersiveEnvironment]. */
+    val currentImmersiveSeat: ImmersiveSeat
+        get() = immersiveEnvironment.seatById(immersiveSeatId)
 }
 
 private data class HlsSubtitleSegment(
@@ -188,43 +203,53 @@ class PlayerController(
         return if (parsed.isEnabled) parsed else Stereo3DLevel.STANDARD
     }
 
+    private var preferredSrMode = SuperResolutionMode.fromStored(configStore.getSuperResolutionMode())
+
     private fun buildPersistedState(
         // Format is a per-playback override; a saved SBS/VR choice from the
         // previous video must not turn every later movie into 3D/VR.
         format: VideoFormat = VideoFormat.AUTO,
-    ): PlayerUiState = PlayerUiState(
-        volume = configStore.getPlayerVolume(),
-        brightness = configStore.getPlayerBrightness(),
-        ambientLightEnabled = configStore.getAmbientLightEnabled(),
-        hdrBrightness = configStore.getHdrBrightness(),
-        videoSaturation = configStore.getVideoSaturation(),
-        videoContrast = configStore.getVideoContrast(),
-        highNitsClip = configStore.getHighNitsClip(),
-        colorVivid = configStore.getColorVivid(),
-        hdrDarkDetail = configStore.getHdrDarkDetail(),
-        highBitDepth = configStore.getHighBitDepth(),
-        spatialAudio = configStore.getSpatialAudio(),
-        subtitle3DDistance = configStore.getSubtitle3DDistance(),
-        subtitleSettings = configStore.getSubtitleSettings(),
-        format = format,
-        screenScale = configStore.getScreenScale(),
-        vrFov = configStore.getVrFov(),
-        vrScreenDistance = configStore.getVrScreenDistance(),
-        vrHudPosition = configStore.getVrHudPosition(),
-        autoSkip = configStore.getAutoSkip(),
-        forceHevcToH264 = configStore.getForceHevcToH264(),
-        forceSdr = configStore.getForceSdr(),
-        decoderMode = runCatching { DecoderMode.valueOf(configStore.getDecoderMode()) }
-            .getOrDefault(DecoderMode.HARDWARE),
-        showVideoDetails = configStore.getShowVideoDetails(),
-        dolbyVision = configStore.getDolbyVision(),
-        useNasLocal = configStore.getUseNasLocal(),
-        playbackCacheEnabled = configStore.getPlaybackCacheEnabled(),
-        playbackCacheCapacityGb = configStore.getPlaybackCacheCapacityGb(),
-        stereo3DLevel = Stereo3DLevel.OFF,
-        depthModel = DepthModel.fromStored(configStore.getDepthModel()),
-        superResolutionMode = SuperResolutionMode.fromStored(configStore.getSuperResolutionMode()),
-    )
+    ): PlayerUiState {
+        val savedEnv = ImmersiveEnvironment.fromStored(configStore.getImmersiveEnvironmentId())
+        val savedSeat = savedEnv.seatById(configStore.getImmersiveSeatId(savedEnv.id))
+        return PlayerUiState(
+            volume = configStore.getPlayerVolume(),
+            brightness = configStore.getPlayerBrightness(),
+            hdrBrightness = configStore.getHdrBrightness(),
+            videoSaturation = configStore.getVideoSaturation(),
+            videoContrast = configStore.getVideoContrast(),
+            highNitsClip = configStore.getHighNitsClip(),
+            colorVivid = configStore.getColorVivid(),
+            hdrDarkDetail = configStore.getHdrDarkDetail(),
+            highBitDepth = configStore.getHighBitDepth(),
+            spatialAudio = configStore.getSpatialAudio(),
+            subtitle3DDistance = configStore.getSubtitle3DDistance(),
+            subtitleSettings = configStore.getSubtitleSettings(),
+            format = format,
+            screenScale = configStore.getScreenScale(),
+            vrFov = configStore.getVrFov(),
+            vrScreenDistance = configStore.getVrScreenDistance(),
+            vrHudPosition = configStore.getVrHudPosition(),
+            cinemaMode = configStore.getCinemaMode(),
+            immersiveEnvironment = savedEnv,
+            immersiveSeatId = savedSeat.id,
+            immersiveEnvBrightness = configStore.getImmersiveEnvBrightness(),
+            screenLightIntensity = configStore.getScreenLightIntensity(),
+            autoSkip = configStore.getAutoSkip(),
+            forceHevcToH264 = configStore.getForceHevcToH264(),
+            forceSdr = configStore.getForceSdr(),
+            decoderMode = runCatching { DecoderMode.valueOf(configStore.getDecoderMode()) }
+                .getOrDefault(DecoderMode.HARDWARE),
+            showVideoDetails = configStore.getShowVideoDetails(),
+            dolbyVision = configStore.getDolbyVision(),
+            useNasLocal = configStore.getUseNasLocal(),
+            playbackCacheEnabled = configStore.getPlaybackCacheEnabled(),
+            playbackCacheCapacityGb = configStore.getPlaybackCacheCapacityGb(),
+            stereo3DLevel = Stereo3DLevel.OFF,
+            depthModel = DepthModel.fromStored(configStore.getDepthModel()),
+            superResolutionMode = preferredSrMode,
+        )
+    }
 
     private val _state = MutableStateFlow(buildPersistedState())
     val state: StateFlow<PlayerUiState> = _state.asStateFlow()
@@ -395,6 +420,7 @@ class PlayerController(
         preserveTranscodeRecovery: Boolean = false,
         preferredQuality: PlaybackQualityOption? = null,
     ) {
+        resumeAfterTransfer = false
         pendingSubtitleQuery = autoSubtitleQuery
         if (lastRequestedItemGuid != itemGuid) {
             lastEnabledSubtitleGuid = null
@@ -445,6 +471,7 @@ class PlayerController(
             videoWidth = 0,
             videoHeight = 0,
             colorPipelineLabel = "",
+            superResolutionMode = SuperResolutionMode.OFF,
             format = requestedFormat,
         )
         prepareJob = scope.launch {
@@ -552,6 +579,8 @@ class PlayerController(
                 val sourceTrack = plan.videoTracks.getOrNull(plan.sourceIndex)
                 val initialWidth = sourceTrack?.width?.takeIf { it > 0 } ?: 0
                 val initialHeight = sourceTrack?.height?.takeIf { it > 0 } ?: 0
+                // Resolve before either backend can draw its very first frame.
+                val initialSr = resolveSuperResolution(CinemaResolution.resolve(sourceTrack, initialWidth, initialHeight))
                 _progress.value = PlayerProgressState(
                     positionMs = startPositionMs,
                     durationMs = initialDurationMs,
@@ -562,6 +591,7 @@ class PlayerController(
                         registeredUrl = registeredUrl,
                         plan = plan,
                         startPosMs = startPositionMs,
+                        superResolutionMode = initialSr,
                         volume = volume,
                         stereoLevel = effectiveStereoLevel,
                         currentGeneration = currentGeneration,
@@ -596,6 +626,7 @@ class PlayerController(
                             ?: plan.audioTracks.firstOrNull()?.guid.orEmpty()
                     },
                     volume = volume,
+                    superResolutionMode = initialSr,
                     videoWidth = initialWidth,
                     videoHeight = initialHeight,
                     backendGeneration = currentGeneration,
@@ -656,9 +687,18 @@ class PlayerController(
     @Synchronized
     fun hasStageSurface(): Boolean = attachedSurfaces.contains("stage")
 
-    fun attachStage() = attachSurface("stage")
+    private val _stageAttached = MutableStateFlow(false)
+    internal val stageAttached = _stageAttached.asStateFlow()
 
-    fun detachStage() = detachSurface("stage")
+    fun attachStage() {
+        attachSurface("stage")
+        _stageAttached.value = true
+    }
+
+    fun detachStage() {
+        detachSurface("stage")
+        _stageAttached.value = false
+    }
 
     fun attachWindow() = attachSurface("window")
 
@@ -718,6 +758,7 @@ class PlayerController(
     }
 
     fun pause(report: Boolean = false) {
+        resumeAfterTransfer = false
         val cypress = player
         val cinema = stereoEngine
         if (cypress == null && cinema == null) return
@@ -789,11 +830,6 @@ class PlayerController(
         runCatching { stereoEngine?.updateVideoBrightness(value) }
         configStore.setPlayerBrightness(value)
         _state.value = _state.value.copy(brightness = value)
-    }
-
-    fun setAmbientLightEnabled(enabled: Boolean) {
-        configStore.setAmbientLightEnabled(enabled)
-        _state.value = _state.value.copy(ambientLightEnabled = enabled)
     }
 
     fun setHdrBrightness(value: Float) {
@@ -950,7 +986,6 @@ class PlayerController(
         // movie into the last selected VR/SBS layout.
         val disableAi = _state.value.stereo3DLevel.isEnabled && (format.isStereo || format.isImmersive)
         val nextStereoLevel = if (disableAi) Stereo3DLevel.OFF else _state.value.stereo3DLevel
-        val keepCinema = if (format.isImmersive) false else _state.value.cinemaMode
         val effectiveNext = if (format == VideoFormat.AUTO) {
             _state.value.plan?.format ?: VideoFormat.MONO_2D
         } else {
@@ -963,7 +998,6 @@ class PlayerController(
 
         _state.value = _state.value.copy(
             format = format,
-            cinemaMode = keepCinema,
             stereo3DLevel = nextStereoLevel,
             panel = PlayerPanel.CONTROLS,
         )
@@ -1050,10 +1084,43 @@ class PlayerController(
      * the live video stream with left-to-right wipe feedback.
      */
     fun setSuperResolutionMode(mode: SuperResolutionMode, animateWipe: Boolean = true) {
-        configStore.setSuperResolutionMode(mode.name)
-        if (_state.value.superResolutionMode == mode) return
-        _state.value = _state.value.copy(superResolutionMode = mode)
+        val current = _state.value
+        // Debug presets may be supplied before play(). Re-check on every live
+        // request, including callbacks from a popup opened on the previous track.
+        if (mode.isEnabled && current.plan != null && !current.superResolutionAvailable) return
+        rememberSuperResolution(mode)
+        if (current.superResolutionMode == mode) return
+        _state.value = current.copy(superResolutionMode = mode)
         stereoEngine?.updateSuperResolution(mode, animateWipe = animateWipe)
+    }
+
+    private fun rememberSuperResolution(mode: SuperResolutionMode) {
+        if (preferredSrMode == mode) return
+        preferredSrMode = mode
+        configStore.setSuperResolutionMode(mode.name)
+    }
+
+    private fun resolveSuperResolution(resolution: CinemaResolution): SuperResolutionMode {
+        if (resolution == CinemaResolution.ABOVE_2K) {
+            // Auto-off is a real setting change. Opening a smaller title later
+            // leaves SR off until it is explicitly switched back on.
+            rememberSuperResolution(SuperResolutionMode.OFF)
+        }
+        return resolution.effectiveMode(preferredSrMode)
+    }
+
+    /** Publish size and SR together so no intermediate frame binds an upscaled surface. */
+    private fun updateDecodedVideoSize(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        val current = _state.value
+        if (current.videoWidth == width && current.videoHeight == height) return
+        val resized = current.copy(videoWidth = width, videoHeight = height)
+        val mode = resolveSuperResolution(resized.cinemaResolution)
+        if (current.superResolutionMode != mode) {
+            stereoEngine?.updateSuperResolution(mode, animateWipe = false)
+            if (!mode.isEnabled) _srTelemetry.value = SrTelemetry()
+        }
+        _state.value = resized.copy(superResolutionMode = mode)
     }
 
     /** One-tap toggle for Smart 4K Super Resolution (OFF <-> SMART). */
@@ -1078,16 +1145,85 @@ class PlayerController(
         setLocked(!_state.value.locked)
     }
 
-    fun setCinemaMode(enabled: Boolean) {
-        if (_state.value.cinemaMode == enabled) return
+    private var resumeAfterTransfer = false
+
+    private fun moveCinemaHost(next: PlayerUiState) {
+        val current = _state.value
+        if (current.plan != null && current.shouldUseStage != next.shouldUseStage &&
+            (current.playing || current.autoPlayPending)
+        ) {
+            pause()
+            resumeAfterTransfer = true
+        }
         _state.value = _state.value.copy(
-            cinemaMode = enabled,
-            panel = PlayerPanel.CONTROLS,
+            cinemaMode = next.cinemaMode,
+            immersiveEnvironment = next.immersiveEnvironment,
+            immersiveSeatId = next.immersiveSeatId,
+            panel = if (current.shouldUseStage != next.shouldUseStage) PlayerPanel.CONTROLS else next.panel,
         )
+    }
+
+    internal fun finishCinemaTransfer() {
+        if (!resumeAfterTransfer) return
+        resumeAfterTransfer = false
+        resume()
+    }
+
+    fun setCinemaMode(enabled: Boolean) {
+        val current = _state.value
+        if (current.cinemaMode == enabled) return
+        configStore.setCinemaMode(enabled)
+        moveCinemaHost(current.copy(cinemaMode = enabled, panel = PlayerPanel.CONTROLS))
     }
 
     fun toggleCinemaMode() {
         setCinemaMode(!_state.value.cinemaMode)
+    }
+
+    /** Selects an immersive environment, persists it as last-used, and enters or swaps live in-place. */
+    fun selectImmersiveEnvironment(
+        environment: ImmersiveEnvironment,
+        enterIfInactive: Boolean = true,
+    ) {
+        configStore.setImmersiveEnvironmentId(environment.id)
+        val seat = environment.seatById(configStore.getImmersiveSeatId(environment.id))
+        val current = _state.value
+        val nextCinema = enterIfInactive || current.cinemaMode
+        if (nextCinema != current.cinemaMode) configStore.setCinemaMode(nextCinema)
+        if (current.immersiveEnvironment == environment &&
+            current.immersiveSeatId == seat.id &&
+            current.cinemaMode == nextCinema
+        ) {
+            return
+        }
+        moveCinemaHost(current.copy(
+            cinemaMode = nextCinema,
+            immersiveEnvironment = environment,
+            immersiveSeatId = seat.id,
+        ))
+    }
+
+    /** Switches viewing position within the currently selected immersive environment. */
+    fun selectImmersiveSeat(seat: ImmersiveSeat) {
+        val env = _state.value.immersiveEnvironment
+        val resolved = env.seatById(seat.id)
+        configStore.setImmersiveSeatId(env.id, resolved.id)
+        if (_state.value.immersiveSeatId == resolved.id) return
+        _state.value = _state.value.copy(immersiveSeatId = resolved.id)
+    }
+
+    fun setScreenLightIntensity(intensity: Float) {
+        val value = intensity.coerceIn(0f, 1.5f)
+        configStore.setScreenLightIntensity(value)
+        if (_state.value.screenLightIntensity == value) return
+        _state.value = _state.value.copy(screenLightIntensity = value)
+    }
+
+    fun setImmersiveEnvBrightness(brightness: Float) {
+        val value = brightness.coerceIn(0.15f, 1.35f)
+        configStore.setImmersiveEnvBrightness(value)
+        if (_state.value.immersiveEnvBrightness == value) return
+        _state.value = _state.value.copy(immersiveEnvBrightness = value)
     }
 
     fun setScreenScale(value: Float) {
@@ -1465,6 +1601,7 @@ class PlayerController(
     }
 
     fun stop() {
+        resumeAfterTransfer = false
         reportProgress(force = true)
         generation++
         prepareJob?.cancel()
@@ -1503,6 +1640,7 @@ class PlayerController(
         newPlayer.prepareAsync()
     }
 
+    @OptIn(UnstableApi::class)
     private fun playbackDataSource(plan: PlaybackPlan, isHls: Boolean): DataSource.Factory? = when {
         plan.isDemo -> DataSource.Factory { AssetDataSource(appContext) }
         isHls -> null
@@ -1557,6 +1695,7 @@ class PlayerController(
         directSurfaceMode: Boolean = false,
         directDataSourceFactory: androidx.media3.datasource.DataSource.Factory? = null,
         nativeStereoLayout: StereoMode = plan.format.stereo,
+        superResolutionMode: SuperResolutionMode = _state.value.superResolutionMode,
         audioGuid: String = plan.selectedAudioGuid,
     ) {
         val isHls = plan.target.isHlsStream
@@ -1575,6 +1714,7 @@ class PlayerController(
                         if (durationMs > 0L) {
                             _progress.value = _progress.value.copy(durationMs = durationMs)
                         }
+                        updateDecodedVideoSize(videoWidth, videoHeight)
                         val autoPlay = desiredAutoPlay && engine.shouldPlayWhenReady
                         if (autoPlay) {
                             runCatching { engine.play() }
@@ -1583,8 +1723,6 @@ class PlayerController(
                             phase = if (autoPlay) PlayerPhase.PLAYING else PlayerPhase.PAUSED,
                             playing = autoPlay,
                             autoPlayPending = false,
-                            videoWidth = if (videoWidth > 0) videoWidth else _state.value.videoWidth,
-                            videoHeight = if (videoHeight > 0) videoHeight else _state.value.videoHeight,
                         )
                         if (plan.isTranscoding && !plan.playLink.isNullOrBlank()) {
                             reportProgress(force = false, keepAlive = true)
@@ -1644,10 +1782,7 @@ class PlayerController(
                 override fun onVideoSizeChanged(width: Int, height: Int) {
                     scope.launch {
                         if (currentGeneration != generation) return@launch
-                        if (width <= 0 || height <= 0) return@launch
-                        if (_state.value.videoWidth != width || _state.value.videoHeight != height) {
-                            _state.value = _state.value.copy(videoWidth = width, videoHeight = height)
-                        }
+                        updateDecodedVideoSize(width, height)
                     }
                 }
 
@@ -1794,7 +1929,7 @@ class PlayerController(
             brightness = _state.value.brightness,
             speed = _state.value.speed,
             stereoLevel = stereoLevel,
-            superResolutionMode = _state.value.superResolutionMode,
+            superResolutionMode = superResolutionMode,
             preferDolbyVisionDecoder = _state.value.dolbyVision,
             sourceColorTransferHint = track?.colorTransfer.orEmpty(),
             sourceBitDepthHint = track?.bitDepth ?: 8,
@@ -1813,6 +1948,9 @@ class PlayerController(
             subtitleSettings = _state.value.subtitleSettings,
             directSurfaceMode = directSurfaceMode,
             directDataSourceFactory = directDataSourceFactory,
+            initialVideoWidth = track?.width ?: 0,
+            initialVideoHeight = track?.height ?: 0,
+            waitForEntrance = !hasStageSurface(),
         )
         debugFrameCapturePath?.takeIf { it.isNotBlank() }?.let { path ->
             Log.i(TAG, "debug frame capture armed until window bind -> $path")
@@ -1935,13 +2073,12 @@ class PlayerController(
                     if (duration > 0L) {
                         _progress.value = _progress.value.copy(durationMs = duration)
                     }
+                    updateDecodedVideoSize(vw, vh)
                     val autoPlay = desiredAutoPlay
                     _state.value = _state.value.copy(
                         phase = if (autoPlay) PlayerPhase.PREPARED else PlayerPhase.PAUSED,
                         playing = false,
                         autoPlayPending = autoPlay,
-                        videoWidth = if (vw > 0) vw else _state.value.videoWidth,
-                        videoHeight = if (vh > 0) vh else _state.value.videoHeight,
                     )
                     if (_state.value.plan?.let { it.isTranscoding && !it.playLink.isNullOrBlank() } == true) {
                         reportProgress(force = false, keepAlive = true)
@@ -2010,9 +2147,7 @@ class PlayerController(
                     if (currentGeneration != generation) return@launch
                     if (width <= 0 || height <= 0) return@launch
                     Log.i(TAG, "onVideoSizeChanged ${width}x$height")
-                    if (_state.value.videoWidth != width || _state.value.videoHeight != height) {
-                        _state.value = _state.value.copy(videoWidth = width, videoHeight = height)
-                    }
+                    updateDecodedVideoSize(width, height)
                 }
             }
 

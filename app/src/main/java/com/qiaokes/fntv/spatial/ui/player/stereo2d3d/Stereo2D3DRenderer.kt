@@ -22,6 +22,7 @@ import com.qiaokes.fntv.spatial.domain.model.Stereo3DLevel
 import com.qiaokes.fntv.spatial.domain.model.StereoMode
 import com.qiaokes.fntv.spatial.domain.model.SubtitleSettings
 import com.qiaokes.fntv.spatial.domain.model.SuperResolutionMode
+import com.qiaokes.fntv.spatial.ui.player.CinemaResolution
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -32,6 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlinx.coroutines.CompletableDeferred
 
 internal enum class ToneMapMode(val uniformValue: Int) {
     NONE(0),
@@ -105,7 +107,8 @@ internal class Stereo2D3DRenderer(
     @Volatile var sourceVideoHeight: Int = 1080
     @Volatile private var isAnimeMetadataHint: Boolean = false
     @Volatile private var activeSrProfile: SmartSrProfile = SmartSrProfile.CINEMA
-    private var lastLoggedDataSpace: Int = 0
+    @Volatile private var inputBitDepth = 0
+    private var currentDataSpace = 0
 
     private val glThread = HandlerThread("fntv-cinema-gl").apply { start() }
     private val glHandler = Handler(glThread.looper)
@@ -207,8 +210,12 @@ internal class Stereo2D3DRenderer(
         if (released.get() || !hasVideoFrame) return@Runnable
         val nowMs = SystemClock.elapsedRealtime()
         if (isAnyWipeActive(nowMs)) {
-            // Skip redundant redraw when a fresh video frame just swapped (<24ms ago).
-            if ((nowMs - lastRenderSwapMs) >= WIPE_DEDUP_MS) {
+            // Native 8K movies already advance the reveal on every decoded frame.
+            // During playback, avoid submitting a second 33 MP draw between frames.
+            // A paused image still gets its own timer-driven transition.
+            val moving8k = outputWidth.toLong() * outputHeight > 4096L * 2160L &&
+                nowMs - lastVideoFrameMs < 70L
+            if (!moving8k && (nowMs - lastRenderSwapMs) >= WIPE_DEDUP_MS) {
                 renderCurrentFrame(runDepth = false)
             }
             scheduleWipeTickIfNeeded()
@@ -313,6 +320,10 @@ internal class Stereo2D3DRenderer(
 
     // Compact modular shader programs + cached uniform locations (zero per-frame glGetUniformLocation).
     private var passthroughProgram = 0
+    private var nativeColorLut = NativeCinemaColorLut()
+    private var canSampleYuv: Boolean? = null
+    private var nativeLutProgram = 0
+    private var nativeLutUnavailable = false
     private var copy2DProgram = 0
     private var copyLocTex = -1
     private var copyLocFlipY = -1
@@ -448,6 +459,8 @@ internal class Stereo2D3DRenderer(
 
     private val stMatrix = FloatArray(16)
     private var hasVideoFrame = false
+    private val firstOutput = CompletableDeferred<Unit>()
+    suspend fun awaitFirstOutput() = firstOutput.await()
     private var loggedFirstSwap = false
     private var hasDepthTexture = false
     private var depthFadeStartMs = 0L
@@ -635,8 +648,9 @@ internal class Stereo2D3DRenderer(
         }
     }
 
-    fun updateToneMapMode(mode: ToneMapMode) {
-        if (toneMapMode == mode) return
+    fun updateToneMapMode(mode: ToneMapMode, bitDepth: Int) {
+        if (toneMapMode == mode && inputBitDepth == bitDepth) return
+        inputBitDepth = bitDepth
         toneMapMode = mode
         requestRedraw()
     }
@@ -1344,8 +1358,9 @@ internal class Stereo2D3DRenderer(
             st.updateTexImage()
             st.getTransformMatrix(stMatrix)
             val frameDataSpace = runCatching { st.dataSpace }.getOrDefault(0)
-            if (frameDataSpace != lastLoggedDataSpace && frameDataSpace != 0) {
-                lastLoggedDataSpace = frameDataSpace
+            val changed = currentDataSpace != frameDataSpace
+            currentDataSpace = frameDataSpace
+            if (changed && frameDataSpace != 0) {
                 Log.i(
                     TAG,
                     "video frame dataSpace=0x${Integer.toHexString(frameDataSpace)} " +
@@ -1515,31 +1530,38 @@ internal class Stereo2D3DRenderer(
 
         val nowMs = SystemClock.elapsedRealtime()
         val level = stereoLevel
-        val sr = superResolutionMode
+        // A Media3 format change can reach the GL thread before Compose has
+        // rebound the surface. Never sharpen an oversize frame in that interval.
+        val sr = if (CinemaResolution.exceeds2K(sourceVideoWidth, sourceVideoHeight)) {
+            SuperResolutionMode.OFF
+        } else {
+            superResolutionMode
+        }
         val tm = toneMapMode
         val brightness = videoBrightness
 
-            if (outputEglSurface != EGL14.EGL_NO_SURFACE && quadVao == 0) {
-                initQuadVao()
+        if (outputEglSurface != EGL14.EGL_NO_SURFACE && quadVao == 0) {
+            initQuadVao()
+        }
+        if (vrFastPath) {
+            renderVr8kClarity(tm, brightness)
+            if (frameCaptureRequested.compareAndSet(true, false)) {
+                saveFrameCapture(frameCapturePath)
             }
-            if (vrFastPath) {
-                renderVr8kClarity(tm, brightness)
-                if (frameCaptureRequested.compareAndSet(true, false)) {
-                    saveFrameCapture(frameCapturePath)
-                }
-                EGL14.eglSwapBuffers(eglDisplay, targetSurface)
-                lastRenderSwapMs = SystemClock.elapsedRealtime()
-                if (!loggedFirstSwap) {
-                    loggedFirstSwap = true
-                    Log.i(
-                        TAG,
-                        "First 8K VR Clarity frame swapped ${outputWidth}x${outputHeight} " +
-                            "src=${sourceVideoWidth}x${sourceVideoHeight} clarity=${"%.2f".format(vrClarityStrength)} " +
-                            "stereo=$nativeStereoLayout tm=$tm",
-                    )
-                }
-                return
+            val swapped = EGL14.eglSwapBuffers(eglDisplay, targetSurface)
+            lastRenderSwapMs = SystemClock.elapsedRealtime()
+            if (!loggedFirstSwap && swapped) {
+                loggedFirstSwap = true
+                firstOutput.complete(Unit)
+                Log.i(
+                    TAG,
+                    "First 8K VR Clarity frame swapped ${outputWidth}x${outputHeight} " +
+                        "src=${sourceVideoWidth}x${sourceVideoHeight} clarity=${"%.2f".format(vrClarityStrength)} " +
+                        "stereo=$nativeStereoLayout tm=$tm",
+                )
             }
+            return
+        }
 
         if (level.isEnabled) {
             ensureStereoResources(allocateSplatFbo = false)
@@ -1624,10 +1646,11 @@ internal class Stereo2D3DRenderer(
             saveFrameCapture(frameCapturePath)
         }
 
-        EGL14.eglSwapBuffers(eglDisplay, targetSurface)
+        val swapped = EGL14.eglSwapBuffers(eglDisplay, targetSurface)
         lastRenderSwapMs = SystemClock.elapsedRealtime()
-        if (!loggedFirstSwap) {
+        if (!loggedFirstSwap && swapped) {
             loggedFirstSwap = true
+            firstOutput.complete(Unit)
             Log.i(
                 TAG,
                 "First cinema V16 frame swapped ${outputWidth}x${outputHeight} src=${sourceVideoWidth}x${sourceVideoHeight} " +
@@ -1969,22 +1992,87 @@ internal class Stereo2D3DRenderer(
         }
     }
 
+    private fun hasYuvSampling(): Boolean {
+        canSampleYuv?.let { return it }
+        val supported = "GL_EXT_YUV_target" in GLES30.glGetString(GLES30.GL_EXTENSIONS).orEmpty().split(' ')
+        canSampleYuv = supported
+        return supported
+    }
+
+    private fun releaseCinemaLut() {
+        nativeColorLut.release()
+        if (nativeLutProgram != 0) {
+            colorProgramLocations.remove(nativeLutProgram)
+            GLES30.glDeleteProgram(nativeLutProgram)
+            nativeLutProgram = 0
+        }
+    }
+
+    private fun prepareCinemaLut(tm: ToneMapMode, brightness: Float, enhance: Boolean): Boolean {
+        // Normal 4K, AI stereo and VR keep their original colour pipelines.
+        if (nativeLutUnavailable || outputWidth.toLong() * outputHeight <= 4096L * 2160L) {
+            return false
+        }
+        val yuv = !enhance &&
+            NativeCinemaColorLut.supportsLimitedYuv(currentDataSpace, tm, inputBitDepth) &&
+            hasYuvSampling()
+        if (nativeColorLut.yuv != yuv) {
+            releaseCinemaLut()
+            nativeColorLut = NativeCinemaColorLut(yuv)
+        }
+        return try {
+            nativeColorLut.bind(
+                NativeCinemaColorLut.Look(
+                    toneMap = tm, vivid = colorVivid, darkDetail = hdrDarkDetail, hdr = hdrContent,
+                    hdrBrightness = hdrBrightness, contrast = videoContrast, saturation = videoSaturation,
+                    highNitsClip = highNitsClip, brightness = brightness,
+                ),
+            )
+            if (highBitDepth) nativeColorLut.bindDither(currentNoisePhase)
+            if (enhance) {
+                gpuSrPipeline.prepareNativeCinemaEnhance()
+            } else if (nativeLutProgram == 0) {
+                val fragment = if (yuv) NativeCinemaColorLut.YUV_FRAGMENT else NativeCinemaColorLut.FRAGMENT
+                nativeLutProgram = compileProgram(NativeCinemaColorLut.VERTEX, fragment)
+                GLES30.glUseProgram(nativeLutProgram)
+                GLES30.glUniform1i(GLES30.glGetUniformLocation(nativeLutProgram, "uColorLut"), 6)
+                GLES30.glUniform1i(GLES30.glGetUniformLocation(nativeLutProgram, "uDitherTile"), 5)
+                Log.i(TAG, "Native cinema colour LUT active on ${outputWidth}x$outputHeight (YUV=$yuv depth=$inputBitDepth)")
+            }
+            true
+        } catch (e: RuntimeException) {
+            releaseCinemaLut()
+            if (yuv) {
+                // Some drivers advertise the extension but fail to compile its sampler.
+                // Disable that path for this GL context and retry the frame as RGB.
+                canSampleYuv = false
+                Log.w(TAG, "Cannot sample HDR planes, retrying the RGB colour LUT", e)
+                return prepareCinemaLut(tm, brightness, enhance)
+            }
+            // A driver without a filterable FP16 volume can still draw the original shader.
+            Log.w(TAG, "Native cinema colour LUT unavailable, using direct transform", e)
+            nativeLutUnavailable = true
+            false
+        }
+    }
+
     private fun renderFlatOutput(sr: SuperResolutionMode, tm: ToneMapMode, brightness: Float, wipeProgress: Float) {
         if (!sr.isEnabled) {
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
             GLES30.glViewport(0, 0, outputWidth, outputHeight)
-            GLES30.glUseProgram(passthroughProgram)
+            val program = if (prepareCinemaLut(tm, brightness, enhance = false)) nativeLutProgram else passthroughProgram
+            GLES30.glUseProgram(program)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
-            GLES30.glUniform1i(GLES30.glGetUniformLocation(passthroughProgram, "uVideoTex"), 0)
+            GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uVideoTex"), 0)
             GLES30.glUniformMatrix4fv(
-                GLES30.glGetUniformLocation(passthroughProgram, "uStMatrix"),
+                GLES30.glGetUniformLocation(program, "uStMatrix"),
                 1, false, stMatrix, 0,
             )
-            GLES30.glUniform1i(GLES30.glGetUniformLocation(passthroughProgram, "uToneMapMode"), tm.uniformValue)
-            GLES30.glUniform1f(GLES30.glGetUniformLocation(passthroughProgram, "uBrightness"), brightness)
-            setColorUniforms(passthroughProgram, applyLook = true)
-            drawFullscreenQuad(passthroughProgram)
+            GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uToneMapMode"), tm.uniformValue)
+            GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uBrightness"), brightness)
+            setColorUniforms(program, applyLook = true)
+            drawFullscreenQuadPreemptable(program, outputWidth, outputHeight)
             return
         }
 
@@ -2007,6 +2095,7 @@ internal class Stereo2D3DRenderer(
             wipeProgress = wipeProgress,
             quadBuffer = quadBuffer,
             stereoLayout = stereoLayoutCode,
+            useCinemaLut = prepareCinemaLut(tm, brightness, enhance = true),
         )
     }
 
@@ -3007,6 +3096,27 @@ internal class Stereo2D3DRenderer(
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
     }
 
+    private fun drawFullscreenQuadPreemptable(program: Int, w: Int, h: Int) {
+        if (w * h < 2_500_000 || h < 8) {
+            drawFullscreenQuad(program)
+            return
+        }
+        // Smaller 8K submissions leave time for the 90 Hz Stage to render between
+        // video bands. Scissoring never changes the viewport or the sample grid.
+        val bands = if (program == nativeLutProgram) 8 else 4
+        GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
+        for (i in 0 until bands) {
+            val y0 = (h * i) / bands
+            val y1 = (h * (i + 1)) / bands
+            GLES30.glScissor(0, y0, w, y1 - y0)
+            drawFullscreenQuad(program)
+            if (i < bands - 1) {
+                GLES30.glFlush()
+            }
+        }
+        GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+    }
+
     private fun drawFullscreenQuad(program: Int) {
         if (quadVao != 0) {
             GLES30.glBindVertexArray(quadVao)
@@ -3035,7 +3145,12 @@ internal class Stereo2D3DRenderer(
 
     private fun compileProgram(vertexSrc: String, fragmentSrc: String): Int {
         val vs = compileShader(GLES30.GL_VERTEX_SHADER, vertexSrc)
-        val fs = compileShader(GLES30.GL_FRAGMENT_SHADER, fragmentSrc)
+        val fs = try {
+            compileShader(GLES30.GL_FRAGMENT_SHADER, fragmentSrc)
+        } catch (error: RuntimeException) {
+            GLES30.glDeleteShader(vs)
+            throw error
+        }
         val prog = GLES30.glCreateProgram()
         GLES30.glAttachShader(prog, vs)
         GLES30.glAttachShader(prog, fs)
@@ -3044,7 +3159,11 @@ internal class Stereo2D3DRenderer(
         GLES30.glGetProgramiv(prog, GLES30.GL_LINK_STATUS, status, 0)
         GLES30.glDeleteShader(vs)
         GLES30.glDeleteShader(fs)
-        check(status[0] != 0) { "Shader link failed: ${GLES30.glGetProgramInfoLog(prog)}" }
+        check(status[0] != 0) {
+            val reason = GLES30.glGetProgramInfoLog(prog)
+            GLES30.glDeleteProgram(prog)
+            "Shader link failed: $reason"
+        }
         if (fragmentSrc.contains("uColorVivid")) {
             val locs = ColorProgramLocs(
                 vivid = GLES30.glGetUniformLocation(prog, "uColorVivid"),
@@ -3138,6 +3257,11 @@ internal class Stereo2D3DRenderer(
             noiseOffsetX = currentNoiseOx,
             noiseOffsetY = currentNoiseOy,
             noisePhase = currentNoisePhase,
+            hdrContent = hdrContent,
+            hdrBrightness = hdrBrightness,
+            videoSaturation = videoSaturation,
+            videoContrast = videoContrast,
+            highNitsClip = highNitsClip,
         )
     }
 
@@ -3147,7 +3271,11 @@ internal class Stereo2D3DRenderer(
         GLES30.glCompileShader(shader)
         val status = IntArray(1)
         GLES30.glGetShaderiv(shader, GLES30.GL_COMPILE_STATUS, status, 0)
-        check(status[0] != 0) { "Shader compile failed: ${GLES30.glGetShaderInfoLog(shader)}" }
+        check(status[0] != 0) {
+            val reason = GLES30.glGetShaderInfoLog(shader)
+            GLES30.glDeleteShader(shader)
+            "Shader compile failed: $reason"
+        }
         return shader
     }
 
@@ -3163,6 +3291,10 @@ internal class Stereo2D3DRenderer(
                 EGL14.eglMakeCurrent(eglDisplay, pbufferSurface, pbufferSurface, eglContext)
             }
             gpuSrPipeline.release()
+            releaseCinemaLut()
+            canSampleYuv = null
+            currentDataSpace = 0
+            nativeLutUnavailable = false
             cinemaStereo?.release()
             cinemaStereo = null
             releaseSplatFbo()
@@ -3297,7 +3429,7 @@ internal class Stereo2D3DRenderer(
         internal const val EGL_CONTEXT_PRIORITY_LOW_IMG = 0x3103
         private const val AMBIENT_W = 32
         private const val AMBIENT_H = 18
-        private const val AMBIENT_SAMPLE_INTERVAL = 8
+        private const val AMBIENT_SAMPLE_INTERVAL = 4
         private const val WIPE_DURATION_MS = 780L
         private const val WIPE_TICK_MS = 33L
         private const val WIPE_DEDUP_MS = 24L
@@ -3430,7 +3562,7 @@ void main() {
          * dithered with an animated 64x64 blue-noise triangular PDF (fades to zero at
          * exact black). This hides banding from the 8-bit headset compositor.
          */
-        internal const val GLSL_HDR_FINALIZE = """
+        internal const val GLSL_DISPLAY_TRANSFORM = """
 uniform int uHdrContent;
 uniform float uHdrBrightness;
 uniform float uVideoSaturation;
@@ -3509,8 +3641,11 @@ vec3 hbCinemaToneMap(vec3 lin2020) {
 
 vec3 hbVividize(vec3 lin709) {
     if (uColorVivid <= 0.001) return lin709;
-    vec3 encoded = srgbEncode3(max(lin709, 0.0));
-    vec3 stretched = HB_P3_TO_BT709 * max(lin709, 0.0);
+    vec3 clamped = max(lin709, 0.0);
+    // Approximate perceptual encoding via 1-cycle sqrt (gamma ~2.0) solely for the
+    // skin-tone hue/saturation gate, saving 3x pow() per pixel on 4K HDR frames.
+    vec3 encoded = sqrt(clamped);
+    vec3 stretched = HB_P3_TO_BT709 * clamped;
     float hi = max(max(encoded.r, encoded.g), encoded.b);
     float lo = min(min(encoded.r, encoded.g), encoded.b);
     float sat = hi > 1e-4 ? (hi - lo) / hi : 0.0;
@@ -3634,6 +3769,9 @@ vec3 applyVideoBrightness(vec3 rgb, float brightness) {
     return clamp(mix(lifted, gained, 0.35), 0.0, 1.0);
 }
 
+"""
+
+        internal const val GLSL_HDR_FINALIZE = GLSL_DISPLAY_TRANSFORM + """
 float hbBlueNoise(ivec2 shift) {
     return texelFetch(uBlueNoise, (ivec2(gl_FragCoord.xy) + uNoiseOffset + shift) & 63, 0).r;
 }

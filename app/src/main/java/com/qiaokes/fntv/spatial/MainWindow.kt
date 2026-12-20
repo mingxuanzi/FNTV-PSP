@@ -118,7 +118,7 @@ internal fun MainWindow(windowBounds: (Dp, Dp) -> Modifier) {
 
     // Snap the window once to the video aspect when entering flat
     // playback (or when video resolution updates), and restore the
-    // fixed 9:5 browse size when exiting back to the library.
+    // previous 9:5 browse size when exiting back to the library.
     LaunchedEffect(mode.flatPlayback, mode.targetSize) {
         val target = mode.targetSize
         if (mode.flatPlayback && target != null) {

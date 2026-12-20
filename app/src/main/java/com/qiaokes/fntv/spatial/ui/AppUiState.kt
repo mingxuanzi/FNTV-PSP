@@ -16,6 +16,7 @@ internal sealed interface AppScreen {
 
 internal data class AppUiState(
     val hasPlan: Boolean = false,
-    val shouldUseStage: Boolean = false,
+    val shouldUseStage: Boolean = true,
     val phase: PlayerPhase = PlayerPhase.IDLE,
+    val error: String? = null,
 )

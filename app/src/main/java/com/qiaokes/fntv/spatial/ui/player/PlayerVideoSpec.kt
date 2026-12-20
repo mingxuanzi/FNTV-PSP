@@ -57,8 +57,7 @@ internal fun VideoFormat.toDimensionMode(): VideoDimensionMode = when (stereo) {
  * Computes optimal SurfaceRenderTexture dimensions for PICO's dual-4K Micro-OLED panels:
  * - Pure 2D / Native 3D + SR OFF: exact 1:1 native resolution up to 8K (8192x4320) — preserves
  *   DCI 4K (4096x2160), Full-SBS 4K (7680x2160), Full-OU 4K (3840x4320), and 8K 2D losslessly!
- * - Pure 2D / Native 3D + SR ON : upscales <4K sources to true 4K (3840x2160 bounding box), while
- *   keeping >=4K sources at their native 1:1 resolution up to 8192x4320.
+ * - Pure 2D / Native 3D + SR ON: only <=2K sources can be upscaled to the 3840x2160 box.
  * - AI 2D->3D active            : full crisp SBS up to 3840x1440 (1920px wide per eye, exact aspect).
  */
 internal fun computeCinemaSurfaceSize(
@@ -67,6 +66,8 @@ internal fun computeCinemaSurfaceSize(
     ai2dTo3dActive: Boolean,
     srMode: SuperResolutionMode,
 ): Pair<Int, Int> {
+    val upscale = srMode.isEnabled && sourceWidth > 0 && sourceHeight > 0 &&
+        !CinemaResolution.exceeds2K(sourceWidth, sourceHeight)
     val rawW = sourceWidth.takeIf { it > 0 } ?: 1920
     val rawH = sourceHeight.takeIf { it > 0 } ?: 1080
     val aspect = (rawW.toFloat() / rawH.toFloat()).coerceIn(0.4f, 4.0f)
@@ -77,9 +78,9 @@ internal fun computeCinemaSurfaceSize(
         // Target full 1920px wide per eye (3840 total SBS width) for crisp 3D on 4K Micro-OLED.
         val maxEyeW = 1920
         val maxEyeH = 1440
-        val desiredEyeW = if (srMode.isEnabled) maxEyeW else rawW.coerceIn(640, maxEyeW)
+        val desiredEyeW = if (upscale) maxEyeW else rawW.coerceIn(640, maxEyeW)
         val scale = min(desiredEyeW.toFloat() / rawW.toFloat(), maxEyeH.toFloat() / rawH.toFloat())
-            .let { if (srMode.isEnabled) min(maxEyeW.toFloat() / rawW.toFloat(), maxEyeH.toFloat() / rawH.toFloat()) else it }
+            .let { if (upscale) min(maxEyeW.toFloat() / rawW.toFloat(), maxEyeH.toFloat() / rawH.toFloat()) else it }
         val eyeW = even((rawW * scale).roundToInt().coerceIn(640, maxEyeW))
         val eyeH = even((eyeW / aspect).roundToInt().coerceIn(360, maxEyeH))
         return (eyeW * 2) to eyeH
@@ -87,7 +88,7 @@ internal fun computeCinemaSurfaceSize(
 
     val maxNativeW = 8192
     val maxNativeH = 4320
-    if (srMode.isEnabled && rawW < 3840 && rawH < 2160) {
+    if (upscale) {
         // Upscale 720p/1080p/1440p sources to full 4K bounding box while preserving aspect ratio.
         val srMaxW = 3840
         val srMaxH = 2160
@@ -134,9 +135,16 @@ internal fun buildVideoMesh(state: PlayerUiState, flatPanel: Boolean = false): M
     val projection = if (flatPanel) ProjectionMode.FLAT else format.projection
     return when (projection) {
         ProjectionMode.FLAT -> {
-            val panelWidth = if (flatPanel) 1.6f else 2.8f * state.screenScale
-            val panelHeight = (panelWidth / aspect).coerceIn(0.65f, 3.6f)
-            MeshResource.createVideoPanel(panelWidth, panelHeight, 0.055f)
+            if (!flatPanel && state.cinemaMode) {
+                CurvedScreenMeshFactory.createForEnvironment(
+                    spec = state.immersiveEnvironment.screen,
+                    aspect = aspect,
+                )
+            } else {
+                val panelWidth = if (flatPanel) 1.6f else 2.8f * state.screenScale
+                val panelHeight = (panelWidth / aspect).coerceIn(0.65f, 3.6f)
+                MeshResource.createVideoPanel(panelWidth, panelHeight, 0.055f)
+            }
         }
         ProjectionMode.VR180 -> when (state.vrProjection) {
             VrProjectionType.ERP -> SphereMeshFactory.createVr180Screen(

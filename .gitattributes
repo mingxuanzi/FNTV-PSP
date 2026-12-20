@@ -12,3 +12,6 @@ app/src/main/model-parts/** binary
 *.jpg binary
 *.jpeg binary
 *.mp4 binary
+*.glb binary
+*.hdr binary
+*.ktx binary

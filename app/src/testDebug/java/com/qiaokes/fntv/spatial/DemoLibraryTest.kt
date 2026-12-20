@@ -28,7 +28,8 @@ class DemoLibraryTest {
             assertEquals(index, plan.currentIndex)
             assertEquals(film.id, plan.episodes[plan.currentIndex].guid)
             val playback = PlayerUiState(plan = plan, format = VideoFormat.AUTO)
-            assertEquals(index >= 2, playback.shouldUseStage)
+            assertTrue(playback.shouldUseStage)
+            assertEquals(index < 2, playback.isImmersiveCinemaActive)
             if (index < 2) assertEquals(16f / 9f, playback.eyeAspect(), 0.001f)
             for (suffix in listOf(".mp4", ".jpg", "_backdrop.jpg")) {
                 assertTrue(File("src/debug/assets/${film.asset}$suffix").length() > 0)

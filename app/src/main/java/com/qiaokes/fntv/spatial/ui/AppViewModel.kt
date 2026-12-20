@@ -8,6 +8,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.qiaokes.fntv.spatial.data.repository.AuthRepositoryImpl
 import com.qiaokes.fntv.spatial.data.repository.MediaRepository
 import com.qiaokes.fntv.spatial.domain.model.AccountConfig
+import com.qiaokes.fntv.spatial.domain.model.ImmersiveEnvironment
 import com.qiaokes.fntv.spatial.domain.model.Stereo3DLevel
 import com.qiaokes.fntv.spatial.domain.model.SuperResolutionMode
 import com.qiaokes.fntv.spatial.platform.AppGraph
@@ -29,6 +30,7 @@ internal class AppViewModel(
             hasPlan = state.plan != null,
             shouldUseStage = state.shouldUseStage,
             phase = state.phase,
+            error = state.error,
         )
     }.distinctUntilChanged()
 
@@ -152,6 +154,23 @@ internal class AppViewModel(
             if (debugIntent?.hasExtra("debug_spatial_audio") == true) {
                 player.setSpatialAudio(debugIntent.getBooleanExtra("debug_spatial_audio", false))
             }
+            val debugEnv = debugIntent?.getStringExtra("debug_immersive_env").orEmpty()
+            if (debugEnv.isNotBlank()) {
+                val env = ImmersiveEnvironment.fromStored(debugEnv)
+                player.selectImmersiveEnvironment(env, enterIfInactive = true)
+                val debugSeat = debugIntent?.getStringExtra("debug_immersive_seat").orEmpty()
+                if (debugSeat.isNotBlank()) {
+                    player.selectImmersiveSeat(env.seatById(debugSeat))
+                }
+            } else if (debugIntent?.getBooleanExtra("debug_cinema_mode", false) == true) {
+                player.setCinemaMode(true)
+            }
+            debugIntent?.getFloatExtra("debug_env_brightness", -1f)
+                ?.takeIf { it >= 0f }
+                ?.let { player.setImmersiveEnvBrightness(it) }
+            debugIntent?.getFloatExtra("debug_screen_light", -1f)
+                ?.takeIf { it >= 0f }
+                ?.let { player.setScreenLightIntensity(it) }
             player.debugFrameCapturePath =
                 debugIntent?.getStringExtra("debug_frame_path")
             onOpen(guid, debugStartSec, debugIntent?.getStringExtra("debug_subtitle"))

@@ -173,10 +173,38 @@ class ConfigStore(context: Context) {
         prefs.edit().putFloat(KEY_BRIGHTNESS, value.coerceIn(0.25f, 1.60f)).apply()
     }
 
-    fun getAmbientLightEnabled(): Boolean = prefs.getBoolean(KEY_AMBIENT_LIGHT, true)
+    fun getCinemaMode(): Boolean = prefs.getBoolean("player_cinema_enabled", true)
 
-    fun setAmbientLightEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_AMBIENT_LIGHT, enabled).apply()
+    fun setCinemaMode(enabled: Boolean) {
+        prefs.edit().putBoolean("player_cinema_enabled", enabled).apply()
+    }
+
+    fun getImmersiveEnvironmentId(): String =
+        prefs.getString(KEY_IMMERSIVE_ENVIRONMENT, "") ?: ""
+
+    fun setImmersiveEnvironmentId(value: String) {
+        prefs.edit().putString(KEY_IMMERSIVE_ENVIRONMENT, value).apply()
+    }
+
+    fun getImmersiveSeatId(environmentId: String): String =
+        prefs.getString("${KEY_IMMERSIVE_SEAT_PREFIX}$environmentId", "") ?: ""
+
+    fun setImmersiveSeatId(environmentId: String, seatId: String) {
+        prefs.edit().putString("${KEY_IMMERSIVE_SEAT_PREFIX}$environmentId", seatId).apply()
+    }
+
+    fun getScreenLightIntensity(): Float =
+        prefs.getFloat(KEY_SCREEN_LIGHT_INTENSITY, 1.0f).coerceIn(0f, 1.5f)
+
+    fun setScreenLightIntensity(value: Float) {
+        prefs.edit().putFloat(KEY_SCREEN_LIGHT_INTENSITY, value.coerceIn(0f, 1.5f)).apply()
+    }
+
+    fun getImmersiveEnvBrightness(): Float =
+        prefs.getFloat(KEY_IMMERSIVE_ENV_BRIGHTNESS, 1.0f).coerceIn(0.15f, 1.35f)
+
+    fun setImmersiveEnvBrightness(value: Float) {
+        prefs.edit().putFloat(KEY_IMMERSIVE_ENV_BRIGHTNESS, value.coerceIn(0.15f, 1.35f)).apply()
     }
 
     fun getHdrBrightness(): Float =
@@ -430,7 +458,10 @@ class ConfigStore(context: Context) {
         private const val KEY_HISTORY = "login_history_v1"
         private const val KEY_VOLUME = "player_volume"
         private const val KEY_BRIGHTNESS = "player_brightness"
-        private const val KEY_AMBIENT_LIGHT = "player_ambient_light"
+        private const val KEY_IMMERSIVE_ENVIRONMENT = "player_immersive_environment"
+        private const val KEY_IMMERSIVE_SEAT_PREFIX = "player_immersive_seat_"
+        private const val KEY_SCREEN_LIGHT_INTENSITY = "player_screen_light_intensity"
+        private const val KEY_IMMERSIVE_ENV_BRIGHTNESS = "player_immersive_env_brightness"
         private const val KEY_HDR_BRIGHTNESS = "player_hdr_brightness"
         private const val KEY_VIDEO_SATURATION = "player_video_saturation"
         private const val KEY_VIDEO_CONTRAST = "player_video_contrast"

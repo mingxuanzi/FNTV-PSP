@@ -11,9 +11,14 @@ import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.qiaokes.fntv.spatial.domain.model.DepthModel
+import com.qiaokes.fntv.spatial.domain.model.SmartSrProfile
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.DepthAnythingEstimator
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.GpuDepthFrameParams
+import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.GpuNeuralSrPipeline
+import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.BlueNoiseMask
+import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.NativeCinemaColorLut
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.Stereo2D3DRenderer
+import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.ToneMapMode
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
@@ -123,7 +128,321 @@ class Stereo2D3DTemporalHarnessTest {
 
     private enum class Scenario { PAN, STATIC }
 
-    private class EglEnv {
+    @Test
+    fun coldStartStereoSuperResolutionRetainsPairedFrame() {
+        // A 4K movie feeds two 1920x1080 eyes. The intermediate texture is already
+        // tone-mapped. Draw it first, without warming up the program in 2D mode.
+        val egl = EglEnv()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val sr = GpuNeuralSrPipeline(context) {}
+        val handles = IntArray(2)
+        val targets = IntArray(2)
+        try {
+            handles[0] = tex(GLES30.GL_RGBA8, 1920, 1080, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE)
+            targets[0] = fbo(handles[0])
+            GLES30.glClearColor(.75f, .5f, .25f, 1f)
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+            GLES30.glGenTextures(1, handles, 1)
+            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, handles[1])
+            val result = sr.renderForStereoTexture(
+                oesTexId = handles[1],
+                pairedRgbTex = handles[0],
+                stMatrix = FloatArray(16).also { android.opengl.Matrix.setIdentityM(it, 0) },
+                videoFrameSeq = 1L,
+                sourceW = 1920,
+                sourceH = 1080,
+                profile = SmartSrProfile.CINEMA,
+                toneMapMode = ToneMapMode.PQ_BT2020,
+                quadBuffer = java.nio.FloatBuffer.allocate(0),
+            )
+            assertTrue("Missing SR output", result != 0 && result != handles[0])
+            assertTrue("Rejected stereo SR draw", GLES30.glGetError() == GLES30.GL_NO_ERROR)
+            targets[1] = fbo(result)
+            val pixel = ByteBuffer.allocateDirect(4)
+            GLES30.glReadPixels(960, 540, 1, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixel)
+            assertTrue("Stereo SR readback", GLES30.glGetError() == GLES30.GL_NO_ERROR)
+            for ((index, value) in intArrayOf(191, 128, 64, 255).withIndex()) {
+                val actual = pixel.get(index).toInt() and 255
+                assertTrue("Channel $index expected $value, saw $actual", abs(actual - value) <= 2)
+            }
+        } finally {
+            GLES30.glDeleteFramebuffers(targets.size, targets, 0)
+            GLES30.glDeleteTextures(handles.size, handles, 0)
+            sr.release()
+            egl.release()
+        }
+    }
+
+    private val fullScreenVertex = """#version 300 es
+void main() {
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+"""
+
+    @Test
+    fun cinemaNoiseTileMatchesDirectDitherOnDevice() {
+        val egl = EglEnv()
+        val lut = NativeCinemaColorLut()
+        val size = BlueNoiseMask.SIZE
+        val result = ByteBuffer.allocateDirect(size * size * 4)
+        val target = tex(GLES30.GL_RGBA8, size, size, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE)
+        val output = fbo(target)
+        val mask = tex(GLES30.GL_R8, size, size, GLES30.GL_RED, GLES30.GL_UNSIGNED_BYTE, GLES30.GL_NEAREST)
+        val bytes = ByteBuffer.allocateDirect(size * size).apply { put(BlueNoiseMask.bytes); position(0) }
+        GLES30.glTexSubImage2D(
+            GLES30.GL_TEXTURE_2D, 0, 0, 0, size, size, GLES30.GL_RED, GLES30.GL_UNSIGNED_BYTE, bytes,
+        )
+        val probe = program(
+            fullScreenVertex,
+            """#version 300 es
+precision highp float;
+out vec4 fragColor;
+uniform highp sampler2D uDitherTile;
+""" + Stereo2D3DRenderer.GLSL_HDR_FINALIZE + """
+void main() {
+    vec3 d = texelFetch(uDitherTile, (ivec2(gl_FragCoord.xy) + uNoiseOffset) & 63, 0).rgb;
+    // Amplify the error. Quantizing signed TPDF to FP16 should keep it below 1/2048.
+    fragColor = vec4(abs(hbTpdfNoise() - d) * 256.0, d.r * 0.5 + 0.5);
+}
+""",
+        )
+        try {
+            GLES30.glViewport(0, 0, size, size)
+            GLES30.glDisable(GLES30.GL_DITHER)
+            GLES30.glUseProgram(probe)
+            bind(7, mask, probe, "uBlueNoise")
+            GLES30.glUniform1i(GLES30.glGetUniformLocation(probe, "uDitherTile"), 5)
+            GLES30.glUniform2i(GLES30.glGetUniformLocation(probe, "uNoiseOffset"), 9, 53)
+            for (phase in floatArrayOf(0f, .618034f, .236068f, .854102f)) {
+                lut.bindDither(phase)
+                GLES30.glUseProgram(probe)
+                GLES30.glUniform1f(GLES30.glGetUniformLocation(probe, "uNoisePhase"), phase)
+                GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+                GLES30.glReadPixels(0, 0, size, size, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, result)
+                assertTrue("Dither readback failed", GLES30.glGetError() == GLES30.GL_NO_ERROR)
+                var peak = 0
+                var low = 255
+                var high = 0
+                for (index in 0 until size * size) {
+                    for (channel in 0..2) peak = maxOf(peak, result.get(index * 4 + channel).toInt() and 255)
+                    val level = result.get(index * 4 + 3).toInt() and 255
+                    low = minOf(low, level)
+                    high = maxOf(high, level)
+                }
+                assertTrue("Noise tile missing or constant", low < 24 && high > 232)
+                assertTrue("Dither phase $phase exceeded tolerance ($peak)", peak <= 33)
+            }
+        } finally {
+            GLES30.glDeleteFramebuffers(1, intArrayOf(output), 0)
+            GLES30.glDeleteTextures(2, intArrayOf(mask, target), 0)
+            GLES30.glDeleteProgram(probe)
+            lut.release()
+            egl.release()
+        }
+    }
+
+    @Test
+    fun cinemaLutTracksDirectTransformOnDevice() = compareCinemaLut(yuv = false)
+
+    @Test
+    fun cinemaLimitedHdrTracksDirectTransformOnDevice() = compareCinemaLut(yuv = true)
+
+    private fun compareCinemaLut(yuv: Boolean) {
+        // 64³ RGB values, mostly *between* the 129³ LUT nodes. A single draw evaluates
+        // the same FP32 reference as 4K playback. Test in display code values before
+        // dither, so noise cannot mask interpolation errors or stale look settings.
+        val egl = EglEnv()
+        val lut = NativeCinemaColorLut(yuv)
+        val input = if (yuv) NativeCinemaColorLut.LIMITED_YUV else ""
+        val size = 512
+        val result = ByteBuffer.allocateDirect(size * size * 4)
+        val target = tex(GLES30.GL_RGBA8, size, size, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE)
+        val output = fbo(target)
+        val probe = program(
+            fullScreenVertex,
+            """#version 300 es
+precision highp float;
+precision highp int;
+out vec4 fragColor;
+""" + input + Stereo2D3DRenderer.GLSL_DISPLAY_TRANSFORM + NativeCinemaColorLut.SAMPLE + """
+void main() {
+    int n = int(gl_FragCoord.y) * 512 + int(gl_FragCoord.x);
+    vec3 raw = vec3(n & 63, (n >> 6) & 63, n >> 12) / 63.0;
+    vec3 ref = applyVideoBrightness(finalizeColor(raw, uToneMapMode), uBrightness);
+#ifdef CINEMA_YUV
+    // Cover the entire RGB gamut including values beyond the chroma cube.
+    // Also sample fine differences around neutral, legal black, white and
+    // super-whites. The reference uses the full-range RGB signal.
+    float y = dot(raw, vec3(0.2627, 0.6780, 0.0593));
+    vec3 ycc = vec3(y, (raw.b - y)/1.8814, (raw.r - y)/1.4746);
+    vec3 signal = (ycc * vec3(876.0, 896.0, 896.0) + vec3(64.0, 512.0, 512.0)) / 1023.0;
+    if ((n & 1) == 1 && n != 262143) {
+        signal.yz = (vec2(512.0) + (raw.yz - 0.5) * 240.0) / 1023.0;
+        signal.x = raw.x;
+        ref = applyVideoBrightness(finalizeColor(bt2020Rgb(signal), uToneMapMode), uBrightness);
+    }
+    vec3 c = lookupDisplayColor(signal);
+#else
+    vec3 c = lookupDisplayColor(raw);
+#endif
+    fragColor = vec4(abs(c - ref), max(max(c.r, c.g), c.b));
+}
+""",
+        )
+        try {
+            GLES30.glViewport(0, 0, size, size)
+            GLES30.glDisable(GLES30.GL_DITHER)
+            val original = NativeCinemaColorLut.Look(ToneMapMode.NONE, .15f, true, false, .5f, .5f, .5f, 0, 1f)
+            val looks = if (yuv) {
+                listOf(ToneMapMode.PQ_BT2020, ToneMapMode.HLG_BT2020).flatMap { mode ->
+                    val hdr = original.copy(toneMap = mode, hdr = true)
+                    listOf(hdr, hdr.copy(vivid = .26f, darkDetail = false, saturation = .63f, contrast = .57f))
+                }
+            } else {
+                ToneMapMode.values().map { original.copy(toneMap = it, hdr = it != ToneMapMode.NONE) } +
+                    listOf(
+                        original.copy(vivid = .4f, brightness = .76f, contrast = .64f, saturation = .62f),
+                        original.copy(vivid = 0f),
+                    )
+            }
+            for (look in looks) {
+                lut.bind(look)
+                lut.bind(look) // Repeated frames must still bind the same volume.
+                GLES30.glUseProgram(probe)
+                fun loc(name: String) = GLES30.glGetUniformLocation(probe, name)
+                GLES30.glUniform1i(loc("uColorLut"), 6)
+                GLES30.glUniform1i(loc("uToneMapMode"), look.toneMap.uniformValue)
+                GLES30.glUniform1f(loc("uBrightness"), look.brightness)
+                GLES30.glUniform1f(loc("uColorVivid"), look.vivid)
+                GLES30.glUniform1i(loc("uHdrDarkDetail"), if (look.darkDetail) 1 else 0)
+                GLES30.glUniform1i(loc("uApplyLook"), 1)
+                GLES30.glUniform1i(loc("uHdrContent"), if (look.hdr) 1 else 0)
+                GLES30.glUniform1f(loc("uHdrBrightness"), look.hdrBrightness)
+                GLES30.glUniform1f(loc("uVideoContrast"), look.contrast)
+                GLES30.glUniform1f(loc("uVideoSaturation"), look.saturation)
+                GLES30.glUniform1i(loc("uHighNitsClip"), look.highNitsClip)
+                GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+                GLES30.glReadPixels(0, 0, size, size, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, result)
+                assertTrue("LUT readback failed", GLES30.glGetError() == GLES30.GL_NO_ERROR)
+                val hist = IntArray(256)
+                for (index in 0 until size * size) {
+                    for (channel in 0..2) hist[result.get(index * 4 + channel).toInt() and 255]++
+                }
+                val samples = hist.sum()
+                val mean = hist.indices.sumOf { hist[it] * it }.toDouble() / samples
+                val aboveOne = 1.0 - (hist[0] + hist[1]).toDouble() / samples
+                Log.i("CinemaLutTest", "yuv=$yuv $look mean=$mean aboveOne=$aboveOne peak=" + hist.indexOfLast { it > 0 })
+                assertTrue("Black was lifted", result.get(3).toInt() == 0)
+                assertTrue("Unexpectedly dark white", (result.get(result.capacity() - 1).toInt() and 255) > 180)
+                assertTrue("Colour drift for $look", mean < .16 && aboveOne < .02)
+                if (yuv) {
+                    val peak = hist.indexOfLast { it > 0 }
+                    assertTrue("HDR outlier for $look, peak=$peak", peak <= 4)
+                }
+                if (look.vivid == 0f) assertTrue("Non-neutral pass-through", hist[0] == samples)
+            }
+        } finally {
+            GLES30.glDeleteFramebuffers(1, intArrayOf(output), 0)
+            GLES30.glDeleteTextures(1, intArrayOf(target), 0)
+            GLES30.glDeleteProgram(probe)
+            lut.release()
+            egl.release()
+        }
+    }
+
+    @Test
+    fun cinemaEnhancementMatchesNativeDetailOnDevice() {
+        // Exercise the real external sampler and picture controls, not a synthetic 2D sample.
+        // A wide strip covers the 8K pixel grid without requiring two full 8K CPU readbacks.
+        val w = 7680
+        val h = 384
+        val egl = EglEnv(w, h)
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val sr = GpuNeuralSrPipeline(context) {}
+        val lut = NativeCinemaColorLut()
+        val texture = IntArray(1)
+        GLES30.glGenTextures(1, texture, 0)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texture[0])
+        val source = android.graphics.SurfaceTexture(texture[0])
+        source.setDefaultBufferSize(w, h)
+        val surface = android.view.Surface(source)
+        try {
+            val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val row = IntArray(w)
+            for (y in 0 until h) {
+                for (x in row.indices) {
+                    val detail = if ((x + y) % 5 == 0) 19 else 0
+                    row[x] = android.graphics.Color.rgb(
+                        (x / 9 + detail) and 255, (y + detail) and 255, ((x + y) / 8 + detail) and 255,
+                    )
+                }
+                bitmap.setPixels(row, 0, w, 0, y, w, 1)
+            }
+            val canvas = surface.lockCanvas(null)
+            try {
+                canvas.drawBitmap(bitmap, 0f, 0f, null)
+            } finally {
+                surface.unlockCanvasAndPost(canvas)
+                bitmap.recycle()
+            }
+            source.updateTexImage()
+            val matrix = FloatArray(16).also(source::getTransformMatrix)
+            val look = NativeCinemaColorLut.Look(ToneMapMode.PQ_BT2020, .15f, true, true, .5f, .56f, .6f, 1, .92f)
+            GLES30.glDisable(GLES30.GL_DITHER)
+            sr.updateColorPipeline(
+                look.vivid, look.darkDetail, false, 0, 0, 0, 0f,
+                look.hdr, look.hdrBrightness, look.saturation, look.contrast, look.highNitsClip,
+            )
+            fun read(useLut: Boolean, layout: Int, progress: Float): ByteBuffer {
+                if (useLut) {
+                    lut.bind(look)
+                    sr.prepareNativeCinemaEnhance()
+                }
+                sr.renderFlat4K(
+                    oesTexId = texture[0], stMatrix = matrix, videoFrameSeq = 1L,
+                    sourceW = w, sourceH = h, outputW = w, outputH = h,
+                    profile = SmartSrProfile.CINEMA, toneMapMode = look.toneMap, brightness = look.brightness,
+                    wipeProgress = progress, quadBuffer = java.nio.FloatBuffer.allocate(0),
+                    stereoLayout = layout, useCinemaLut = useLut,
+                )
+                val pixels = ByteBuffer.allocateDirect(w * h * 4)
+                GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixels)
+                assertTrue("Native enhancement GL failure", GLES30.glGetError() == GLES30.GL_NO_ERROR)
+                return pixels
+            }
+            for ((layout, progress) in listOf(0 to -1f, 1 to -1f, 2 to -1f, 0 to .47f)) {
+                val direct = read(false, layout, progress)
+                val cached = read(true, layout, progress)
+                var error = 0L
+                var peak = 0
+                var lit = 0
+                for (p in 0 until w * h step 3) {
+                    for (ch in 0..2) {
+                        val value = direct.get(4 * p + ch).toInt() and 255
+                        val delta = abs(value - (cached.get(4 * p + ch).toInt() and 255))
+                        if (value > 96) lit++
+                        error += delta
+                        peak = maxOf(peak, delta)
+                    }
+                }
+                val mean = error.toDouble() / (w * h)
+                Log.i("CinemaDetailTest", "layout=$layout wipe=$progress peak=$peak mean=$mean lit=$lit")
+                assertTrue("Missing reference image", lit > w * h / 8)
+                assertTrue("Lost native detail for layout=$layout, peak=$peak mean=$mean", mean < .2 && peak <= 4)
+            }
+        } finally {
+            surface.release()
+            source.release()
+            GLES30.glDeleteTextures(1, texture, 0)
+            lut.release()
+            sr.release()
+            egl.release()
+        }
+    }
+
+    private class EglEnv(width: Int = 16, height: Int = 16) {
         val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         val context: android.opengl.EGLContext
         val surface: android.opengl.EGLSurface
@@ -146,7 +465,7 @@ class Stereo2D3DTemporalHarnessTest {
                 intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0,
             )
             surface = EGL14.eglCreatePbufferSurface(
-                display, cfgs[0], intArrayOf(EGL14.EGL_WIDTH, 16, EGL14.EGL_HEIGHT, 16, EGL14.EGL_NONE), 0,
+                display, cfgs[0], intArrayOf(EGL14.EGL_WIDTH, width, EGL14.EGL_HEIGHT, height, EGL14.EGL_NONE), 0,
             )
             check(EGL14.eglMakeCurrent(display, surface, surface, context))
         }

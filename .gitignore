@@ -40,6 +40,8 @@ google-services.json
 /发布素材/
 /.scratch/
 /.kotlin/
+/tools/environments/assets/
+**/__pycache__/
 *.p12
 *.pem
 *.key

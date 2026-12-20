@@ -9,6 +9,53 @@ PICO Spatial SDK（Android + Kotlin + SpatialUI + Spatial ECS）重写，保留�
 > 本项目为第三方客户端，与飞牛影视官方无关。使用前请遵守飞牛影视服务条款。
 > 原项目 `fntv-electron` 为 GPL-3.0，本项目沿用同一许可证。
 
+## 沉浸式影院与真机演示
+
+[![点击观看 PICO Space Pro 真机实拍的三大沉浸式影院无缝切换演示视频](docs/screenshots/cinema_imax.jpg)](docs/media/immersive_cinema_demo.mp4)
+
+> 以上与下方截图均实拍自 **PICO Space Pro** 真机（使用仓库内置公开演示片《暮色航线》，不含私人媒体信息）。完整 1080p 演示视频：[docs/media/immersive_cinema_demo.mp4](docs/media/immersive_cinema_demo.mp4)（同步附于 [v1.2.0 Release](https://github.com/mingxuanzi/FNTV-PSP/releases/tag/v1.2.0)）。
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/screenshots/cinema_imax.jpg"><img src="docs/screenshots/cinema_imax.jpg" alt="IMAX 巨幕影院：15.6 米弧形巨幕、红绒帷幕与 130 席阶梯座椅"></a><br>
+      <strong>IMAX 巨幕影院（15.6m 弧形巨幕）</strong>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/screenshots/cinema_penthouse.jpg"><img src="docs/screenshots/cinema_penthouse.jpg" alt="高空私人影院：12K 维港夜景、胡桃木格栅、208 英寸银幕与皮质沙发"></a><br>
+      <strong>高空私人影院（12K 维港夜景）</strong>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/screenshots/cinema_void.jpg"><img src="docs/screenshots/cinema_void.jpg" alt="纯黑影院：12.8 米悬浮巨幕与黑曜石地面实时倒影"></a><br>
+      <strong>纯黑影院（黑曜石实时倒影）</strong>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/screenshots/cinema_selector.jpg"><img src="docs/screenshots/cinema_selector.jpg" alt="沉浸式环境选择面板：三厅预览卡片、四档观影位、环境亮度与银幕光影调节"></a><br>
+      <strong>沉浸式环境与选座调节面板</strong>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary>更多真机界面截图（登录 / 推荐 / 搜索 / 详情 / 平面 / 3D / VR180）</summary>
+
+<table>
+  <tr>
+    <td width="33%" align="center"><a href="docs/screenshots/login.jpg"><img src="docs/screenshots/login.jpg" alt="登录页"></a><br><strong>登录页</strong></td>
+    <td width="33%" align="center"><a href="docs/screenshots/home.jpg"><img src="docs/screenshots/home.jpg" alt="推荐与继续观看"></a><br><strong>推荐与继续观看</strong></td>
+    <td width="33%" align="center"><a href="docs/screenshots/details.jpg"><img src="docs/screenshots/details.jpg" alt="影片详情"></a><br><strong>影片详情</strong></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="docs/screenshots/player.jpg"><img src="docs/screenshots/player.jpg" alt="平面播放"></a><br><strong>平面播放</strong></td>
+    <td align="center"><a href="docs/screenshots/stereo.jpg"><img src="docs/screenshots/stereo.jpg" alt="3D 播放"></a><br><strong>3D 播放</strong></td>
+    <td align="center"><a href="docs/screenshots/vr180.jpg"><img src="docs/screenshots/vr180.jpg" alt="VR180 播放"></a><br><strong>VR180 播放</strong></td>
+  </tr>
+</table>
+
+</details>
+
 ## 已实现
 
 ### 账号与服务器
@@ -66,7 +113,12 @@ PICO Spatial SDK（Android + Kotlin + SpatialUI + Spatial ECS）重写，保留�
 - 进度条的触控区域高 82dp，支持点击定位和拖动预览，松手后跳转
 - 平面播放时，窗口底部的飞牛 Logo 在空闲后自动隐藏，轻点窗口任意位置即可唤回，锁定时也有效。退出播放后恢复常显。
 - 影片画面与主窗口等大并同步缩放。主窗口保留和主页一样的系统地面投影，窗口下沿另有一层贴边暗影。
-- 「亮度调节」里的「影片氛围光」让窗口四周的光色跟随影片变化，默认开启并记住选择。该效果模拟屏幕溢光，支持普通平面、SBS、上下 3D 和 AI 转 3D 播放。MV-HEVC 不提供动态光色
+- **全空间沉浸式影院（支持主控室窗口无缝切换）**：播放器工具栏提供「沉浸式环境」入口，内置三座实时 PBR 影院房间（可关闭回到系统主控室窗口并保留播放进度与暂停状态，VR 180°/360° 始终使用全空间 Stage）：
+  - **IMAX 巨幕影院**：15.6 米弧形巨幕、红绒帷幕、壁灯、吸声板、4K 羊毛地毯与 130 席实例化阶梯座椅（近景 16 席高精度模板 + 远景 114 席轻量模板）；
+  - **高空私人影院**：208 英寸银幕、胡桃木格栅、实景家具与独立加载的 12,288×4,752 ASTC 维港夜景（独立于室内调光）；维港夜景原图由 Dschwen 拍摄（[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)），随包保留署名信息；
+  - **纯黑影院**：12.8 米悬浮巨幕与黑曜石地面实时彩色倒影，借助 32×18 采样实现随影片明暗变化的模糊倒影。
+- 每个房间均提供 4 个观影位、15%–135% 环境亮度调节与实时银幕反光（电影曝光独立于环境调光）；切厅采用球面光圈转场并保持解码器与影片画面不断流，换座即时完成。
+- **高分辨率与超分边界**：支持 8K 原生色彩查找表（`NativeCinemaColorLut`）及限定条件下的 10-bit limited-range BT.2020 PQ/HLG YUV 直采路径；按 fnOS 2K 上限（2560×1440，支持竖屏）判断，超过上限的原片或解码帧自动隐藏并关闭超分以原生尺寸输出（2D 转 3D 仍可独立开启）。
 - 返回按钮位于播放栏最左侧。设置、字幕、选集、播放源等菜单使用 `SpatialPopup` 从播放栏向下展开
 - 设置面板按「2D / 3D 平面」「VR 180° / 360°」分组，并增加「高级设置」：硬解码 / 软解码、显示视频详细信息、杜比视界；解码方式或杜比视界切换后按当前进度重新起播
 - 登录页共用一个登录按钮。输入 IP、域名或 FN ID / `5ddd.com/FNID` 并填写账号密码后均可在空间窗口内直接登录；未填密码或需二次验证时可改用 FN Connect 网页授权。

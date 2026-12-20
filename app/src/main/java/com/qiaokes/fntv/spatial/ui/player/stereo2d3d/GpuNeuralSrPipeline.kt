@@ -115,6 +115,7 @@ internal class GpuNeuralSrPipeline(
     private var fastCompositeProgram: FastCompositeProgram? = null
     private var compositeProgram: CompositeProgram? = null
     private var native4kProgram: NativeEnhanceProgram? = null
+    private var cinemaEnhanceProgram: NativeEnhanceProgram? = null
     private var emptyVao = 0
 
     // Dynamically sized to exact native video (W x H):
@@ -165,7 +166,7 @@ internal class GpuNeuralSrPipeline(
     private var measuredFrames = 0
     private var lastReportedTelemetry: SrTelemetry = SrTelemetry()
 
-    // Color enhancement / high-bit-depth dithering state pushed by the renderer each frame.
+    // Color enhancement / picture look / high-bit-depth dithering state pushed by the renderer each frame.
     @Volatile private var colorVivid: Float = 0.15f
     @Volatile private var colorDarkDetail: Boolean = true
     @Volatile private var colorHighBitDepth: Boolean = false
@@ -173,6 +174,11 @@ internal class GpuNeuralSrPipeline(
     @Volatile private var colorNoiseOffsetX: Int = 0
     @Volatile private var colorNoiseOffsetY: Int = 0
     @Volatile private var colorNoisePhase: Float = 0f
+    @Volatile private var lookHdrContent: Boolean = false
+    @Volatile private var lookHdrBrightness: Float = 0.5f
+    @Volatile private var lookSaturation: Float = 0.5f
+    @Volatile private var lookContrast: Float = 0.5f
+    @Volatile private var lookHighNitsClip: Int = 0
 
     fun updateColorPipeline(
         vivid: Float,
@@ -182,6 +188,11 @@ internal class GpuNeuralSrPipeline(
         noiseOffsetX: Int,
         noiseOffsetY: Int,
         noisePhase: Float,
+        hdrContent: Boolean = false,
+        hdrBrightness: Float = 0.5f,
+        videoSaturation: Float = 0.5f,
+        videoContrast: Float = 0.5f,
+        highNitsClip: Int = 0,
     ) {
         colorVivid = vivid.coerceIn(0f, 1f)
         colorDarkDetail = darkDetail
@@ -190,19 +201,36 @@ internal class GpuNeuralSrPipeline(
         colorNoiseOffsetX = noiseOffsetX
         colorNoiseOffsetY = noiseOffsetY
         colorNoisePhase = noisePhase
+        lookHdrContent = hdrContent
+        lookHdrBrightness = hdrBrightness.coerceIn(0f, 1f)
+        lookSaturation = videoSaturation.coerceIn(0f, 1f)
+        lookContrast = videoContrast.coerceIn(0f, 1f)
+        lookHighNitsClip = highNitsClip.coerceIn(0, 3)
     }
 
-    private fun setColorPipelineUniforms(program: Int, withDither: Boolean) {
+    private fun setColorPipelineUniforms(program: Int, withDither: Boolean, applyLook: Boolean = false) {
         if (program == 0) return
         val vividLoc = GLES30.glGetUniformLocation(program, "uColorVivid")
         if (vividLoc >= 0) GLES30.glUniform1f(vividLoc, colorVivid)
         val darkLoc = GLES30.glGetUniformLocation(program, "uHdrDarkDetail")
         if (darkLoc >= 0) GLES30.glUniform1i(darkLoc, if (colorDarkDetail) 1 else 0)
+        val applyLookLoc = GLES30.glGetUniformLocation(program, "uApplyLook")
+        if (applyLookLoc >= 0) GLES30.glUniform1i(applyLookLoc, if (applyLook) 1 else 0)
+        if (applyLook) {
+            val hdrLoc = GLES30.glGetUniformLocation(program, "uHdrContent")
+            if (hdrLoc >= 0) GLES30.glUniform1i(hdrLoc, if (lookHdrContent) 1 else 0)
+            val hdrBriLoc = GLES30.glGetUniformLocation(program, "uHdrBrightness")
+            if (hdrBriLoc >= 0) GLES30.glUniform1f(hdrBriLoc, lookHdrBrightness)
+            val satLoc = GLES30.glGetUniformLocation(program, "uVideoSaturation")
+            if (satLoc >= 0) GLES30.glUniform1f(satLoc, lookSaturation)
+            val conLoc = GLES30.glGetUniformLocation(program, "uVideoContrast")
+            if (conLoc >= 0) GLES30.glUniform1f(conLoc, lookContrast)
+            val clipLoc = GLES30.glGetUniformLocation(program, "uHighNitsClip")
+            if (clipLoc >= 0) GLES30.glUniform1i(clipLoc, lookHighNitsClip)
+        }
         val ditherLoc = GLES30.glGetUniformLocation(program, "uHighBitDepth")
         if (ditherLoc >= 0) GLES30.glUniform1i(ditherLoc, if (withDither && colorHighBitDepth) 1 else 0)
         if (withDither && colorHighBitDepth) {
-            val noiseLoc = GLES30.glGetUniformLocation(program, "uBlueNoise")
-            if (noiseLoc >= 0) GLES30.glUniform1i(noiseLoc, 7)
             val offLoc = GLES30.glGetUniformLocation(program, "uNoiseOffset")
             if (offLoc >= 0) GLES30.glUniform2i(offLoc, colorNoiseOffsetX, colorNoiseOffsetY)
             val phaseLoc = GLES30.glGetUniformLocation(program, "uNoisePhase")
@@ -228,6 +256,7 @@ internal class GpuNeuralSrPipeline(
         wipeProgress: Float,
         @Suppress("UNUSED_PARAMETER") quadBuffer: FloatBuffer,
         stereoLayout: Int = 0,
+        useCinemaLut: Boolean = false,
     ) {
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
         GLES30.glDisable(GLES30.GL_BLEND)
@@ -248,6 +277,7 @@ internal class GpuNeuralSrPipeline(
                 toneMapMode = toneMapMode,
                 brightness = brightness,
                 wipeProgress = wipeProgress,
+                useCinemaLut = useCinemaLut,
                 stereoLayout = stereoLayout,
             )
             emitTelemetry(
@@ -828,14 +858,14 @@ internal class GpuNeuralSrPipeline(
             GLES30.glUniform1i(fast.locIsAnime, if (isAnime) 1 else 0)
             GLES30.glUniform1f(fast.locBrightness, brightness)
             GLES30.glUniform1i(fast.locStereoLayout, stereoLayout)
-            drawFullscreenTriangle()
+            drawFullscreenTrianglePreemptable(outputW, outputH)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             return
         }
 
         val comp = ensureCompositeProgram()
         GLES30.glUseProgram(comp.id)
-        setColorPipelineUniforms(comp.id, withDither = true)
+        setColorPipelineUniforms(comp.id, withDither = true, applyLook = true)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lumaPackedTex)
@@ -860,7 +890,7 @@ internal class GpuNeuralSrPipeline(
         GLES30.glUniform1f(comp.locBrightness, brightness)
         GLES30.glUniform1f(comp.locRevealProgress, wipeProgress)
         GLES30.glUniform1i(comp.locStereoLayout, stereoLayout)
-        drawFullscreenTriangle()
+        drawFullscreenTrianglePreemptable(outputW, outputH)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
     }
 
@@ -877,13 +907,14 @@ internal class GpuNeuralSrPipeline(
         brightness: Float,
         wipeProgress: Float,
         stereoLayout: Int = 0,
+        useCinemaLut: Boolean = false,
     ) {
         ensureEmptyVao()
-        val prog = ensureNative4kProgram()
+        val prog = if (useCinemaLut) checkNotNull(cinemaEnhanceProgram) else ensureNative4kProgram()
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, targetFbo)
         GLES30.glViewport(0, 0, outputW, outputH)
         GLES30.glUseProgram(prog.id)
-        setColorPipelineUniforms(prog.id, withDither = true)
+        setColorPipelineUniforms(prog.id, withDither = targetFbo == 0, applyLook = targetFbo == 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
@@ -899,7 +930,11 @@ internal class GpuNeuralSrPipeline(
         GLES30.glUniform1f(prog.locBrightness, brightness)
         GLES30.glUniform1f(prog.locRevealProgress, wipeProgress)
         GLES30.glUniform1i(prog.locStereoLayout, stereoLayout)
-        drawFullscreenTriangle()
+        if (targetFbo == 0) {
+            drawFullscreenTrianglePreemptable(outputW, outputH)
+        } else {
+            drawFullscreenTriangle()
+        }
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
     }
 
@@ -1110,6 +1145,32 @@ internal class GpuNeuralSrPipeline(
         GLES30.glBindVertexArray(0)
     }
 
+    /**
+     * Splits high-resolution 4K fullscreen passes into 4 non-overlapping horizontal
+     * scissor strips with explicit glFlush() boundaries so PICO OS 6's 90Hz ATW
+     * compositor can preempt our low-priority GL context in <1ms (zero 6DoF jitter).
+     */
+    private fun drawFullscreenTrianglePreemptable(outputW: Int, outputH: Int) {
+        if (outputW * outputH < 2_500_000 || outputH < 8) {
+            drawFullscreenTriangle()
+            return
+        }
+        val bands = if (outputW.toLong() * outputH > 4096L * 2160L) 8 else 4
+        GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
+        GLES30.glBindVertexArray(emptyVao)
+        for (i in 0 until bands) {
+            val y0 = (outputH * i) / bands
+            val y1 = (outputH * (i + 1)) / bands
+            GLES30.glScissor(0, y0, outputW, y1 - y0)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+            if (i < bands - 1) {
+                GLES30.glFlush()
+            }
+        }
+        GLES30.glBindVertexArray(0)
+        GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+    }
+
     private fun allocImmutableTex(texId: Int, internalFmt: Int, w: Int, h: Int, filter: Int) {
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
         GLES30.glTexStorage2D(GLES30.GL_TEXTURE_2D, 1, internalFmt, w, h)
@@ -1222,7 +1283,21 @@ internal class GpuNeuralSrPipeline(
 
     private fun ensureNative4kProgram(): NativeEnhanceProgram {
         native4kProgram?.let { return it }
-        val id = compileRenderProgram(FULLSCREEN_TRI_VS, NATIVE_4K_ENHANCE_FS)
+        return compileNativeEnhance(NATIVE_4K_ENHANCE_FS).also { native4kProgram = it }
+    }
+
+    /** Called on the GL thread after the renderer has bound the shared cinema volume. */
+    fun prepareNativeCinemaEnhance() {
+        if (cinemaEnhanceProgram != null) return
+        val program = compileNativeEnhance(NATIVE_CINEMA_ENHANCE_FS)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(program.id, "uColorLut"), 6)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(program.id, "uDitherTile"), 5)
+        cinemaEnhanceProgram = program
+        Log.i(TAG, "Native cinema colour LUT active with detail enhancement")
+    }
+
+    private fun compileNativeEnhance(fragment: String): NativeEnhanceProgram {
+        val id = compileRenderProgram(FULLSCREEN_TRI_VS, fragment)
         GLES30.glUseProgram(id)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(id, "uVideoTex"), 0)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(id, "uPairedRgbTex"), 1)
@@ -1235,7 +1310,7 @@ internal class GpuNeuralSrPipeline(
             locBrightness = GLES30.glGetUniformLocation(id, "uBrightness"),
             locRevealProgress = GLES30.glGetUniformLocation(id, "uRevealProgress"),
             locStereoLayout = GLES30.glGetUniformLocation(id, "uStereoLayout"),
-        ).also { native4kProgram = it }
+        )
     }
 
     private fun emitTelemetry(telemetry: SrTelemetry) {
@@ -1281,6 +1356,12 @@ internal class GpuNeuralSrPipeline(
         GLES30.glDeleteShader(vs)
         GLES30.glDeleteShader(fs)
         check(status[0] != 0) { "SR render program link failed: ${GLES30.glGetProgramInfoLog(prog)}" }
+        // The driver validates every active sampler before drawing, including branches skipped
+        // by uHighBitDepth. Keep the 2D blue noise on unit 7 even during an offscreen stereo
+        // pass. Leaving it at its default unit 0 aliases the external video sampler and rejects
+        // the draw with GL_INVALID_OPERATION. The renderer binds the noise texture on unit 7.
+        val noiseLoc = GLES30.glGetUniformLocation(prog, "uBlueNoise")
+        if (noiseLoc >= 0) GLES31.glProgramUniform1i(prog, noiseLoc, 7)
         return prog
     }
 
@@ -1360,6 +1441,8 @@ internal class GpuNeuralSrPipeline(
         compositeProgram = null
         native4kProgram?.let { GLES30.glDeleteProgram(it.id) }
         native4kProgram = null
+        cinemaEnhanceProgram?.let { GLES30.glDeleteProgram(it.id) }
+        cinemaEnhanceProgram = null
     }
 
     companion object {
@@ -1908,26 +1991,33 @@ void main() {
 }
 """
 
-        /** Zero-loss Native-4K / 1080p-Stereo Adaptive RCAS micro-contrast polish. */
-        private const val NATIVE_4K_ENHANCE_FS = """#version 300 es
+        /**
+         * Ultra-Fast Pre-Tonemap Native-4K / 1080p-Stereo Adaptive RCAS micro-contrast polish:
+         * - Runs 5-tap AMD FidelityFX RCAS in mediump directly in the monotonic perceptual signal
+         *   domain (PQ / HLG / sRGB) using ONCE-precomputed highp ST coordinates (zero per-tap mat4).
+         * - Executes heavy HDR finalizeColor() ONLY ONCE per pixel instead of 5x (80% fewer pow/exp2/
+         *   log2/mat3 ops on 4K Dolby Vision / HDR10 -> eliminates the ~22ms GPU stall & 6DoF jitter!).
+         */
+        private const val NATIVE_HEADER = """#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
-in vec2 vTexCoord;
-out vec4 fragColor;
+in highp vec2 vTexCoord;
+out mediump vec4 fragColor;
 uniform samplerExternalOES uVideoTex;
-uniform sampler2D uPairedRgbTex;
+uniform mediump sampler2D uPairedRgbTex;
 uniform int uUsePairedTex;
-uniform mat4 uStMatrix;
-uniform vec2 uTexelSize;
-uniform int uToneMapMode;
-uniform float uBrightness;
-uniform float uRevealProgress;
+uniform highp mat4 uStMatrix;
+uniform highp vec2 uTexelSize;
 uniform int uStereoLayout;
-""" + Stereo2D3DRenderer.GLSL_HDR_FINALIZE + """
-vec2 clampEyeUv(vec2 uv) {
-    vec2 lo = vec2(0.0);
-    vec2 hi = vec2(1.0);
-    vec2 halfTexel = uTexelSize * 0.5;
+"""
+
+        // Both native output sizes use identical eye clamps and the same five
+        // luminance-adaptive taps in source space. Only the display finish differs.
+        private const val NATIVE_DETAIL = """
+void main() {
+    highp vec2 lo = vec2(0.0);
+    highp vec2 hi = vec2(1.0);
+    highp vec2 halfTexel = uTexelSize * 0.5;
     if (uStereoLayout == 1) {
         if (vTexCoord.x < 0.5) {
             hi.x = 0.5 - halfTexel.x;
@@ -1941,42 +2031,101 @@ vec2 clampEyeUv(vec2 uv) {
             lo.y = 0.5 + halfTexel.y;
         }
     }
-    return clamp(uv, lo, hi);
-}
 
-vec3 sampleFinal(vec2 uv) {
-    vec2 clamped = clampEyeUv(uv);
+    mediump vec3 cRaw;
+    mediump vec3 nRaw;
+    mediump vec3 sRaw;
+    mediump vec3 wRaw;
+    mediump vec3 eRaw;
     if (uUsePairedTex != 0) {
-        return texture(uPairedRgbTex, clamped).rgb;
+        highp vec2 uvC = clamp(vTexCoord, lo, hi);
+        highp vec2 dx = vec2(uTexelSize.x, 0.0);
+        highp vec2 dy = vec2(0.0, uTexelSize.y);
+        cRaw = texture(uPairedRgbTex, uvC).rgb;
+        nRaw = texture(uPairedRgbTex, clamp(uvC + dy, lo, hi)).rgb;
+        sRaw = texture(uPairedRgbTex, clamp(uvC - dy, lo, hi)).rgb;
+        wRaw = texture(uPairedRgbTex, clamp(uvC - dx, lo, hi)).rgb;
+        eRaw = texture(uPairedRgbTex, clamp(uvC + dx, lo, hi)).rgb;
+    } else {
+        // Precompute eye-clamped ST bounds and step vectors ONCE in highp
+        // (eliminates 4x mat4*vec4 transforms per pixel across 8.3M 4K pixels).
+        highp vec2 st0 = (uStMatrix * vec4(lo, 0.0, 1.0)).xy;
+        highp vec2 st1 = (uStMatrix * vec4(hi, 0.0, 1.0)).xy;
+        highp vec2 stLo = min(st0, st1);
+        highp vec2 stHi = max(st0, st1);
+        highp vec2 stC = clamp((uStMatrix * vec4(vTexCoord, 0.0, 1.0)).xy, stLo, stHi);
+        highp vec2 stDx = uStMatrix[0].xy * uTexelSize.x;
+        highp vec2 stDy = uStMatrix[1].xy * uTexelSize.y;
+        cRaw = clamp(texture(uVideoTex, stC).rgb, 0.0, 1.0);
+        nRaw = clamp(texture(uVideoTex, clamp(stC + stDy, stLo, stHi)).rgb, 0.0, 1.0);
+        sRaw = clamp(texture(uVideoTex, clamp(stC - stDy, stLo, stHi)).rgb, 0.0, 1.0);
+        wRaw = clamp(texture(uVideoTex, clamp(stC - stDx, stLo, stHi)).rgb, 0.0, 1.0);
+        eRaw = clamp(texture(uVideoTex, clamp(stC + stDx, stLo, stHi)).rgb, 0.0, 1.0);
     }
-    vec2 vUv = (uStMatrix * vec4(clamped, 0.0, 1.0)).xy;
-    return finalizeColor(texture(uVideoTex, vUv).rgb, uToneMapMode);
-}
 
-void main() {
-    vec3 c = sampleFinal(vTexCoord);
-    vec3 n = sampleFinal(vTexCoord + vec2(0.0, uTexelSize.y));
-    vec3 s = sampleFinal(vTexCoord - vec2(0.0, uTexelSize.y));
-    vec3 w = sampleFinal(vTexCoord - vec2(uTexelSize.x, 0.0));
-    vec3 e = sampleFinal(vTexCoord + vec2(uTexelSize.x, 0.0));
+    mediump vec3 minNb = min(cRaw, min(min(nRaw, sRaw), min(wRaw, eRaw)));
+    mediump vec3 maxNb = max(cRaw, max(max(nRaw, sRaw), max(wRaw, eRaw)));
+    const mediump vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+    mediump float lc = dot(cRaw, LUMA);
+    mediump float contrast = dot(maxNb - minNb, LUMA);
+    mediump float mask = smoothstep(0.015, 0.06, contrast) *
+        smoothstep(0.96, 0.80, lc) *
+        smoothstep(0.025, 0.08, lc);
 
-    vec3 minNb = min(c, min(min(n, s), min(w, e)));
-    vec3 maxNb = max(c, max(max(n, s), max(w, e)));
-    float lc = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    float contrast = dot(maxNb - minNb, vec3(0.2126, 0.7152, 0.0722));
-    float mask = smoothstep(0.015, 0.06, contrast) * smoothstep(0.96, 0.80, lc) * smoothstep(0.025, 0.08, lc);
+    mediump vec3 amp = clamp(min(minNb, 1.0 - maxNb) / max(maxNb, vec3(0.002)), 0.0, 1.0);
+    mediump vec3 wt = -sqrt(amp) * (0.24 * mask);
+    mediump vec3 enhancedRaw = clamp(
+        (cRaw + (nRaw + sRaw + wRaw + eRaw) * wt) / max(vec3(1.0) + 4.0 * wt, vec3(0.25)),
+        minNb,
+        maxNb
+    );
 
-    vec3 amp = clamp(min(minNb, 1.0 - maxNb) / max(maxNb, vec3(1e-4)), 0.0, 1.0);
-    vec3 wt = -sqrt(amp) * (0.24 * mask);
-    vec3 enhanced = clamp((c + (n + s + w + e) * wt) / max(vec3(1.0) + 4.0 * wt, vec3(0.25)), minNb, maxNb);
+"""
 
-    vec3 outRgb;
+        private const val NATIVE_4K_ENHANCE_FS = NATIVE_HEADER + Stereo2D3DRenderer.GLSL_HDR_FINALIZE + """
+uniform int uToneMapMode;
+uniform mediump float uBrightness;
+uniform mediump float uRevealProgress;
+""" + NATIVE_DETAIL + """
+    highp vec3 enhanced = (uUsePairedTex != 0)
+        ? vec3(enhancedRaw)
+        : finalizeColor(vec3(enhancedRaw), uToneMapMode);
+
+    highp vec3 outRgb;
     if (uRevealProgress >= 0.0) {
-        outRgb = blendWipeEffect(enhanced, c, vTexCoord.x, uRevealProgress);
+        highp vec3 baseCol = (uUsePairedTex != 0)
+            ? vec3(cRaw)
+            : finalizeColor(vec3(cRaw), uToneMapMode);
+        outRgb = blendWipeEffect(enhanced, baseCol, vTexCoord.x, uRevealProgress);
     } else {
         outRgb = enhanced;
     }
     fragColor = vec4(applyDisplayFinish(outRgb, uBrightness), 1.0);
+}
+"""
+
+        private const val NATIVE_CINEMA_ENHANCE_FS = NATIVE_HEADER +
+            Stereo2D3DRenderer.GLSL_DISPLAY_TRANSFORM + NativeCinemaColorLut.SAMPLE +
+            NativeCinemaColorLut.FINISH + """
+uniform mediump float uRevealProgress;
+""" + NATIVE_DETAIL + """
+    // Blend the moving border before brightness/contrast, in the same space
+    // as the 4K pass. Past 3.75 sigma the beam is below one millionth of full
+    // scale. Both sides can reuse their cached point transform there.
+    vec3 raw = vec3(enhancedRaw);
+    if (uRevealProgress >= 0.0) {
+        float d = vTexCoord.x - uRevealProgress;
+        if (d > 0.045) {
+            raw = vec3(cRaw);
+        } else if (d >= -0.12) {
+            vec3 reveal = blendWipeEffect(
+                finalizeColor(raw, uToneMapMode), finalizeColor(vec3(cRaw), uToneMapMode),
+                vTexCoord.x, uRevealProgress);
+            fragColor = cinemaDither(applyVideoBrightness(reveal, uBrightness));
+            return;
+        }
+    }
+    fragColor = cinemaDisplay(raw);
 }
 """
     }

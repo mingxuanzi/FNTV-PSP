@@ -4,6 +4,7 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -35,6 +36,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -50,13 +53,20 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
@@ -88,10 +98,12 @@ import com.pico.spatial.ui.foundation.geometry.NormalizedPoint3D
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import com.pico.spatial.ui.foundation.window.Augment
 import com.pico.spatial.ui.foundation.window.AugmentContentAlignment
+import com.qiaokes.fntv.spatial.R
 import com.qiaokes.fntv.spatial.data.local.ConfigStore
 import com.qiaokes.fntv.spatial.domain.model.CloudStorageInfo
 import com.qiaokes.fntv.spatial.domain.model.DecoderMode
 import com.qiaokes.fntv.spatial.domain.model.DepthModel
+import com.qiaokes.fntv.spatial.domain.model.ImmersiveEnvironment
 import com.qiaokes.fntv.spatial.domain.model.Stereo3DLevel
 import com.qiaokes.fntv.spatial.domain.model.SubtitleSettings
 import com.qiaokes.fntv.spatial.domain.model.SuperResolutionMode
@@ -206,7 +218,7 @@ internal fun PlayerToolbar(
     val playEnabled = plan != null &&
         state.phase != PlayerPhase.LOADING &&
         state.phase != PlayerPhase.ERROR
-    val compactDock = dockWidth < 1200.dp
+    val compactDock = dockWidth < 1260.dp
     val hasEpisodes = plan?.episodes?.isNotEmpty() == true
     val hasPrevEpisode = plan != null && plan.currentIndex > 0
     val hasNextEpisode = plan != null && plan.currentIndex + 1 < plan.episodes.size
@@ -254,7 +266,7 @@ internal fun PlayerToolbar(
                 endedWithNext = state.endedWithNext,
                 onLock = if (canLock) controller::toggleLocked else null,
             )
-            ToolbarTimelineSection(
+            PlaybackTimeline(
                 controller = controller,
                 hasPlan = plan != null,
                 onScrubbingChanged = { isScrubbing = it },
@@ -288,10 +300,27 @@ internal fun PlayerToolbar(
                     popupWidth = 520.dp,
                     onOpenChanged = onPopupOpenChanged,
                 ) {
-                    PopupTitle("AI 画质（2D→3D / 4K 超分）")
+                    PopupTitle(if (state.superResolutionAvailable) "AI 画质（2D→3D / 4K 超分）" else "AI 画质")
                     Stereo2D3DSection(controller)
-                    Spacer(Modifier.height(12.dp))
-                    SuperResolutionSection(controller)
+                    if (state.superResolutionAvailable) {
+                        Spacer(Modifier.height(12.dp))
+                        SuperResolutionSection(controller)
+                    }
+                }
+                if (!state.effectiveFormat().isImmersive) {
+                    ToolbarPopupAction(
+                        symbol = Glyphs.Fullscreen,
+                        label = "沉浸环境",
+                        active = state.cinemaMode,
+                        enabled = playEnabled,
+                        compact = compactDock,
+                        alignStart = true,
+                        popupWidth = 580.dp,
+                        onOpenChanged = onPopupOpenChanged,
+                    ) { close ->
+                        PopupTitle("沉浸式影院环境")
+                        ImmersiveEnvironmentSection(controller, close)
+                    }
                 }
 
                 Spacer(Modifier.weight(1f))
@@ -567,16 +596,23 @@ private fun ToolbarTitleSection(
     }
 }
 
+internal val PlaybackTimelineHeight = 82.dp
+
 @Composable
-private fun ToolbarTimelineSection(
+internal fun PlaybackTimeline(
     controller: PlayerController,
     hasPlan: Boolean,
-    onScrubbingChanged: (Boolean) -> Unit,
+    progress: State<PlayerProgressState> = controller.progress.collectAsStateWithLifecycle(),
+    onScrubbingChanged: (Boolean) -> Unit = {},
 ) {
-    val progress by controller.progress.collectAsStateWithLifecycle()
     var scrubPreviewMs by remember { mutableStateOf<Long?>(null) }
-    val seekEnabled = hasPlan && progress.durationMs > 0L
-    val displayPositionMs = scrubPreviewMs ?: progress.positionMs
+    val durationMs by remember(progress) { derivedStateOf { progress.value.durationMs } }
+    val previewing by remember { derivedStateOf { scrubPreviewMs != null } }
+    // Only the thumb and fill track sub-second updates. Reading whole seconds
+    // here avoids laying out the entire panel for each transport tick.
+    val displaySeconds by remember(progress) {
+        derivedStateOf { (scrubPreviewMs ?: progress.value.positionMs) / 1000L }
+    }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -584,9 +620,9 @@ private fun ToolbarTimelineSection(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
-            text = formatPosition(displayPositionMs),
+            text = formatPosition(displaySeconds * 1000L),
             style = TextStyle(
-                color = if (scrubPreviewMs != null) AppColors.brandBlue else AppColors.textPrimary,
+                color = if (previewing) AppColors.brandBlue else AppColors.textPrimary,
                 fontWeight = FontWeight.SemiBold,
                 fontSize = 17.sp,
                 fontFeatureSettings = "tnum",
@@ -595,9 +631,9 @@ private fun ToolbarTimelineSection(
             modifier = Modifier.widthIn(min = 76.dp),
         )
         PrecisionSeekBar(
-            positionMs = progress.positionMs,
-            durationMs = progress.durationMs,
-            enabled = seekEnabled,
+            positionMs = { progress.value.positionMs },
+            durationMs = durationMs,
+            enabled = hasPlan && durationMs > 0L,
             onScrubPreview = { preview ->
                 scrubPreviewMs = preview
                 onScrubbingChanged(preview != null)
@@ -608,7 +644,7 @@ private fun ToolbarTimelineSection(
             modifier = Modifier.weight(1f),
         )
         Text(
-            text = formatPosition(progress.durationMs),
+            text = formatPosition(durationMs),
             style = TextStyle(
                 color = AppColors.textSecondary,
                 fontWeight = FontWeight.Medium,
@@ -631,8 +667,8 @@ private fun ToolbarTimelineSection(
  *   proxy are never flooded mid-drag.
  */
 @Composable
-internal fun PrecisionSeekBar(
-    positionMs: Long,
+private fun PrecisionSeekBar(
+    positionMs: () -> Long,
     durationMs: Long,
     enabled: Boolean,
     onScrubPreview: (Long?) -> Unit,
@@ -646,10 +682,10 @@ internal fun PrecisionSeekBar(
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
 
-    val activeFraction = if (isScrubbing) {
+    fun fraction() = if (isScrubbing) {
         scrubFraction
     } else {
-        (positionMs.toFloat() / latestDuration.toFloat()).coerceIn(0f, 1f)
+        (positionMs().toFloat() / latestDuration.toFloat()).coerceIn(0f, 1f)
     }
 
     val trackHeightDp by animateDpAsState(
@@ -665,8 +701,9 @@ internal fun PrecisionSeekBar(
 
     BoxWithConstraints(
         modifier = modifier
-            .height(82.dp)
+            .height(PlaybackTimelineHeight)
             .semantics {
+                val activeFraction = fraction()
                 contentDescription = "播放进度"
                 progressBarRangeInfo = ProgressBarRangeInfo(activeFraction, 0f..1f)
                 stateDescription = "${formatPosition((activeFraction * latestDuration).toLong())} / ${formatPosition(durationMs)}"
@@ -738,13 +775,14 @@ internal fun PrecisionSeekBar(
         val insetPx = with(density) { 18.dp.toPx() }
         val usableWidth = (widthPx - insetPx * 2f).coerceAtLeast(1f)
         val centerY = with(density) { maxHeight.toPx() * 0.5f }
-        val thumbX = insetPx + usableWidth * activeFraction
-        val trackHeight = with(density) { trackHeightDp.toPx() }
-        val thumbRadius = with(density) { thumbRadiusDp.toPx() }
         val handleSize = 64.dp
         val handleHalfPx = with(density) { handleSize.toPx() } / 2f
 
         Canvas(Modifier.fillMaxSize()) {
+            val trackHeight = trackHeightDp.toPx()
+            val thumbRadius = thumbRadiusDp.toPx()
+            val activeFraction = fraction()
+            val thumbX = insetPx + usableWidth * activeFraction
             // Base track
             drawRoundRect(
                 color = if (isScrubbing) Color(0x5C14181F) else Color(0x3614181F),
@@ -805,7 +843,7 @@ internal fun PrecisionSeekBar(
             modifier = Modifier
                 .offset {
                     IntOffset(
-                        (thumbX - handleHalfPx).roundToInt(),
+                        (insetPx + usableWidth * fraction() - handleHalfPx).roundToInt(),
                         (centerY - handleHalfPx).roundToInt(),
                     )
                 }
@@ -814,6 +852,7 @@ internal fun PrecisionSeekBar(
         ) {
             Canvas(Modifier.fillMaxSize()) {
                 val center = Offset(size.width / 2f, size.height / 2f)
+                val thumbRadius = thumbRadiusDp.toPx()
                 drawCircle(
                     color = AppColors.brandBlue.copy(alpha = 0.20f),
                     radius = thumbRadius + 10.dp.toPx(),
@@ -1104,14 +1143,6 @@ private fun BrightnessPopupSection(controller: PlayerController) {
             }
         }
     }
-    if (state.effectiveFormat() != VideoFormat.MV_HEVC_3D) {
-        AdvancedSwitchRow(
-            title = "影片氛围光",
-            description = "让窗口周围的光色随画面变化",
-            checked = state.ambientLightEnabled,
-            onCheckedChange = controller::setAmbientLightEnabled,
-        )
-    }
 }
 
 @Composable
@@ -1390,6 +1421,351 @@ private fun PopupTitle(title: String) {
     )
 }
 
+internal fun ImmersiveEnvironment.previewDrawableRes(): Int = when (this) {
+    ImmersiveEnvironment.IMAX_THEATER -> R.drawable.env_preview_imax
+    ImmersiveEnvironment.HIGH_RISE_CINEMA -> R.drawable.env_preview_penthouse
+    ImmersiveEnvironment.VOID_CINEMA -> R.drawable.env_preview_void
+}
+
+internal val ENV_BRIGHTNESS_PRESETS: List<Pair<String, Float>> = listOf(
+    "暗场" to 0.30f,
+    "柔和" to 0.62f,
+    "标准" to 1.00f,
+    "明亮" to 1.30f,
+)
+
+internal val SCREEN_LIGHT_PRESETS: List<Pair<String, Float>> = listOf(
+    "关闭" to 0f,
+    "柔和" to 0.6f,
+    "标准" to 1.0f,
+    "浓郁" to 1.4f,
+)
+
+@Composable
+private fun ImmersiveEnvironmentSection(
+    controller: PlayerController,
+    close: () -> Unit,
+) {
+    val state by controller.state.collectAsStateWithLifecycle()
+    val currentEnv = state.immersiveEnvironment
+    val currentSeat = state.currentImmersiveSeat
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(
+                if (state.cinemaMode) AppColors.brandBlue.copy(alpha = 0.09f) else AppColors.surfaceControl,
+            )
+            .border(
+                width = if (state.cinemaMode) 1.5.dp else 1.dp,
+                color = if (state.cinemaMode) AppColors.brandBlue else AppColors.divider,
+                shape = RoundedCornerShape(16.dp),
+            )
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        AdvancedSwitchRow(
+            title = "开启沉浸式环境",
+            description = "开启后默认进入「${currentEnv.title} · ${currentSeat.label}」（自动记住上次选择）",
+            checked = state.cinemaMode,
+            onCheckedChange = { enabled ->
+                controller.setCinemaMode(enabled)
+                if (enabled) close()
+            },
+        )
+    }
+
+    Text(
+        text = "选择影院环境（点击直接进入）",
+        color = AppColors.textSecondary,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.SemiBold,
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        ImmersiveEnvironment.entries.forEach { env ->
+            val selected = currentEnv == env
+            ImmersiveEnvironmentPreviewCard(
+                environment = env,
+                selected = selected,
+                activeInStage = state.cinemaMode && selected,
+                imageHeight = 138.dp,
+                modifier = Modifier.weight(1f),
+            ) {
+                controller.selectImmersiveEnvironment(env, enterIfInactive = true)
+                close()
+            }
+        }
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = "观影位 · ${currentEnv.title}",
+            color = AppColors.textSecondary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Text(
+            text = currentSeat.badge,
+            color = AppColors.brandBlue,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        currentEnv.seats.chunked(2).forEach { rowSeats ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                rowSeats.forEach { seat ->
+                    val selected = seat.id == currentSeat.id
+                    val shape = RoundedCornerShape(12.dp)
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(shape)
+                            .background(
+                                if (selected) AppColors.brandBlue.copy(alpha = 0.13f) else AppColors.surfaceElevated,
+                            )
+                            .border(
+                                width = if (selected) 1.5.dp else 1.dp,
+                                color = if (selected) AppColors.brandBlue else AppColors.divider,
+                                shape = shape,
+                            )
+                            .spatialHoverEffect()
+                            .clickable { controller.selectImmersiveSeat(seat) }
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = seat.label,
+                            color = if (selected) AppColors.brandBlue else AppColors.textPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                        Text(
+                            text = seat.badge,
+                            color = AppColors.textTertiary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+    Text(
+        text = currentSeat.description,
+        color = AppColors.textTertiary,
+        fontSize = 12.sp,
+        lineHeight = 17.sp,
+    )
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = "环境氛围亮度",
+            color = AppColors.textSecondary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Text(
+            text = "${(state.immersiveEnvBrightness * 100f).roundToInt()}% · 调暗更突显银幕光影",
+            color = AppColors.textTertiary,
+            fontSize = 12.sp,
+        )
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        ENV_BRIGHTNESS_PRESETS.forEach { (presetLabel, presetVal) ->
+            val selected = abs(state.immersiveEnvBrightness - presetVal) < 0.14f
+            Button(
+                onClick = { controller.setImmersiveEnvBrightness(presetVal) },
+                size = ButtonDefaults.Small,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (selected) AppColors.brandBlue else AppColors.surfaceElevated,
+                    contentColor = if (selected) Color.White else AppColors.textPrimary,
+                ),
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(presetLabel, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            }
+        }
+    }
+    PrecisionSlider(
+        value = state.immersiveEnvBrightness,
+        valueRange = 0.15f..1.35f,
+        onValueChange = { controller.setImmersiveEnvBrightness(it) },
+        modifier = Modifier.fillMaxWidth(),
+    )
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = "实时银幕环境光影",
+            color = AppColors.textSecondary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Text(
+            text = "随影片四边画面实时照亮影院空间",
+            color = AppColors.textTertiary,
+            fontSize = 12.sp,
+        )
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        SCREEN_LIGHT_PRESETS.forEach { (presetLabel, presetVal) ->
+            val selected = abs(state.screenLightIntensity - presetVal) < 0.18f
+            Button(
+                onClick = { controller.setScreenLightIntensity(presetVal) },
+                size = ButtonDefaults.Small,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (selected) AppColors.brandBlue else AppColors.surfaceElevated,
+                    contentColor = if (selected) Color.White else AppColors.textPrimary,
+                ),
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(presetLabel, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ImmersiveEnvironmentPreviewCard(
+    environment: ImmersiveEnvironment,
+    selected: Boolean,
+    activeInStage: Boolean,
+    imageHeight: Dp,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(16.dp)
+    Box(
+        modifier = modifier
+            .height(imageHeight)
+            .clip(shape)
+            .background(Color(0xFF10131A))
+            .border(
+                width = if (selected) 2.5.dp else 1.dp,
+                color = if (selected) AppColors.brandBlue else Color.White.copy(alpha = 0.22f),
+                shape = shape,
+            )
+            .spatialHoverEffect()
+            .clickable(onClick = onClick)
+            .clearAndSetSemantics {
+                role = Role.Button
+                this.selected = selected
+                contentDescription = buildString {
+                    append(environment.title)
+                    append("，")
+                    append(environment.subtitle)
+                    if (activeInStage) append("，当前环境")
+                    if (environment == ImmersiveEnvironment.HIGH_RISE_CINEMA) {
+                        append("，窗景摄影 Dschwen，CC BY-SA 4.0")
+                    }
+                }
+            },
+    ) {
+        Image(
+            painter = painterResource(environment.previewDrawableRes()),
+            contentDescription = environment.title,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        0.0f to Color.Black.copy(alpha = 0.12f),
+                        0.45f to Color.Transparent,
+                        1.0f to Color.Black.copy(alpha = 0.84f),
+                    ),
+                ),
+        )
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(
+                        if (selected) AppColors.brandBlue else Color.Black.copy(alpha = 0.56f),
+                    )
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            ) {
+                Text(
+                    text = when {
+                        activeInStage -> "当前环境"
+                        selected -> "默认选中"
+                        else -> environment.tag
+                    },
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = if (compact) 8.dp else 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = environment.title,
+                color = Color.White,
+                fontSize = if (compact) 14.sp else 15.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = environment.subtitle,
+                color = Color.White.copy(alpha = 0.80f),
+                fontSize = if (compact) 10.sp else 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (environment == ImmersiveEnvironment.HIGH_RISE_CINEMA) {
+                Text(
+                    text = "窗景摄影 Dschwen · CC BY-SA 4.0",
+                    color = Color.White.copy(alpha = .82f),
+                    fontSize = if (compact) 9.sp else 10.sp,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun Stereo2D3DSection(controller: PlayerController) {
     val state by controller.state.collectAsStateWithLifecycle()
@@ -1496,7 +1872,7 @@ private fun SuperResolutionSection(controller: PlayerController) {
     val srTel by controller.srTelemetry.collectAsStateWithLifecycle()
     val runtimeStatus = when {
         !state.superResolutionMode.isEnabled ->
-            "全原生分辨率 Adreno GPU 神经网络超分（FSRCNNX-8 高速 2× 神经网络 + 4K 精修），不降采样、零掉帧，且 0% 占用 NPU 不影响空间定位"
+            "适用于 2K 及以下片源，使用 GPU 神经网络增强画面细节"
         srTel.accelerator == SrAccelerator.LOADING || srTel.accelerator == SrAccelerator.UNINITIALIZED ->
             "正在编译 FSRCNNX-8 GPU 神经网络着色器（仅首次需要约 0.3 秒，后续秒开）"
         srTel.accelerator == SrAccelerator.GPU_NATIVE_4K ->
@@ -1597,7 +1973,7 @@ private fun FormatSections(
     }
 
     Text(
-        "用于指定片源自身的 3D 封装或 VR 全景投影；实时 2D→3D 与 AI 超分请从播放栏左侧直接开启。",
+        "用于指定片源自身的 3D 封装或 VR 全景投影。实时 2D→3D 可在播放栏的「AI 画质」中开启。",
         color = AppColors.textTertiary,
         fontSize = 12.sp,
         lineHeight = 18.sp,
@@ -1955,7 +2331,6 @@ private fun VideoDetails(state: PlayerUiState, controller: PlayerController) {
     val plan = state.plan ?: return
     val track = plan.videoTracks.getOrNull(plan.sourceIndex) ?: return
     val tel by controller.depthTelemetry.collectAsStateWithLifecycle()
-    val srTel by controller.srTelemetry.collectAsStateWithLifecycle()
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -2009,19 +2384,22 @@ private fun VideoDetails(state: PlayerUiState, controller: PlayerController) {
                 state.effectiveFormat().label
             },
         )
-        DetailLine(
-            "画质超分",
-            if (state.superResolutionMode.isEnabled) {
-                if (srTel.accelerator != SrAccelerator.UNINITIALIZED && srTel.accelerator != SrAccelerator.LOADING) {
-                    val msPart = if (srTel.inferenceMs > 0f) " ${srTel.inferenceMs.roundToInt().coerceAtLeast(1)}ms" else ""
-                    "${srTel.accelerator.modelLabel} (${srTel.accelerator.displayName}$msPart)"
+        if (state.superResolutionAvailable) {
+            val srTel by controller.srTelemetry.collectAsStateWithLifecycle()
+            DetailLine(
+                "画质超分",
+                if (state.superResolutionMode.isEnabled) {
+                    if (srTel.accelerator != SrAccelerator.UNINITIALIZED && srTel.accelerator != SrAccelerator.LOADING) {
+                        val msPart = if (srTel.inferenceMs > 0f) " ${srTel.inferenceMs.roundToInt().coerceAtLeast(1)}ms" else ""
+                        "${srTel.accelerator.modelLabel} (${srTel.accelerator.displayName}$msPart)"
+                    } else {
+                        "智能开启 (${state.smartSrProfile.label})"
+                    }
                 } else {
-                    "智能开启 (${state.smartSrProfile.label})"
-                }
-            } else {
-                "关闭"
-            },
-        )
+                    "关闭"
+                },
+            )
+        }
         DetailLine(
             "传输",
             when {

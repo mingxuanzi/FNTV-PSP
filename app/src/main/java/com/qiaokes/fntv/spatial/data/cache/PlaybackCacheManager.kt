@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+@OptIn(UnstableApi::class)
 internal fun buildProgressiveBlockSpec(
     uri: Uri?,
     fallbackUrl: String,
@@ -228,6 +229,7 @@ internal class PlaybackCacheSession(
     private val inFlightBlocks = ConcurrentHashMap.newKeySet<Long>()
     private val lock = Any()
 
+    @OptIn(UnstableApi::class)
     internal var blockSpecBuilder: (Uri?, String, Long, Long) -> DataSpec = ::buildProgressiveBlockSpec
 
     @Volatile
@@ -723,6 +725,7 @@ internal class PlaybackCacheSession(
     }
 
     /** Stops a background prefetch of the block playback is about to fetch itself. */
+    @OptIn(UnstableApi::class)
     fun cancelPrefetchForPlayback(blockIndex: Long) {
         if (closed || activePrefetchBlock != blockIndex) return
         val active = activePrefetchSource
@@ -749,6 +752,7 @@ internal class PlaybackCacheSession(
         }
     }
 
+    @OptIn(UnstableApi::class)
     private fun cancelPrefetchLocked() {
         val flight = activeInFlight
         activeInFlight = null
@@ -947,6 +951,7 @@ internal class InFlightBlock(
         }
     }
 
+    @OptIn(UnstableApi::class)
     fun cancel() {
         val ds: DataSource?
         synchronized(monitor) {
@@ -959,6 +964,7 @@ internal class InFlightBlock(
         runCatching { ds?.close() }
     }
 
+    @OptIn(UnstableApi::class)
     fun readAt(offsetInBlock: Int, target: ByteArray, targetOffset: Int, maxLength: Int): Int {
         if (maxLength <= 0) return 0
         if (offsetInBlock < 0 || offsetInBlock >= expectedLength) return BLOCK_BOUNDARY_REACHED

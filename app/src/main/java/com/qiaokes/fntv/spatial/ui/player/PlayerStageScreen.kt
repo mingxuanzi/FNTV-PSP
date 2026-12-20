@@ -2,7 +2,9 @@ package com.qiaokes.fntv.spatial.ui.player
 
 import android.os.SystemClock
 import android.util.Log
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -18,6 +20,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -51,6 +54,7 @@ import com.pico.spatial.core.ecs.TransformComponent
 import com.pico.spatial.core.ecs.VideoComponent
 import com.pico.spatial.core.ecs.VideoPlayerComponent
 import com.pico.spatial.core.ecs.anchor.AnchorTarget
+import com.pico.spatial.core.ecs.resource.MeshResource
 import com.pico.spatial.core.ecs.resource.PhysicsMaterialResource
 import com.pico.spatial.core.ecs.resource.ShapeResource
 import com.pico.spatial.core.ecs.resource.SurfaceRenderTexture
@@ -71,15 +75,19 @@ import com.pico.spatial.ui.foundation.gesture.detectSpatialTapGesture
 import com.pico.spatial.ui.platform.LengthUnit
 import com.pico.spatial.ui.platform.LocalPhysicalLengthConverter
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
+import com.qiaokes.fntv.spatial.domain.model.ImmersiveEnvironment
 import com.qiaokes.fntv.spatial.domain.model.StereoMode
 import com.qiaokes.fntv.spatial.domain.model.VrHudPosition
 import com.qiaokes.fntv.spatial.ui.player.components.StageLoading
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 const val PLAYER_STAGE_ID = "FNTVPlayerStage"
 
@@ -93,6 +101,8 @@ private val stageCloseScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.
 // uses 1.65m as the eye height.
 private const val STAGE_EYE_HEIGHT = VrHudPosition.EYE_HEIGHT
 private const val ANCHOR_COLLIDER_Z_OFFSET = 0.006f
+// Just in front of the backing panel. Keep the grip collider foremost.
+private const val TIMELINE_Z_OFFSET = 0.0018f
 private const val ANCHOR_COLLIDER_DEPTH = 0.024f
 private val HUD_WIDTH_DP = 960.dp
 private val HUD_HEIGHT_DP = 260.dp
@@ -143,6 +153,10 @@ fun PlayerStageScreen() {
     val activity = LocalActivity.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
+    val handoff = remember { CinemaHandoff() }
+    if (LocalOnBackPressedDispatcherOwner.current != null) {
+        BackHandler { handoff.requestExit() }
+    }
     val stageAttachElapsedMs = remember { android.os.SystemClock.elapsedRealtime() }
     var resumeStageOnForeground by remember { mutableStateOf(false) }
     DisposableEffect(lifecycleOwner, model) {
@@ -152,7 +166,9 @@ fun PlayerStageScreen() {
                     // Minimizing FNTVMainWindow on Stage entry can emit a transient
                     // ON_PAUSE on the shared Activity lifecycle; do not pause the
                     // newly opened Stage during that container handoff window.
-                    if (android.os.SystemClock.elapsedRealtime() - stageAttachElapsedMs >= 1_200L) {
+                    if (!handoff.exiting && controller.state.value.shouldUseStage &&
+                        android.os.SystemClock.elapsedRealtime() - stageAttachElapsedMs >= 1_200L
+                    ) {
                         val active = controller.state.value
                         val wasActive = active.playing || active.autoPlayPending
                         resumeStageOnForeground = wasActive
@@ -179,10 +195,25 @@ fun PlayerStageScreen() {
         }
     }
 
-    val closeStage: () -> Unit = {
-        model.onEvent(PlayerStageEvent.Close)
+    LaunchedEffect(state.shouldUseStage, state.plan != null) {
+        if (state.plan != null && !state.shouldUseStage) handoff.requestExit()
+    }
+
+    LaunchedEffect(handoff.exiting) {
+        if (!handoff.exiting) return@LaunchedEffect
+        // Keep the last video surface, subtitles and room alive until both eyes
+        // are covered. Repeated Back/Exit events share this one close operation.
+        val toWindow = controller.state.value.let { it.plan != null && !it.shouldUseStage }
+        if (!toWindow) controller.pause()
+        Log.i(TAG, "Cinema exit fade started toWindow=$toWindow")
+        withTimeoutOrNull(800L) {
+            handoff.curtain?.fade(reveal = false)
+            withFrameNanos { }
+        }
+        Log.i(TAG, "Cinema exit covered")
         stageCloseScope.launch {
             runCatching { navigator.closeStage() }
+            if (!toWindow) model.onEvent(PlayerStageEvent.Close)
             runCatching { navigator.restoreWindowContainer("FNTVMainWindow") }
             delay(150)
             // Closing a Full Space Stage leaves the app's task in the
@@ -218,26 +249,34 @@ fun PlayerStageScreen() {
     }
 
     val hasBackend = controller.stereoEngine != null || controller.player != null
-    if (state.plan != null && hasBackend) {
-        PlayerScene(state, controller, closeStage)
-    } else {
-        StageLoading(state.error, closeStage)
+    if ((state.plan != null && hasBackend) || handoff.keepRoomWhileLoading(state)) {
+        PlayerScene(state, controller, handoff)
+    } else if (!handoff.exiting) {
+        StageLoading(state.error, handoff::requestExit)
     }
 }
 
 @Composable
-private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onClose: () -> Unit) {
-    val player = controller.player
-    val stereoEngine = controller.stereoEngine
-    val plan = state.plan ?: return
-    if (stereoEngine == null && player == null) return
+private fun PlayerScene(state: PlayerUiState, controller: PlayerController, handoff: CinemaHandoff) {
+    val plan = state.plan
+    val player = controller.player.takeIf { plan != null }
+    val stereoEngine = controller.stereoEngine.takeIf { plan != null }
 
     val context = LocalContext.current
     val density = LocalDensity.current
     val converter = LocalPhysicalLengthConverter.current
     val latestController by rememberUpdatedState(controller)
 
+    val curtain = remember { CinemaCurtain.create(handoff.revealed) }
+    DisposableEffect(curtain) {
+        handoff.curtain = curtain
+        onDispose {
+            handoff.curtain = null
+            curtain?.dispose()
+        }
+    }
     val videoEntity = remember { Entity() }
+    val cinemaRig = remember { ImmersiveCinemaRig().also { it.attachVideoEntity(videoEntity) } }
     DisposableEffect(controller, videoEntity) {
         controller.setSpatialAudioEntity(videoEntity)
         onDispose { controller.clearSpatialAudioEntity(videoEntity) }
@@ -249,6 +288,10 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
     val tapCatcherEntity = remember { Entity() }
     val subtitleEntity = remember { Entity() }
     var hudPanelEntityRef by remember { mutableStateOf<Entity?>(null) }
+    var environmentPanelEntityRef by remember { mutableStateOf<Entity?>(null) }
+    var timelinePanelEntityRef by remember { mutableStateOf<Entity?>(null) }
+    var timelineBounds by remember { mutableStateOf<AnchorBounds?>(null) }
+    var timelineScrubbing by remember { mutableStateOf(false) }
     var anchorPanelEntityRef by remember { mutableStateOf<Entity?>(null) }
     var hudVisible by remember { mutableStateOf(!state.locked) }
     var hudInteraction by remember { mutableStateOf(0) }
@@ -263,11 +306,13 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
     var lockOrbPosition by remember { mutableStateOf(state.vrHudPosition) }
     val lockOrbDragDistancePx = remember { floatArrayOf(0f) }
     val lastOverlayHideAtMs = remember { longArrayOf(0L) }
+    val lastOverlayWakeAtMs = remember { longArrayOf(0L) }
     val lastLockEnteredAtMs = remember { longArrayOf(0L) }
     val latestLocked by rememberUpdatedState(state.locked)
     val latestHudVisible by rememberUpdatedState(hudVisible)
     val latestLockOrbVisible by rememberUpdatedState(lockOrbVisible)
     val hudSize = panelSize(HUD_WIDTH_DP, HUD_HEIGHT_DP)
+    val timelineSize = panelSize(HUD_WIDTH_DP - HudHorizontalPadding * 2, PlaybackTimelineHeight)
     val anchorSize = panelSize(52.dp, 52.dp)
     val hudWidthM = converter.dpToLength(HUD_WIDTH_DP, LengthUnit.Meters)
     val hudHeightM = converter.dpToLength(HUD_HEIGHT_DP, LengthUnit.Meters)
@@ -278,18 +323,34 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
     // The dome has no frame edges. Move the panel through the central field of view,
     // keeping it above the default HUD at its lowest setting.
     val subtitleY = STAGE_EYE_HEIGHT + (state.subtitleSettings.heightFraction - 0.5f) * 0.64f
-    val isVr = state.effectiveFormat().isImmersive && !state.ai2dTo3dActive
+    val isVr = plan != null && state.effectiveFormat().isImmersive && !state.ai2dTo3dActive
+    // Don't flash a hidden toolbar on a fast local change. A slow server
+    // still exposes the loading title and Exit on the existing HUD.
+    LaunchedEffect(plan == null) {
+        if (plan == null) {
+            delay(350L)
+            hudVisible = true
+        }
+    }
     val hudShown = hudVisible && !state.locked
+    val showEnvironment = hudShown && state.panel == PlayerPanel.ENVIRONMENT && environmentPanelEntityRef != null
     val lockOrbShown = state.locked && lockOrbVisible
     val anchorColliderActive = hudShown && state.panel == PlayerPanel.CONTROLS
     val hudStatus = when (state.panel) {
         PlayerPanel.CONTROLS -> if (state.playing) "正在播放" else "已暂停"
+        PlayerPanel.ENVIRONMENT -> "沉浸式环境"
         PlayerPanel.SETTINGS -> "画面与播放设置"
         PlayerPanel.AI -> "AI 画质"
         PlayerPanel.EPISODES -> "选集"
         PlayerPanel.SUBTITLES -> "字幕设置"
         PlayerPanel.SOURCES -> "选择版本"
         PlayerPanel.QUALITY -> "视频质量"
+    }
+    val timelineStatus = when {
+        timelineScrubbing -> "正在定位"
+        state.plan == null -> "正在准备"
+        state.playing -> "正在播放"
+        else -> "已暂停"
     }
     val anchorStatus = if (anchorDragging) "正在拖动" else "按住拖动播放栏"
     val subtitleStatus = when {
@@ -385,6 +446,7 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
             return
         }
         if (!latestHudVisible) {
+            lastOverlayWakeAtMs[0] = SystemClock.elapsedRealtime()
             Log.i(TAG, "stage wake HUD source=$source")
             hudVisible = true
             hudInteraction++
@@ -406,11 +468,53 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
         )
     }
 
+    class InteractionTargetCache(
+        var initialized: Boolean = false,
+        var shown: Boolean = false,
+        var orbShown: Boolean = false,
+        var anchorActive: Boolean = false,
+        var hudPanel: Entity? = null,
+        var environmentPanel: Entity? = null,
+        var showEnvironment: Boolean = false,
+        var anchorPanel: Entity? = null,
+        var subtitleShown: Boolean? = null,
+        var subtitlePanel: Entity? = null,
+        var lastHudStatus: String? = null,
+        var lastAnchorStatus: String? = null,
+        var lastSubtitleStatus: String? = null,
+    )
+    val targetCache = remember { InteractionTargetCache() }
+
     fun syncInteractionTargets(shown: Boolean, orbShown: Boolean, anchorActive: Boolean) {
-        hudEntity.enabled = shown
-        hudPanelEntityRef?.enabled = shown
-        hudAnchorColliderEntity.enabled = anchorActive
-        anchorPanelEntityRef?.enabled = anchorActive
+        val hudPanel = hudPanelEntityRef
+        val environmentPanel = environmentPanelEntityRef
+        val anchorPanel = anchorPanelEntityRef
+        if (targetCache.initialized &&
+            targetCache.shown == shown &&
+            targetCache.orbShown == orbShown &&
+            targetCache.anchorActive == anchorActive &&
+            targetCache.environmentPanel === environmentPanel &&
+            targetCache.showEnvironment == showEnvironment &&
+            targetCache.hudPanel === hudPanel &&
+            targetCache.anchorPanel === anchorPanel
+        ) {
+            return
+        }
+        targetCache.initialized = true
+        targetCache.shown = shown
+        targetCache.orbShown = orbShown
+        targetCache.anchorActive = anchorActive
+        targetCache.environmentPanel = environmentPanel
+        targetCache.showEnvironment = showEnvironment
+        targetCache.hudPanel = hudPanel
+        targetCache.anchorPanel = anchorPanel
+
+        if (hudEntity.selfEnabled != shown) hudEntity.enabled = shown
+        val showHud = shown && !showEnvironment
+        hudPanel?.let { if (it.selfEnabled != showHud) it.enabled = showHud }
+        environmentPanel?.let { if (it.selfEnabled != showEnvironment) it.enabled = showEnvironment }
+        if (hudAnchorColliderEntity.selfEnabled != anchorActive) hudAnchorColliderEntity.enabled = anchorActive
+        anchorPanel?.let { if (it.selfEnabled != anchorActive) it.enabled = anchorActive }
         if (anchorActive) {
             if (!hudAnchorColliderEntity.components.has(InteractableComponent::class.java)) {
                 hudAnchorColliderEntity.components.set(InteractableComponent())
@@ -436,10 +540,10 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
             lockOrbEntity.components.remove(InteractableComponent::class.java)
         }
 
-        // 360° tap-catcher cube is active whenever BOTH the progress bar and 3D lock orb
-        // are hidden: tapping anywhere wakes the HUD if unlocked, or ONLY the 3D lock orb if locked.
-        val tapCatcherActive = !shown && !orbShown
-        tapCatcherEntity.enabled = tapCatcherActive
+        // The distant shell loses the hit test to the video controls and grip.
+        // Keep it out of the way of settings, the room picker and the lock orb.
+        val tapCatcherActive = !orbShown && (!shown || anchorActive)
+        if (tapCatcherEntity.selfEnabled != tapCatcherActive) tapCatcherEntity.enabled = tapCatcherActive
         if (tapCatcherActive) {
             if (!tapCatcherEntity.components.has(InteractableComponent::class.java)) {
                 tapCatcherEntity.components.set(InteractableComponent())
@@ -469,39 +573,105 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
     ) { state.stageSurface(isDirectVr) }
     val (surfaceW, surfaceH) = surface
     val effectiveFormat = state.effectiveFormat()
+    // Stereo2D3DRenderer already composites mono & AI-3D subtitles directly onto the video surface;
+    // keep the separate Stage subtitle AttachmentPanel only for VR180/360, native SBS/OU, and MV-HEVC.
+    val showsStageSubtitlePanel = (stereoEngine == null || isDirectVr || effectiveFormat.stereo != StereoMode.MONO) &&
+        hasSubtitle
     val dimensionMode = if (state.ai2dTo3dActive) {
         VideoDimensionMode.SIDE_BY_SIDE
     } else {
         effectiveFormat.toDimensionMode()
     }
     val stereoDisplay = state.ai2dTo3dActive || effectiveFormat.stereo != StereoMode.MONO
+
+    // Hold the active environment & seat steady while a newly chosen environment's GLB streams in,
+    // then swap room + screen mesh + seat pose together on a single Main-thread frame with zero jump.
+    val sceneEntryMs = remember { android.os.SystemClock.elapsedRealtime() }
+    var firstRoomSettled by remember { mutableStateOf(false) }
+    var activeCinemaEnv by remember { mutableStateOf(state.immersiveEnvironment) }
+    var activeCinemaSeat by remember { mutableStateOf(state.currentImmersiveSeat) }
+    val latestState by rememberUpdatedState(state)
+    val latestTargetSeat by rememberUpdatedState(state.currentImmersiveSeat)
+    val latestBrightness by rememberUpdatedState(state.brightness)
+    val latestLightIntensity by rememberUpdatedState(state.screenLightIntensity)
+    val meshState = remember(state, activeCinemaEnv) {
+        if (state.immersiveEnvironment == activeCinemaEnv) state else state.copy(immersiveEnvironment = activeCinemaEnv)
+    }
+
+    fun meshKeyFor(targetState: PlayerUiState, env: ImmersiveEnvironment): String {
+        val aspectKey = (targetState.eyeAspect() * 1000f).roundToInt()
+        return "${targetState.backendGeneration}:${targetState.effectiveFormat().name}:" +
+            "${targetState.vrProjection.name}:${targetState.vrFov}:${targetState.vrScreenDistance}:" +
+            "${targetState.screenScale}:$aspectKey:${targetState.ai2dTo3dActive}:${env.id}"
+    }
+
+    fun syncVideoAndRoomPose(
+        env: ImmersiveEnvironment = activeCinemaEnv,
+        seat: com.qiaokes.fntv.spatial.domain.model.ImmersiveSeat = activeCinemaSeat,
+    ) {
+        if (!isVr) {
+            cinemaRig.applyPose(
+                environment = env,
+                seat = seat,
+                videoEntity = videoEntity,
+                stageEyeHeight = STAGE_EYE_HEIGHT,
+            )
+        } else {
+            cinemaRig.resetPoseForVr(
+                videoEntity = videoEntity,
+                stageEyeHeight = STAGE_EYE_HEIGHT,
+            )
+        }
+    }
+
     var lastAppliedMeshKey by remember { mutableStateOf("") }
-    val currentMeshKey = "${state.backendGeneration}:${effectiveFormat.name}:${state.vrProjection.name}:" +
-        "${state.vrFov}:${state.vrScreenDistance}:${state.screenScale}:${state.videoWidth}x${state.videoHeight}:" +
-        "${state.ai2dTo3dActive}"
+    val currentMeshKey = meshKeyFor(meshState, activeCinemaEnv)
+
+    fun hotSwapVideoMeshIfNeeded(
+        targetState: PlayerUiState,
+        targetKey: String,
+        prepared: MeshResource? = null,
+    ): Boolean {
+        if (targetKey == lastAppliedMeshKey) return false
+        val video = videoEntity.components[VideoComponent::class.java]
+        val legacy = if (video == null) videoEntity.components[VideoPlayerComponent::class.java] else null
+        if (video == null && legacy == null) return false
+        val newMesh = prepared ?: buildVideoMesh(targetState)
+        try {
+            if (video != null) video.setMesh(newMesh) else checkNotNull(legacy).setMesh(newMesh)
+        } catch (error: Throwable) {
+            // The caller owns prepared meshes up to the successful bind.
+            if (prepared == null) runCatching { newMesh.close() }
+            throw error
+        }
+        lastAppliedMeshKey = targetKey
+        return true
+    }
 
     DisposableEffect(
         state.ai2dTo3dActive,
         state.backendGeneration,
         player,
         stereoEngine,
-        plan.itemGuid,
+        plan?.itemGuid,
         isVr,
         dimensionMode,
         stereoDisplay,
         surface.surfaceKeyW,
         surface.surfaceKeyH,
     ) {
-        val spec = buildVideoSpec(state)
+        if (plan == null) {
+            // Release only the old display components. SpatialView still owns the
+            // room, light probe, seat layouts and HUD while the next item resolves.
+            videoEntity.components.remove(VideoComponent::class.java)
+            videoEntity.components.remove(VideoPlayerComponent::class.java)
+            lastAppliedMeshKey = ""
+            return@DisposableEffect onDispose { }
+        }
+        handoff.showingCinema = !isVr
+        val spec = buildVideoSpec(meshState)
         lastAppliedMeshKey = currentMeshKey
-        videoEntity.components.set(
-            TransformComponent().apply {
-                setPosition(
-                    if (isVr) Vector3(0f, STAGE_EYE_HEIGHT, 0f)
-                    else Vector3(0f, 0.15f, -3.0f),
-                )
-            },
-        )
+        syncVideoAndRoomPose()
         var ownedSrt: SurfaceRenderTexture? = null
         var ownedSurface: android.view.Surface? = null
 
@@ -546,31 +716,146 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
         }
     }
 
-    // Hot-swap only the mesh when FOV, distance, projection, aspect, or cinema
-    // scale changes so the bound video surface and playback never interrupt.
+    // Hot-swap only the mesh when FOV, distance, projection, or eye aspect ratio
+    // changes so the bound video surface and playback never interrupt.
     LaunchedEffect(currentMeshKey) {
-        if (currentMeshKey == lastAppliedMeshKey) return@LaunchedEffect
-        val newMesh = buildVideoMesh(state)
-        val swapped = videoEntity.components[VideoComponent::class.java]?.let {
-            it.setMesh(newMesh)
-            true
-        } ?: videoEntity.components[VideoPlayerComponent::class.java]?.let {
-            it.setMesh(newMesh)
-            true
-        } ?: false
-        if (swapped) {
-            lastAppliedMeshKey = currentMeshKey
+        if (plan == null) return@LaunchedEffect
+        if (hotSwapVideoMeshIfNeeded(meshState, currentMeshKey)) {
             Log.i(
                 TAG,
-                "Stage hot-swapped mesh format=$effectiveFormat proj=${state.vrProjection} " +
-                    "fov=${state.vrFov} dist=${state.vrScreenDistance}",
+                "Stage hot-swapped mesh format=$effectiveFormat env=${activeCinemaEnv.id} " +
+                    "proj=${state.vrProjection} fov=${state.vrFov} dist=${state.vrScreenDistance}",
             )
+        }
+    }
+
+    // Load / swap the 3D immersive cinema architecture asynchronously, then commit
+    // room model + screen mesh + seat pose together on ONE single Main-thread frame.
+    LaunchedEffect(isVr, state.immersiveEnvironment, handoff.exiting) {
+        if (handoff.exiting) return@LaunchedEffect
+        val active = !isVr
+        cinemaRig.setVisible(active)
+        if (active) {
+            // A rapid second selection can cancel the preceding dip mid-frame.
+            // Restore the live room while the next assets are being prepared.
+            cinemaRig.fadeRoom(reveal = true, curtain = curtain)
+            val targetEnv = state.immersiveEnvironment
+            if (activeCinemaEnv == targetEnv) {
+                activeCinemaSeat = latestTargetSeat
+                syncVideoAndRoomPose(targetEnv, latestTargetSeat)
+            }
+            var pendingMesh: MeshResource? = null
+            var pendingKey: String? = null
+            try {
+                val loaded = cinemaRig.loadEnvironment(targetEnv) {
+                    // Allocate the new screen before the light dip. Entity changes
+                    // must stay together on Main, after the last possible suspension.
+                    val snapshot = latestState.copy(immersiveEnvironment = targetEnv)
+                    pendingKey = meshKeyFor(snapshot, targetEnv)
+                    if (pendingKey != lastAppliedMeshKey) {
+                        withContext(Dispatchers.IO) { pendingMesh = buildVideoMesh(snapshot) }
+                    }
+                    if (handoff.revealed && !handoff.exiting) cinemaRig.fadeRoom(reveal = false, curtain = curtain)
+                }
+                if (loaded) {
+                    val targetSeat = latestTargetSeat
+                    val targetState = latestState.copy(immersiveEnvironment = targetEnv)
+                    val targetKey = meshKeyFor(targetState, targetEnv)
+                    // The aspect may have changed while a new track was being decoded.
+                    val compatible = pendingMesh?.takeIf { pendingKey == targetKey }
+                    if (hotSwapVideoMeshIfNeeded(targetState, targetKey, compatible) && compatible != null) {
+                        pendingMesh = null
+                    }
+                    cinemaRig.applyPose(targetEnv, targetSeat, videoEntity, STAGE_EYE_HEIGHT)
+                    activeCinemaEnv = targetEnv
+                    activeCinemaSeat = targetSeat
+                }
+            } finally {
+                // Superseded or unbound screen resources have no owning component.
+                runCatching { pendingMesh?.close() }
+            }
+            // Keep a failed GLB from blocking the independent video surface.
+            firstRoomSettled = true
+            // Also reveal the previous room if a late swap failed.
+            cinemaRig.fadeRoom(reveal = true, curtain = curtain)
+        } else {
+            syncVideoAndRoomPose()
+        }
+        cinemaRig.releaseRetiredRoom()
+    }
+
+    LaunchedEffect(stereoEngine, isVr, firstRoomSettled, handoff.exiting, state.error != null) {
+        if (handoff.exiting) return@LaunchedEffect
+        val entering = !handoff.revealed
+        if (!entering && stereoEngine?.needsFirstRoom != true) return@LaunchedEffect
+        if (!isVr && !firstRoomSettled && state.error == null) {
+            // A load finishing normally restarts this effect immediately. Even a
+            // stalled GLB must eventually reveal the independent player and Back.
+            delay(2_700L)
+        }
+        if (stereoEngine != null && state.error == null) {
+            // A new UHD decoder can attach to an already revealed room. Let the
+            // first frame reach its full-size surface before starting the clock.
+            if (!entering && !isVr && !state.locked) {
+                hudVisible = true
+                hudInteraction++
+            }
+            withTimeoutOrNull(900L) { stereoEngine.awaitFirstOutput() }
+        }
+        if (entering && state.error == null) {
+            // During a cold wake the Stage can tick well before the compositor
+            // consumes it. Overlap this interval with the room and poster load.
+            if (!isVr && sceneEntryMs - android.os.Process.getStartElapsedRealtime() < 4_000L) {
+                delay((sceneEntryMs + 2_100L - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+            }
+        }
+        if (entering) {
+            Log.i(TAG, "Cinema entrance fade started")
+            curtain?.fade(reveal = true)
+            handoff.revealed = true
+            Log.i(TAG, "Cinema entrance revealed")
+        }
+        stereoEngine?.onFirstRoomReady()
+        if (!handoff.exiting && latestState.shouldUseStage) controller.finishCinemaTransfer()
+    }
+
+    // Instant zero-latency viewing seat teleport within the active immersive environment
+    // (single-matrix rootEntity transform write; screen stays rigidly locked to frame).
+    LaunchedEffect(isVr, state.immersiveEnvironment, state.immersiveSeatId, activeCinemaEnv) {
+        if (!isVr && state.immersiveEnvironment == activeCinemaEnv) {
+            val nextSeat = state.currentImmersiveSeat
+            activeCinemaSeat = nextSeat
+            cinemaRig.applyPose(activeCinemaEnv, nextSeat, videoEntity, STAGE_EYE_HEIGHT)
+        }
+    }
+
+    // Instant zero-latency environment ambient brightness dimming (zero GPU overhead).
+    LaunchedEffect(state.immersiveEnvBrightness) {
+        cinemaRig.setEnvironmentBrightness(state.immersiveEnvBrightness)
+    }
+
+    // Real-time screen-light bounce onto the 3D theater surfaces (~20 Hz, delta-skipped JNI).
+    LaunchedEffect(isVr, activeCinemaEnv, stereoEngine, plan == null) {
+        if (isVr || plan == null) return@LaunchedEffect
+        val fallbackNeutral = stereoEngine == null
+        while (true) {
+            cinemaRig.updateScreenBounce(
+                sample = controller.ambientLight.value,
+                environment = activeCinemaEnv,
+                brightness = latestBrightness,
+                intensityScale = latestLightIntensity,
+                fallbackNeutral = fallbackNeutral,
+                aspect = latestState.eyeAspect(),
+            )
+            delay(50L)
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            videoEntity.destroy()
+            handoff.showingCinema = false
+            runCatching { videoEntity.destroy() }
+            cinemaRig.dispose()
             hudAnchorColliderEntity.destroy()
             lockOrbRig.dispose()
             hudEntity.destroy()
@@ -589,14 +874,15 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
         }
     }
 
-    LaunchedEffect(hasSubtitle) {
-        subtitleEntity.enabled = hasSubtitle
+    LaunchedEffect(showsStageSubtitlePanel) {
+        subtitleEntity.enabled = showsStageSubtitlePanel
     }
 
-    LaunchedEffect(hudVisible, state.locked, anchorDragging, hudInteraction, state.playing, state.panel) {
+    LaunchedEffect(hudVisible, state.locked, anchorDragging, timelineScrubbing, hudInteraction, state.playing, state.panel) {
         if (hudVisible &&
             !state.locked &&
             !anchorDragging &&
+            !timelineScrubbing &&
             state.playing &&
             state.panel == PlayerPanel.CONTROLS
         ) {
@@ -618,12 +904,33 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
         }
     }
 
-    LaunchedEffect(hudShown, lockOrbShown, anchorColliderActive) {
+    LaunchedEffect(hudShown, lockOrbShown, anchorColliderActive, showEnvironment) {
         syncInteractionTargets(
             shown = hudShown,
             orbShown = lockOrbShown,
             anchorActive = anchorColliderActive,
         )
+    }
+
+    // Only a layout change moves the row. The HUD parent supplies the pose
+    // during an anchor drag, and transport ticks never re-enter these effects.
+    LaunchedEffect(timelinePanelEntityRef, timelineBounds, hudWidthM, hudHeightM, anchorColliderActive) {
+        val panel = timelinePanelEntityRef ?: return@LaunchedEffect
+        val slot = timelineBounds
+        if (!anchorColliderActive || slot == null) {
+            panel.enabled = false
+            return@LaunchedEffect
+        }
+        val transform = panel.components[TransformComponent::class.java]
+            ?: TransformComponent().also { panel.components.set(it) }
+        transform.setPosition(
+            Vector3(slot.normCenterX * hudWidthM, slot.normCenterY * hudHeightM, TIMELINE_Z_OFFSET),
+        )
+        if (!panel.selfEnabled) panel.enabled = true
+    }
+
+    LaunchedEffect(timelinePanelEntityRef, timelineStatus) {
+        timelinePanelEntityRef?.updateAccessibilityValue(timelineStatus)
     }
 
     LaunchedEffect(anchorBounds, hudWidthM, hudHeightM, anchorDragging) {
@@ -741,7 +1048,17 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
                     context = context,
                     targetedToEntity = TargetEntity.hit(tapCatcherEntity),
                 ) { tapValue ->
-                    wakeOverlayOnTap("tap-${tapValue.interactionKind}")
+                    if (latestHudVisible && !latestLocked) {
+                        // Only a completed tap on the backdrop can dismiss the bar.
+                        // The Activity bridge also observes DOWN for a wake pinch.
+                        if (CinemaHandoff.canDismissControls(
+                                latestController.state.value, anchorDragging, timelineScrubbing,
+                                SystemClock.elapsedRealtime() - lastOverlayWakeAtMs[0],
+                            )
+                        ) hideHud()
+                    } else {
+                        wakeOverlayOnTap("tap-${tapValue.interactionKind}")
+                    }
                 }
             }
             .pointerInput(context, tapCatcherEntity) {
@@ -762,11 +1079,20 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
                 size = hudSize,
                 alignment = AttachmentPanelComponent.Alignment.CENTER,
             ) {
+                // The entity and its input targets are disabled together. Retain
+                // the controls so auto-hide doesn't discard the entire layout on
+                // a single display frame. Their telemetry stops while hidden.
+                if (!hudShown && state.panel != PlayerPanel.CONTROLS) return@AttachmentPanel
+                val controlsVisible = hudShown && !showEnvironment
+                val panelState = if (controlsVisible) state else remember(state.plan) {
+                    state.copy(panel = PlayerPanel.CONTROLS, subtitleBitmap = null)
+                }
                 PlayerHud(
-                    state = state,
+                    state = panelState,
                     controller = controller,
-                    onExit = onClose,
+                    onExit = handoff::requestExit,
                     onInteraction = { hudInteraction++ },
+                    controlsVisible = controlsVisible,
                     isAnchorDragging = anchorDragging,
                     onAnchorBoundsChanged = { bounds ->
                         anchorBounds = bounds
@@ -781,6 +1107,51 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
                     onLockBoundsChanged = { bounds ->
                         lockBounds = bounds
                     },
+                    onTimelineBoundsChanged = if (timelinePanelEntityRef == null) null else { bounds ->
+                        timelineBounds = bounds
+                    },
+                )
+            }
+            // Compose the room picker while the room loads. Switching panels now
+            // swaps their visibility without laying out both trees in one frame.
+            // If the SDK omits the attachment, PlayerHud still serves it inline.
+            AttachmentPanel(
+                id = "player-environment",
+                size = hudSize,
+                alignment = AttachmentPanelComponent.Alignment.CENTER,
+            ) {
+                if (isVr && !showEnvironment) return@AttachmentPanel
+                val pickerState = if (showEnvironment) state else remember {
+                    PlayerUiState(
+                        panel = PlayerPanel.ENVIRONMENT,
+                        immersiveEnvironment = state.immersiveEnvironment,
+                        immersiveSeatId = state.immersiveSeatId,
+                        immersiveEnvBrightness = state.immersiveEnvBrightness,
+                        screenLightIntensity = state.screenLightIntensity,
+                    )
+                }
+                PlayerHud(
+                    state = pickerState,
+                    controller = controller,
+                    onInteraction = { hudInteraction++ },
+                    controlsVisible = false,
+                )
+            }
+            // A progress tick should only publish the timeline surface, not the
+            // entire HUD with all its text, controls and hover targets.
+            AttachmentPanel(
+                id = "player-timeline",
+                size = timelineSize,
+                alignment = AttachmentPanelComponent.Alignment.CENTER,
+            ) {
+                if (!anchorColliderActive || timelinePanelEntityRef == null) return@AttachmentPanel
+                DisposableEffect(Unit) {
+                    onDispose { timelineScrubbing = false }
+                }
+                PlaybackTimeline(
+                    controller,
+                    hasPlan = state.plan != null,
+                    onScrubbingChanged = { timelineScrubbing = it },
                 )
             }
             AttachmentPanel(
@@ -800,6 +1171,9 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
                 size = subtitleSize,
                 alignment = AttachmentPanelComponent.Alignment.CENTER,
             ) {
+                // For normal cinema the GPU composites subtitles into the
+                // movie. Do not lay out a duplicate invisible bitmap/text panel.
+                if (!showsStageSubtitlePanel) return@AttachmentPanel
                 val bitmap = state.subtitleBitmap
                 val scale = state.subtitleSettings.fontScale
                 if (bitmap != null) {
@@ -815,11 +1189,11 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
             }
         },
         initial = { content, attachments ->
-            videoEntity.components[TransformComponent::class.java]?.setPosition(
-                if (isVr) Vector3(0f, STAGE_EYE_HEIGHT, 0f)
-                else Vector3(0f, 0.15f, -3.0f),
-            )
-            content.addEntity(videoEntity)
+            cinemaRig.attachVideoEntity(videoEntity)
+            content.addEntity(cinemaRig.rootEntity)
+            content.addEntity(cinemaRig.stageIblEntity)
+            curtain?.let { content.addEntity(it.entity) }
+            syncVideoAndRoomPose()
             controller.setSpatialAudioEntity(videoEntity)
             hudEntity.placeFacingViewer(hudDrag.position)
             val hudPanel = attachments.entity("player-hud")
@@ -833,6 +1207,30 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
                 )
                 // Button actions belong to the native PlayerHud controls.
                 content.setAccessibilityActions(hudPanel, "player.stage.controls") {}
+            }
+            attachments.entity("player-environment")?.let { panel ->
+                panel.enabled = false
+                hudEntity.addChild(panel)
+                panel.components.set(
+                    AccessibilityComponent(label = "沉浸环境", value = "选择影院与座位，调节灯光").apply {
+                        isAccessibilityElement = true
+                    },
+                )
+                content.setAccessibilityActions(panel, "player.stage.environment") {}
+                environmentPanelEntityRef = panel
+            }
+            val timelinePanel = attachments.entity("player-timeline")
+            if (timelinePanel != null) {
+                timelinePanel.enabled = false
+                hudEntity.addChild(timelinePanel)
+                timelinePanel.components.set(
+                    AccessibilityComponent(label = "播放时间轴", value = timelineStatus).apply {
+                        isAccessibilityElement = true
+                    },
+                )
+                // The Compose seek bar owns setProgress and its current time.
+                content.setAccessibilityActions(timelinePanel, "player.stage.timeline") {}
+                timelinePanelEntityRef = timelinePanel
             }
             content.addEntity(hudEntity)
             // A moving parent feeds its inverse motion back into local drag events.
@@ -876,9 +1274,9 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
                     AnchorComponent.TrackingMode.CONTINUOUS,
                 ),
             )
-            val wallSpan = 4.4f
+            val wallSpan = 24.4f
             val wallThick = 0.08f
-            val wallDist = 2.0f
+            val wallDist = 12.0f
             tapCatcherEntity.components.set(
                 CollisionComponent(
                     collisionShape = listOf(
@@ -924,15 +1322,35 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, onCl
         },
         update = { _, attachments ->
             val hudPanel = attachments.entity("player-hud")
-            if (hudPanel != null) hudPanelEntityRef = hudPanel
-            hudPanel?.enabled = hudShown
+            if (hudPanel != null && hudPanelEntityRef !== hudPanel) hudPanelEntityRef = hudPanel
             val anchorPanel = attachments.entity("player-hud-anchor")
-            if (anchorPanel != null) anchorPanelEntityRef = anchorPanel
+            if (anchorPanel != null && anchorPanelEntityRef !== anchorPanel) anchorPanelEntityRef = anchorPanel
             val subtitlePanel = attachments.entity("player-subtitle")
-            subtitlePanel?.enabled = hasSubtitle
-            hudPanel?.updateAccessibilityValue(hudStatus)
-            anchorPanel?.updateAccessibilityValue(anchorStatus)
-            subtitlePanel?.updateAccessibilityValue(subtitleStatus)
+            val subtitleReplaced = targetCache.subtitlePanel !== subtitlePanel
+            if (subtitleReplaced || targetCache.subtitleShown != showsStageSubtitlePanel) {
+                targetCache.subtitlePanel = subtitlePanel
+                targetCache.subtitleShown = showsStageSubtitlePanel
+                if (subtitleEntity.selfEnabled != showsStageSubtitlePanel) {
+                    subtitleEntity.enabled = showsStageSubtitlePanel
+                }
+                subtitlePanel?.let {
+                    if (it.selfEnabled != showsStageSubtitlePanel) it.enabled = showsStageSubtitlePanel
+                }
+            }
+            // A new subtitle cue can invalidate SpatialView.update. Only query
+            // native accessibility components if their displayed value changed.
+            if (targetCache.hudPanel !== hudPanel || targetCache.lastHudStatus != hudStatus) {
+                hudPanel?.updateAccessibilityValue(hudStatus)
+                targetCache.lastHudStatus = hudStatus
+            }
+            if (targetCache.anchorPanel !== anchorPanel || targetCache.lastAnchorStatus != anchorStatus) {
+                anchorPanel?.updateAccessibilityValue(anchorStatus)
+                targetCache.lastAnchorStatus = anchorStatus
+            }
+            if (subtitleReplaced || targetCache.lastSubtitleStatus != subtitleStatus) {
+                subtitlePanel?.updateAccessibilityValue(subtitleStatus)
+                targetCache.lastSubtitleStatus = subtitleStatus
+            }
             syncInteractionTargets(
                 shown = hudShown,
                 orbShown = lockOrbShown,

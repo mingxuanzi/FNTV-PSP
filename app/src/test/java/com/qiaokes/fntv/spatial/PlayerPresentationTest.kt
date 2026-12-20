@@ -48,7 +48,7 @@ class PlayerPresentationTest {
         assertFalse(initial.nativeStereoContent)
         for (format in VideoFormat.flatStereoOptions()) {
             val video = base.copy(format = format)
-            assertFalse(video.shouldUseStage)
+            assertTrue(video.shouldUseStage)
             assertTrue(video.windowState(null, null).nativeStereoContent)
         }
     }

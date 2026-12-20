@@ -55,6 +55,7 @@ import com.qiaokes.fntv.spatial.domain.model.SuperResolutionMode
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal enum class PlaybackErrorKind {
@@ -301,6 +302,19 @@ internal class Stereo2D3DPlaybackEngine(
     private val spatialAudio = PicoSpatialAudioOutput()
     @Volatile private var spatialAudioEnabled: Boolean = false
     private var preparedNotified = false
+    // Prepare and render the poster frame while the Stage uploads the first room.
+    // Only the transport clock waits. Rebinding a surface or changing seats must
+    // never re-arm this, and a user's pause always takes precedence over autoplay.
+    private val firstDirectFrame = CompletableDeferred<Unit>()
+
+    /** Confirm that the poster reached the Stage output, not just the decoder input. */
+    suspend fun awaitFirstOutput() {
+        if (directSurfaceMode) firstDirectFrame.await() else renderer.awaitFirstOutput()
+    }
+
+    private var waitingForFirstRoom = false
+    val needsFirstRoom: Boolean get() = waitingForFirstRoom
+    private val firstRoomTimeout = Runnable { onFirstRoomReady() }
     private var pendingSeekMs: Long = -1L
     private var embeddedSubtitleRequest = EmbeddedSubtitleRequest()
     @Volatile private var subtitleSettings = SubtitleSettings()
@@ -342,12 +356,19 @@ internal class Stereo2D3DPlaybackEngine(
         vrClarityStrength: Float = 0f,
         directDataSourceFactory: DataSource.Factory? = null,
         subtitleSettings: SubtitleSettings = SubtitleSettings(),
+        initialVideoWidth: Int = 0,
+        initialVideoHeight: Int = 0,
+        waitForEntrance: Boolean = false,
     ) {
         this.subtitleSettings = subtitleSettings
         this.directSurfaceMode = directSurfaceMode
         this.vrFastPathMode = !directSurfaceMode && vrFastPath
         this.spatialAudioEnabled = spatialAudioEnabled
         spatialAudio.enabled = spatialAudioEnabled
+        // A zero-copy VR decoder can be ready well before the Stage supplies its
+        // surface. Keep the transport stopped through the same reveal as flat video.
+        waitingForFirstRoom = waitForEntrance ||
+            (!directSurfaceMode && !vrFastPath && (initialVideoWidth >= 3840 || initialVideoHeight >= 2160))
         if (directSurfaceMode) {
             // Zero-copy 8K VR180/VR360 mode: MediaCodec decodes directly onto
             // PICO's SurfaceRenderTexture without any intermediate GL copy or
@@ -378,6 +399,11 @@ internal class Stereo2D3DPlaybackEngine(
         }
 
         rendererStarted.set(true)
+        if (initialVideoWidth > 0 && initialVideoHeight > 0) {
+            videoWidth = initialVideoWidth
+            videoHeight = initialVideoHeight
+            renderer.updateSourceVideoSize(initialVideoWidth, initialVideoHeight)
+        }
         renderer.superResolutionMode = if (vrFastPath) SuperResolutionMode.OFF else superResolutionMode
         renderer.vrClarityStrength = if (vrFastPath) vrClarityStrength.coerceIn(0f, 1.5f) else 0f
         renderer.videoBrightness = brightness.coerceIn(0.25f, 1.60f)
@@ -476,9 +502,9 @@ internal class Stereo2D3DPlaybackEngine(
             sourceBitDepthHint = sourceBitDepthHint,
             spatialAudioEnabled = spatialAudioEnabled,
             spatialAudioProvider = spatialAudio.audioTrackProvider(),
-            onToneMapResolved = { mode, description ->
+            onToneMapResolved = { mode, description, bitDepth ->
                 if (!directSurfaceMode && rendererStarted.get()) {
-                    renderer.updateToneMapMode(mode)
+                    renderer.updateToneMapMode(mode, bitDepth)
                 }
                 mainHandler.post {
                     if (!released.get()) {
@@ -518,6 +544,11 @@ internal class Stereo2D3DPlaybackEngine(
             )
             .build()
 
+        // Establish the session before prepare(). A late session ID replaces
+        // AudioTrack and discards PCM already queued behind the Stage reveal.
+        val sessionId = Util.generateAudioSessionIdV21(appContext)
+        if (sessionId > 0) player.setAudioSessionId(sessionId)
+
         // Keyframe-aligned seeking avoids decoding 100-300 discarded 4K/8K frames
         // on every progress-bar drag, delivering instant <150ms seeks over LAN.
         player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
@@ -536,6 +567,10 @@ internal class Stereo2D3DPlaybackEngine(
             .build()
 
         player.addListener(object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                if (directSurfaceMode) firstDirectFrame.complete(Unit)
+            }
+
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (released.get()) return
                 if (videoSize.width > 0 && videoSize.height > 0) {
@@ -581,11 +616,7 @@ internal class Stereo2D3DPlaybackEngine(
                 if (released.get()) return
                 when (playbackState) {
                     Player.STATE_READY -> {
-                        val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
-                        if (!preparedNotified) {
-                            preparedNotified = true
-                            listener.onPrepared(dur, videoWidth, videoHeight)
-                        }
+                        notifyPreparedWhenReady(player)
                         if (pendingSeekMs >= 0L) {
                             pendingSeekMs = -1L
                             listener.onSeekCompleted()
@@ -628,7 +659,7 @@ internal class Stereo2D3DPlaybackEngine(
             player.seekTo(startPositionMs)
         }
         player.prepare()
-        val autoPlay = desiredPlayWhenReady
+        val autoPlay = desiredPlayWhenReady && !waitingForFirstRoom
         player.playWhenReady = autoPlay
         exoPlayer = player
         if (autoPlay) {
@@ -642,10 +673,40 @@ internal class Stereo2D3DPlaybackEngine(
         )
     }
 
+    private fun notifyPreparedWhenReady(player: ExoPlayer) {
+        if (waitingForFirstRoom || preparedNotified || player.playbackState != Player.STATE_READY) return
+        preparedNotified = true
+        val duration = player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+        listener.onPrepared(duration, videoWidth, videoHeight)
+    }
+
+    /** Called on Main after the room and its screen are attached, or on a load failure. */
+    fun onFirstRoomReady() {
+        if (!waitingForFirstRoom || released.get()) return
+        waitingForFirstRoom = false
+        mainHandler.removeCallbacks(firstRoomTimeout)
+        val player = exoPlayer ?: return // Still preparing the decoder. It will see the cleared flag.
+        notifyPreparedWhenReady(player)
+        if (desiredPlayWhenReady) player.play()
+    }
+
+    // Start the fallback only with a usable output. A slow system wake or a
+    // detached surface must not use up the opening seconds behind the launcher.
+    private fun updateFirstRoomTimeout() {
+        if (!waitingForFirstRoom || released.get()) return
+        val surface = if (directSurfaceMode) directOutputSurface else boundGlOutputSurface
+        if (surface?.isValid != true) {
+            mainHandler.removeCallbacks(firstRoomTimeout)
+        } else if (!mainHandler.hasCallbacks(firstRoomTimeout)) {
+            mainHandler.postDelayed(firstRoomTimeout, 3_500L)
+        }
+    }
+
     fun bindOutputSurface(surface: Surface?, width: Int, height: Int) {
         if (directSurfaceMode) {
             val apply = Runnable {
                 directOutputSurface = surface
+                updateFirstRoomTimeout()
                 val player = exoPlayer ?: return@Runnable
                 if (surface != null && surface.isValid) {
                     player.setVideoSurface(surface)
@@ -672,6 +733,7 @@ internal class Stereo2D3DPlaybackEngine(
         if (!rendererStarted.get()) return
         boundGlOutputSurface = surface
         renderer.setOutputSurface(surface, width, height)
+        mainHandler.post { updateFirstRoomTimeout() }
         val path = debugCapturePath
         if (surface != null && !path.isNullOrBlank() && !debugCaptureDone) {
             debugCaptureDone = true
@@ -691,6 +753,7 @@ internal class Stereo2D3DPlaybackEngine(
             val apply = Runnable {
                 if (directOutputSurface === expectedSurface) {
                     directOutputSurface = null
+                    updateFirstRoomTimeout()
                     exoPlayer?.clearVideoSurface(expectedSurface)
                 }
             }
@@ -712,6 +775,7 @@ internal class Stereo2D3DPlaybackEngine(
         if (!rendererStarted.get()) return
         if (boundGlOutputSurface === expectedSurface) {
             boundGlOutputSurface = null
+            mainHandler.post { updateFirstRoomTimeout() }
             renderer.setOutputSurface(null, 0, 0)
         }
     }
@@ -942,7 +1006,7 @@ internal class Stereo2D3DPlaybackEngine(
     fun play() {
         desiredPlayWhenReady = true
         mainHandler.post {
-            if (!released.get()) {
+            if (!released.get() && desiredPlayWhenReady && !waitingForFirstRoom) {
                 exoPlayer?.playWhenReady = true
                 exoPlayer?.play()
             }
@@ -1008,6 +1072,7 @@ internal class Stereo2D3DPlaybackEngine(
     fun release() {
         if (!released.compareAndSet(false, true)) return
         val releaseExo = Runnable {
+            mainHandler.removeCallbacks(firstRoomTimeout)
             runCatching {
                 exoPlayer?.stop()
                 exoPlayer?.clearVideoSurface()
@@ -1062,7 +1127,7 @@ internal class Stereo2D3DPlaybackEngine(
         private val sourceBitDepthHint: Int,
         private val spatialAudioEnabled: Boolean,
         private val spatialAudioProvider: DefaultAudioSink.AudioTrackProvider,
-        private val onToneMapResolved: (ToneMapMode, String) -> Unit,
+        private val onToneMapResolved: (ToneMapMode, String, Int) -> Unit,
     ) : DefaultRenderersFactory(context) {
         init {
             setExtensionRendererMode(EXTENSION_RENDERER_MODE_ON)
@@ -1204,7 +1269,7 @@ internal class Stereo2D3DPlaybackEngine(
         eventListener: VideoRendererEventListener,
         private val sourceColorTransferHint: String,
         private val sourceBitDepthHint: Int,
-        private val onToneMapResolved: (ToneMapMode, String) -> Unit,
+        private val onToneMapResolved: (ToneMapMode, String, Int) -> Unit,
     ) : MediaCodecVideoRenderer(
         context,
         codecAdapterFactory,
@@ -1317,7 +1382,12 @@ internal class Stereo2D3DPlaybackEngine(
                 "Resolved color pipeline: outTransfer=$outTransfer outStandard=$outStandard " +
                     "fmtTransfer=$formatTransfer -> mode=$mode ($desc)",
             )
-            onToneMapResolved(mode, desc)
+            // The picture menu's high-bit-depth switch only controls dithering.
+            // Resolve the actual input depth separately for the video sampler.
+            val bitDepth = format.colorInfo?.let {
+                if (it.lumaBitdepth == it.chromaBitdepth) it.lumaBitdepth else Format.NO_VALUE
+            } ?: Format.NO_VALUE
+            onToneMapResolved(mode, desc, bitDepth)
         }
     }
 
