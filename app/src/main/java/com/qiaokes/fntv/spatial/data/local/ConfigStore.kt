@@ -21,27 +21,25 @@ import org.json.JSONObject
  * preference file so the login flow is not permanently bricked, and record
  * that downgrade in the log.
  */
-class ConfigStore(context: Context) {
-    private val appContext = context.applicationContext
-    private val prefs: SharedPreferences = createSecurePreferences()
+class ConfigStore private constructor(
+    private val prefs: SharedPreferences,
+    private val playbackPrefs: SharedPreferences,
+    @Suppress("UNUSED_PARAMETER") marker: Unit,
+) {
+    constructor(context: Context) : this(
+        prefs = createSecurePreferences(context.applicationContext),
+        playbackPrefs = context.applicationContext.getSharedPreferences(PLAYBACK_PREFS, Context.MODE_PRIVATE),
+        marker = Unit,
+    )
 
-    private fun createSecurePreferences(): SharedPreferences {
-        return try {
-            val masterKey = MasterKey.Builder(appContext)
-                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                .build()
-            EncryptedSharedPreferences.create(
-                appContext,
-                SECURE_PREFS,
-                masterKey,
-                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-            )
-        } catch (error: Throwable) {
-            Log.e(TAG, "Keystore-backed preferences unavailable; using private fallback", error)
-            appContext.getSharedPreferences(FALLBACK_PREFS, Context.MODE_PRIVATE)
-        }
-    }
+    internal constructor(
+        securePrefs: SharedPreferences,
+        playbackPrefs: SharedPreferences,
+    ) : this(
+        prefs = securePrefs,
+        playbackPrefs = playbackPrefs,
+        marker = Unit,
+    )
 
     fun loadAccount(): AccountConfig? {
         val raw = prefs.getString(KEY_ACCOUNT, null) ?: return null
@@ -173,38 +171,95 @@ class ConfigStore(context: Context) {
         prefs.edit().putFloat(KEY_BRIGHTNESS, value.coerceIn(0.25f, 1.60f)).apply()
     }
 
-    fun getCinemaMode(): Boolean = prefs.getBoolean("player_cinema_enabled", true)
+    fun getCinemaMode(): Boolean = when {
+        playbackPrefs.contains(KEY_CINEMA_ENABLED) -> playbackPrefs.getBoolean(KEY_CINEMA_ENABLED, true)
+        prefs.contains(KEY_CINEMA_ENABLED) -> prefs.getBoolean(KEY_CINEMA_ENABLED, true)
+        else -> true
+    }
 
     fun setCinemaMode(enabled: Boolean) {
-        prefs.edit().putBoolean("player_cinema_enabled", enabled).apply()
+        playbackPrefs.edit().putBoolean(KEY_CINEMA_ENABLED, enabled).apply()
     }
 
-    fun getImmersiveEnvironmentId(): String =
-        prefs.getString(KEY_IMMERSIVE_ENVIRONMENT, "") ?: ""
+    fun getImmersiveEnvironmentId(): String = when {
+        playbackPrefs.contains(KEY_IMMERSIVE_ENVIRONMENT) ->
+            playbackPrefs.getString(KEY_IMMERSIVE_ENVIRONMENT, "") ?: ""
+        else -> prefs.getString(KEY_IMMERSIVE_ENVIRONMENT, "") ?: ""
+    }
 
     fun setImmersiveEnvironmentId(value: String) {
-        prefs.edit().putString(KEY_IMMERSIVE_ENVIRONMENT, value).apply()
+        playbackPrefs.edit().putString(KEY_IMMERSIVE_ENVIRONMENT, value).apply()
     }
 
-    fun getImmersiveSeatId(environmentId: String): String =
-        prefs.getString("${KEY_IMMERSIVE_SEAT_PREFIX}$environmentId", "") ?: ""
+    fun getImmersiveSeatId(environmentId: String): String {
+        val key = "${KEY_IMMERSIVE_SEAT_PREFIX}$environmentId"
+        return when {
+            playbackPrefs.contains(key) -> playbackPrefs.getString(key, "") ?: ""
+            else -> prefs.getString(key, "") ?: ""
+        }
+    }
 
     fun setImmersiveSeatId(environmentId: String, seatId: String) {
-        prefs.edit().putString("${KEY_IMMERSIVE_SEAT_PREFIX}$environmentId", seatId).apply()
+        playbackPrefs.edit().putString("${KEY_IMMERSIVE_SEAT_PREFIX}$environmentId", seatId).apply()
     }
 
-    fun getScreenLightIntensity(): Float =
-        prefs.getFloat(KEY_SCREEN_LIGHT_INTENSITY, 1.0f).coerceIn(0f, 1.5f)
-
-    fun setScreenLightIntensity(value: Float) {
-        prefs.edit().putFloat(KEY_SCREEN_LIGHT_INTENSITY, value.coerceIn(0f, 1.5f)).apply()
+    fun getScreenLightIntensity(environmentId: String? = null): Float {
+        val perEnvKey = environmentId?.takeIf { it.isNotBlank() }
+            ?.let { "${KEY_SCREEN_LIGHT_INTENSITY_PREFIX}$it" }
+        val raw = when {
+            perEnvKey != null && playbackPrefs.contains(perEnvKey) ->
+                playbackPrefs.getFloat(perEnvKey, 1.0f)
+            playbackPrefs.contains(KEY_SCREEN_LIGHT_INTENSITY) ->
+                playbackPrefs.getFloat(KEY_SCREEN_LIGHT_INTENSITY, 1.0f)
+            perEnvKey != null && prefs.contains(perEnvKey) ->
+                prefs.getFloat(perEnvKey, 1.0f)
+            prefs.contains(KEY_SCREEN_LIGHT_INTENSITY) ->
+                prefs.getFloat(KEY_SCREEN_LIGHT_INTENSITY, 1.0f)
+            else -> 1.0f
+        }
+        return raw.coerceIn(0f, 1.5f)
     }
 
-    fun getImmersiveEnvBrightness(): Float =
-        prefs.getFloat(KEY_IMMERSIVE_ENV_BRIGHTNESS, 1.0f).coerceIn(0.15f, 1.35f)
+    fun setScreenLightIntensity(value: Float, environmentId: String? = null) {
+        val clamped = value.coerceIn(0f, 1.5f)
+        val editor = playbackPrefs.edit().putFloat(KEY_SCREEN_LIGHT_INTENSITY, clamped)
+        if (!environmentId.isNullOrBlank()) {
+            editor.putFloat("${KEY_SCREEN_LIGHT_INTENSITY_PREFIX}$environmentId", clamped)
+        }
+        editor.apply()
+    }
 
-    fun setImmersiveEnvBrightness(value: Float) {
-        prefs.edit().putFloat(KEY_IMMERSIVE_ENV_BRIGHTNESS, value.coerceIn(0.15f, 1.35f)).apply()
+    fun getImmersiveEnvBrightness(environmentId: String? = null): Float {
+        val perEnvKey = environmentId?.takeIf { it.isNotBlank() }
+            ?.let { "${KEY_IMMERSIVE_ENV_BRIGHTNESS_PREFIX}$it" }
+        val raw = when {
+            perEnvKey != null && playbackPrefs.contains(perEnvKey) ->
+                playbackPrefs.getFloat(perEnvKey, 1.0f)
+            playbackPrefs.contains(KEY_IMMERSIVE_ENV_BRIGHTNESS) ->
+                playbackPrefs.getFloat(KEY_IMMERSIVE_ENV_BRIGHTNESS, 1.0f)
+            perEnvKey != null && prefs.contains(perEnvKey) ->
+                prefs.getFloat(perEnvKey, 1.0f)
+            prefs.contains(KEY_IMMERSIVE_ENV_BRIGHTNESS) ->
+                prefs.getFloat(KEY_IMMERSIVE_ENV_BRIGHTNESS, 1.0f)
+            else -> 1.0f
+        }
+        return raw.coerceIn(0.15f, 1.35f)
+    }
+
+    fun setImmersiveEnvBrightness(value: Float, environmentId: String? = null) {
+        val clamped = value.coerceIn(0.15f, 1.35f)
+        val editor = playbackPrefs.edit().putFloat(KEY_IMMERSIVE_ENV_BRIGHTNESS, clamped)
+        if (!environmentId.isNullOrBlank()) {
+            editor.putFloat("${KEY_IMMERSIVE_ENV_BRIGHTNESS_PREFIX}$environmentId", clamped)
+        }
+        editor.apply()
+    }
+
+    fun hasRequestedSpatialDataPermission(): Boolean =
+        playbackPrefs.getBoolean(KEY_SPATIAL_DATA_REQUESTED, false)
+
+    fun markSpatialDataPermissionRequested() {
+        playbackPrefs.edit().putBoolean(KEY_SPATIAL_DATA_REQUESTED, true).apply()
     }
 
     fun getHdrBrightness(): Float =
@@ -304,14 +359,18 @@ class ConfigStore(context: Context) {
 
     fun getVrHudPosition(): VrHudPosition {
         val home = VrHudPosition.Home
-        val position = if (prefs.contains(KEY_VR_HUD_POSITION_Z)) {
-            VrHudPosition(
+        val position = when {
+            playbackPrefs.contains(KEY_VR_HUD_POSITION_Z) -> VrHudPosition(
+                playbackPrefs.getFloat(KEY_VR_HUD_POSITION_X, home.x),
+                playbackPrefs.getFloat(KEY_VR_HUD_POSITION_Y, home.y),
+                playbackPrefs.getFloat(KEY_VR_HUD_POSITION_Z, home.z),
+            )
+            prefs.contains(KEY_VR_HUD_POSITION_Z) -> VrHudPosition(
                 prefs.getFloat(KEY_VR_HUD_POSITION_X, home.x),
                 prefs.getFloat(KEY_VR_HUD_POSITION_Y, home.y),
                 prefs.getFloat(KEY_VR_HUD_POSITION_Z, home.z),
             )
-        } else {
-            VrHudPosition.fromLegacy(
+            else -> VrHudPosition.fromLegacy(
                 prefs.getFloat(KEY_VR_HUD_X, 0f),
                 prefs.getFloat(KEY_VR_HUD_OFFSET, 0f),
             )
@@ -321,7 +380,7 @@ class ConfigStore(context: Context) {
 
     fun setVrHudPosition(position: VrHudPosition) {
         if (!position.isFinite) return
-        prefs.edit()
+        playbackPrefs.edit()
             .putFloat(KEY_VR_HUD_POSITION_X, position.x)
             .putFloat(KEY_VR_HUD_POSITION_Y, position.y)
             .putFloat(KEY_VR_HUD_POSITION_Z, position.z)
@@ -453,15 +512,38 @@ class ConfigStore(context: Context) {
         private const val TAG = "ConfigStore"
         private const val SECURE_PREFS = "fntv_secure_config"
         private const val FALLBACK_PREFS = "fntv_private_config"
+        internal const val PLAYBACK_PREFS = "fntv_playback_prefs"
+
+        private fun createSecurePreferences(appContext: Context): SharedPreferences {
+            return try {
+                val masterKey = MasterKey.Builder(appContext)
+                    .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                    .build()
+                EncryptedSharedPreferences.create(
+                    appContext,
+                    SECURE_PREFS,
+                    masterKey,
+                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+                )
+            } catch (error: Throwable) {
+                Log.e(TAG, "Keystore-backed preferences unavailable; using private fallback", error)
+                appContext.getSharedPreferences(FALLBACK_PREFS, Context.MODE_PRIVATE)
+            }
+        }
         private const val HISTORY_LIMIT = 12
         private const val KEY_ACCOUNT = "account_v1"
         private const val KEY_HISTORY = "login_history_v1"
         private const val KEY_VOLUME = "player_volume"
         private const val KEY_BRIGHTNESS = "player_brightness"
+        private const val KEY_CINEMA_ENABLED = "player_cinema_enabled"
         private const val KEY_IMMERSIVE_ENVIRONMENT = "player_immersive_environment"
         private const val KEY_IMMERSIVE_SEAT_PREFIX = "player_immersive_seat_"
         private const val KEY_SCREEN_LIGHT_INTENSITY = "player_screen_light_intensity"
+        private const val KEY_SCREEN_LIGHT_INTENSITY_PREFIX = "player_screen_light_intensity_"
         private const val KEY_IMMERSIVE_ENV_BRIGHTNESS = "player_immersive_env_brightness"
+        private const val KEY_IMMERSIVE_ENV_BRIGHTNESS_PREFIX = "player_immersive_env_brightness_"
+        private const val KEY_SPATIAL_DATA_REQUESTED = "spatial_data_permission_requested"
         private const val KEY_HDR_BRIGHTNESS = "player_hdr_brightness"
         private const val KEY_VIDEO_SATURATION = "player_video_saturation"
         private const val KEY_VIDEO_CONTRAST = "player_video_contrast"

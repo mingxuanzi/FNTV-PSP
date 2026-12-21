@@ -124,29 +124,39 @@ data class ImmersiveRootPose(
 
 /**
  * Computes the exact Stage transform for `environmentRootEntity` so that
- * `seat.(eyeX, eyeY, eyeZ)` maps to Stage `(0, stageEyeHeight, 0)` after
- * applying `rootYawDegrees` around +Y.
+ * `seat.(eyeX, eyeY, eyeZ)` maps to `(anchor.anchorX, anchor.eyeY, anchor.anchorZ)`
+ * after rotating around `+Y` by `anchor.yawRad + seat.rootYawDegrees`.
  */
 fun computeImmersiveRootPose(
     seat: ImmersiveSeat,
-    stageEyeHeight: Float = VrHudPosition.EYE_HEIGHT,
+    anchor: StageAnchorPose,
 ): ImmersiveRootPose {
-    val rad = (seat.rootYawDegrees.toDouble() * PI / 180.0).toFloat()
+    val rad = anchor.yawRad + (seat.rootYawDegrees.toDouble() * PI / 180.0).toFloat()
     val c = cos(rad)
     val s = sin(rad)
     val rotatedEyeX = seat.eyeX * c + seat.eyeZ * s
     val rotatedEyeZ = -seat.eyeX * s + seat.eyeZ * c
     val half = rad * 0.5f
     return ImmersiveRootPose(
-        posX = -rotatedEyeX,
-        posY = stageEyeHeight - seat.eyeY,
-        posZ = -rotatedEyeZ,
+        posX = anchor.anchorX - rotatedEyeX,
+        posY = anchor.eyeY - seat.eyeY,
+        posZ = anchor.anchorZ - rotatedEyeZ,
         qx = 0f,
         qy = sin(half),
         qz = 0f,
         qw = cos(half),
     )
 }
+
+/**
+ * Computes the exact Stage transform for `environmentRootEntity` so that
+ * `seat.(eyeX, eyeY, eyeZ)` maps to Stage `(0, stageEyeHeight, 0)` after
+ * applying `rootYawDegrees` around +Y.
+ */
+fun computeImmersiveRootPose(
+    seat: ImmersiveSeat,
+    stageEyeHeight: Float = VrHudPosition.EYE_HEIGHT,
+): ImmersiveRootPose = computeImmersiveRootPose(seat, StageAnchorPose(eyeY = stageEyeHeight))
 
 /**
  * Built-in photorealistic real-time PBR immersive cinema environments.

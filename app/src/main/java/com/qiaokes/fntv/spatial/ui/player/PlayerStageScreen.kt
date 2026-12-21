@@ -74,13 +74,18 @@ import com.pico.spatial.ui.foundation.gesture.detectSpatialPointerEvent
 import com.pico.spatial.ui.foundation.gesture.detectSpatialTapGesture
 import com.pico.spatial.ui.platform.LengthUnit
 import com.pico.spatial.ui.platform.LocalPhysicalLengthConverter
+import com.pico.spatial.ui.platform.LocalSpatialContainerRecenterManager
+import com.pico.spatial.ui.platform.SpatialContainerRecenterListener
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
 import com.qiaokes.fntv.spatial.domain.model.ImmersiveEnvironment
+import com.qiaokes.fntv.spatial.domain.model.StageAnchorPose
 import com.qiaokes.fntv.spatial.domain.model.StereoMode
 import com.qiaokes.fntv.spatial.domain.model.VrHudPosition
 import com.qiaokes.fntv.spatial.ui.player.components.StageLoading
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -119,7 +124,17 @@ private val DEFAULT_LOCK_BOUNDS = AnchorBounds(
     normHeight = 48f / 260f,
 )
 
-private fun Entity.placeFacingViewer(position: VrHudPosition) = placeAt(computeVrHudPose(position))
+private data class StageReanchorRequest(
+    val id: Int,
+    val reason: String,
+    val settleMs: Long,
+    val maxWaitMs: Long,
+)
+
+private fun Entity.placeFacingViewer(
+    position: VrHudPosition,
+    eye: VrHudPosition = VrHudPosition(0f, STAGE_EYE_HEIGHT, 0f),
+) = placeAt(computeVrHudPose(position, eye))
 
 private fun Entity.placeAt(pose: VrHudPose, position: VrHudPosition = pose.position) {
     val transform = components[TransformComponent::class.java]
@@ -159,6 +174,7 @@ fun PlayerStageScreen() {
     }
     val stageAttachElapsedMs = remember { android.os.SystemClock.elapsedRealtime() }
     var resumeStageOnForeground by remember { mutableStateOf(false) }
+    var reanchorOnResumeSignal by remember { mutableStateOf(0) }
     DisposableEffect(lifecycleOwner, model) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -177,9 +193,16 @@ fun PlayerStageScreen() {
                         }
                     }
                 }
-                Lifecycle.Event.ON_RESUME -> if (resumeStageOnForeground) {
-                    resumeStageOnForeground = false
-                    controller.resume()
+                Lifecycle.Event.ON_RESUME -> {
+                    if (resumeStageOnForeground) {
+                        resumeStageOnForeground = false
+                        controller.resume()
+                    }
+                    if (!handoff.exiting &&
+                        android.os.SystemClock.elapsedRealtime() - stageAttachElapsedMs >= 1_200L
+                    ) {
+                        reanchorOnResumeSignal++
+                    }
                 }
                 else -> Unit
             }
@@ -250,14 +273,19 @@ fun PlayerStageScreen() {
 
     val hasBackend = controller.stereoEngine != null || controller.player != null
     if ((state.plan != null && hasBackend) || handoff.keepRoomWhileLoading(state)) {
-        PlayerScene(state, controller, handoff)
+        PlayerScene(state, controller, handoff, reanchorOnResumeSignal)
     } else if (!handoff.exiting) {
         StageLoading(state.error, handoff::requestExit)
     }
 }
 
 @Composable
-private fun PlayerScene(state: PlayerUiState, controller: PlayerController, handoff: CinemaHandoff) {
+private fun PlayerScene(
+    state: PlayerUiState,
+    controller: PlayerController,
+    handoff: CinemaHandoff,
+    reanchorOnResumeSignal: Int,
+) {
     val plan = state.plan
     val player = controller.player.takeIf { plan != null }
     val stereoEngine = controller.stereoEngine.takeIf { plan != null }
@@ -275,11 +303,49 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, hand
             curtain?.dispose()
         }
     }
+    val stageOriginEntity = remember { Entity().apply { components.set(TransformComponent()) } }
     val videoEntity = remember { Entity() }
-    val cinemaRig = remember { ImmersiveCinemaRig().also { it.attachVideoEntity(videoEntity) } }
+    val cinemaRig = remember {
+        ImmersiveCinemaRig(initialEnvBrightness = state.immersiveEnvBrightness).also {
+            it.attachVideoEntity(videoEntity)
+        }
+    }
     DisposableEffect(controller, videoEntity) {
         controller.setSpatialAudioEntity(videoEntity)
         onDispose { controller.clearSpatialAudioEntity(videoEntity) }
+    }
+    var stageAnchor by remember { mutableStateOf(StageAnchorPose.Default) }
+    var firstAnchorSettled by remember { mutableStateOf(false) }
+    var stageOriginAttached by remember { mutableStateOf(false) }
+    var reanchorRequest by remember {
+        mutableStateOf(StageReanchorRequest(0, "entry", settleMs = 550L, maxWaitMs = 1_100L))
+    }
+    val latestStageAnchor by rememberUpdatedState(stageAnchor)
+    fun requestReanchor(reason: String, settleMs: Long, maxWaitMs: Long) {
+        reanchorRequest = StageReanchorRequest(
+            id = reanchorRequest.id + 1,
+            reason = reason,
+            settleMs = settleMs,
+            maxWaitMs = maxWaitMs,
+        )
+    }
+    val recenterManager = LocalSpatialContainerRecenterManager.current
+    val latestRecenterCallback by rememberUpdatedState {
+        requestReanchor("system-recenter", settleMs = 950L, maxWaitMs = 1_400L)
+    }
+    DisposableEffect(recenterManager) {
+        val listener = object : SpatialContainerRecenterListener {
+            override fun onRecenter() {
+                latestRecenterCallback()
+            }
+        }
+        recenterManager.register(listener)
+        onDispose { recenterManager.unregister(listener) }
+    }
+    LaunchedEffect(reanchorOnResumeSignal) {
+        if (reanchorOnResumeSignal > 0) {
+            requestReanchor("warm-resume", settleMs = 950L, maxWaitMs = 1_400L)
+        }
     }
     val hudEntity = remember { Entity() }
     val hudAnchorColliderEntity = remember { Entity() }
@@ -301,9 +367,14 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, hand
     var lockOrbDragging by remember { mutableStateOf(false) }
     var anchorBounds by remember { mutableStateOf(DEFAULT_ANCHOR_BOUNDS) }
     var lockBounds by remember { mutableStateOf(DEFAULT_LOCK_BOUNDS) }
-    val hudDrag = remember { VrHudDrag(state.vrHudPosition) }
+    val hudDrag = remember {
+        VrHudDrag(
+            initial = stageAnchor.canonicalToStage(state.vrHudPosition),
+            initialEye = stageAnchor.eyePosition,
+        )
+    }
     val metresPerPixel = converter.dpToLength(with(density) { 1f.toDp() }, LengthUnit.Meters)
-    var lockOrbPosition by remember { mutableStateOf(state.vrHudPosition) }
+    var lockOrbPosition by remember { mutableStateOf(stageAnchor.canonicalToStage(state.vrHudPosition)) }
     val lockOrbDragDistancePx = remember { floatArrayOf(0f) }
     val lastOverlayHideAtMs = remember { longArrayOf(0L) }
     val lastOverlayWakeAtMs = remember { longArrayOf(0L) }
@@ -374,7 +445,7 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, hand
         if (!hudDrag.end(source)) return
         anchorDragging = false
         alignAnchorInput()
-        latestController.setVrHudPosition(hudDrag.position)
+        latestController.setVrHudPosition(latestStageAnchor.stageToCanonical(hudDrag.position))
         hudInteraction++
     }
 
@@ -397,13 +468,13 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, hand
 
     fun setLockOrbPosition(position: VrHudPosition) {
         lockOrbPosition = position
-        lockOrbEntity.placeFacingViewer(position)
+        lockOrbEntity.placeFacingViewer(position, latestStageAnchor.eyePosition)
     }
 
     fun spawnLockOrb() {
         // Start at the actual lock button, including the bar's new depth.
         setLockOrbPosition(
-            computeVrHudPose(hudDrag.position).localPoint(
+            computeVrHudPose(hudDrag.position, latestStageAnchor.eyePosition).localPoint(
                 lockBounds.normCenterX * hudWidthM,
                 lockBounds.normCenterY * hudHeightM,
                 0.02f,
@@ -563,7 +634,7 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, hand
         if (latestLocked || !anchorDragging) return
         val delta = value.dragAmount
         if (hudDrag.move(source, delta.x, delta.y, delta.z, metresPerPixel)) {
-            hudEntity.placeFacingViewer(hudDrag.position)
+            hudEntity.placeFacingViewer(hudDrag.position, latestStageAnchor.eyePosition)
         }
     }
 
@@ -608,18 +679,19 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, hand
     fun syncVideoAndRoomPose(
         env: ImmersiveEnvironment = activeCinemaEnv,
         seat: com.qiaokes.fntv.spatial.domain.model.ImmersiveSeat = activeCinemaSeat,
+        anchor: StageAnchorPose = latestStageAnchor,
     ) {
         if (!isVr) {
             cinemaRig.applyPose(
                 environment = env,
                 seat = seat,
                 videoEntity = videoEntity,
-                stageEyeHeight = STAGE_EYE_HEIGHT,
+                anchor = anchor,
             )
         } else {
             cinemaRig.resetPoseForVr(
                 videoEntity = videoEntity,
-                stageEyeHeight = STAGE_EYE_HEIGHT,
+                anchor = anchor,
             )
         }
     }
@@ -755,6 +827,7 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, hand
                     if (pendingKey != lastAppliedMeshKey) {
                         withContext(Dispatchers.IO) { pendingMesh = buildVideoMesh(snapshot) }
                     }
+                    cinemaRig.setEnvironmentBrightness(latestState.immersiveEnvBrightness)
                     if (handoff.revealed && !handoff.exiting) cinemaRig.fadeRoom(reveal = false, curtain = curtain)
                 }
                 if (loaded) {
@@ -766,7 +839,7 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, hand
                     if (hotSwapVideoMeshIfNeeded(targetState, targetKey, compatible) && compatible != null) {
                         pendingMesh = null
                     }
-                    cinemaRig.applyPose(targetEnv, targetSeat, videoEntity, STAGE_EYE_HEIGHT)
+                    cinemaRig.applyPose(targetEnv, targetSeat, videoEntity, latestStageAnchor)
                     activeCinemaEnv = targetEnv
                     activeCinemaSeat = targetSeat
                 }
@@ -784,7 +857,31 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, hand
         cinemaRig.releaseRetiredRoom()
     }
 
-    LaunchedEffect(stereoEngine, isVr, firstRoomSettled, handoff.exiting, state.error != null) {
+    LaunchedEffect(reanchorRequest, stageOriginAttached) {
+        if (!stageOriginAttached) return@LaunchedEffect
+        val req = reanchorRequest
+        Log.i(TAG, "Starting ground anchor calibration id=${req.id} reason=${req.reason}")
+        try {
+            val result = sampleStageGroundAnchor(
+                context = context,
+                stageOriginEntity = stageOriginEntity,
+                settleWindowMs = req.settleMs,
+                maxWaitMs = req.maxWaitMs,
+                onPreviewEstimate = { preview ->
+                    if (!firstAnchorSettled) {
+                        stageAnchor = preview
+                    }
+                },
+            )
+            if (result != null) {
+                stageAnchor = result.pose
+            }
+        } finally {
+            firstAnchorSettled = true
+        }
+    }
+
+    LaunchedEffect(stereoEngine, isVr, firstRoomSettled, firstAnchorSettled, handoff.exiting, state.error != null) {
         if (handoff.exiting) return@LaunchedEffect
         val entering = !handoff.revealed
         if (!entering && stereoEngine?.needsFirstRoom != true) return@LaunchedEffect
@@ -792,6 +889,10 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, hand
             // A load finishing normally restarts this effect immediately. Even a
             // stalled GLB must eventually reveal the independent player and Back.
             delay(2_700L)
+        }
+        if (entering && !firstAnchorSettled && state.error == null) {
+            // Wait for the one-shot ground & height anchor (capped by maxWaitMs = 1100ms).
+            return@LaunchedEffect
         }
         if (stereoEngine != null && state.error == null) {
             // A new UHD decoder can attach to an already revealed room. Let the
@@ -825,8 +926,13 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, hand
         if (!isVr && state.immersiveEnvironment == activeCinemaEnv) {
             val nextSeat = state.currentImmersiveSeat
             activeCinemaSeat = nextSeat
-            cinemaRig.applyPose(activeCinemaEnv, nextSeat, videoEntity, STAGE_EYE_HEIGHT)
+            cinemaRig.applyPose(activeCinemaEnv, nextSeat, videoEntity, latestStageAnchor)
         }
+    }
+
+    // Re-anchor room/IBL or VR dome immediately when one-shot ground/head-height calibration settles.
+    LaunchedEffect(stageAnchor, isVr, activeCinemaEnv, activeCinemaSeat) {
+        syncVideoAndRoomPose(activeCinemaEnv, activeCinemaSeat, stageAnchor)
     }
 
     // Instant zero-latency environment ambient brightness dimming (zero GPU overhead).
@@ -856,6 +962,7 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, hand
             handoff.showingCinema = false
             runCatching { videoEntity.destroy() }
             cinemaRig.dispose()
+            runCatching { stageOriginEntity.destroy() }
             hudAnchorColliderEntity.destroy()
             lockOrbRig.dispose()
             hudEntity.destroy()
@@ -937,16 +1044,23 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, hand
         if (!anchorDragging) applyAnchorCollider(anchorBounds)
     }
 
-    LaunchedEffect(state.vrHudPosition) {
-        hudDrag.sync(state.vrHudPosition)
+    LaunchedEffect(state.vrHudPosition, stageAnchor) {
+        val stagePos = stageAnchor.canonicalToStage(state.vrHudPosition)
+        hudDrag.sync(stagePos, stageAnchor.eyePosition)
         if (!anchorDragging) {
-            hudEntity.placeFacingViewer(hudDrag.position)
+            hudEntity.placeFacingViewer(hudDrag.position, stageAnchor.eyePosition)
             alignAnchorInput()
+            if (latestLocked) spawnLockOrb()
         }
     }
 
-    LaunchedEffect(subtitleY) {
-        subtitleEntity.components[TransformComponent::class.java]?.setPosition(Vector3(0f, subtitleY, -1.40f))
+    LaunchedEffect(subtitleY, stageAnchor) {
+        val subPos = stageAnchor.canonicalToStage(VrHudPosition(0f, subtitleY, -1.40f))
+        val half = stageAnchor.yawRad * 0.5f
+        subtitleEntity.components[TransformComponent::class.java]?.apply {
+            setPosition(Vector3(subPos.x, subPos.y, subPos.z))
+            setQuaternion(Quat(0f, sin(half), 0f, cos(half)))
+        }
     }
 
     SpatialView(
@@ -1007,7 +1121,9 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, hand
                     if (lockOrbDragDistancePx[0] >= unlockTapSlopPx * 0.5f) {
                         val dx = dragValue.dragAmount.x * metresPerPixel
                         val dy = -dragValue.dragAmount.y * metresPerPixel
-                        setLockOrbPosition(computeVrHudPose(lockOrbPosition).localPoint(dx, dy, 0f))
+                        setLockOrbPosition(
+                            computeVrHudPose(lockOrbPosition, latestStageAnchor.eyePosition).localPoint(dx, dy, 0f),
+                        )
                     }
                 }
             }
@@ -1110,6 +1226,10 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, hand
                     onTimelineBoundsChanged = if (timelinePanelEntityRef == null) null else { bounds ->
                         timelineBounds = bounds
                     },
+                    onRecenterStage = {
+                        requestReanchor("manual-hud", settleMs = 220L, maxWaitMs = 600L)
+                        hudInteraction++
+                    },
                 )
             }
             // Compose the room picker while the room loads. Switching panels now
@@ -1135,6 +1255,10 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, hand
                     controller = controller,
                     onInteraction = { hudInteraction++ },
                     controlsVisible = false,
+                    onRecenterStage = {
+                        requestReanchor("manual-hud", settleMs = 220L, maxWaitMs = 600L)
+                        hudInteraction++
+                    },
                 )
             }
             // A progress tick should only publish the timeline surface, not the
@@ -1190,12 +1314,14 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, hand
         },
         initial = { content, attachments ->
             cinemaRig.attachVideoEntity(videoEntity)
+            content.addEntity(stageOriginEntity)
+            stageOriginAttached = true
             content.addEntity(cinemaRig.rootEntity)
             content.addEntity(cinemaRig.stageIblEntity)
             curtain?.let { content.addEntity(it.entity) }
             syncVideoAndRoomPose()
             controller.setSpatialAudioEntity(videoEntity)
-            hudEntity.placeFacingViewer(hudDrag.position)
+            hudEntity.placeFacingViewer(hudDrag.position, latestStageAnchor.eyePosition)
             val hudPanel = attachments.entity("player-hud")
             if (hudPanel != null) {
                 hudPanelEntityRef = hudPanel
@@ -1300,9 +1426,12 @@ private fun PlayerScene(state: PlayerUiState, controller: PlayerController, hand
             content.addEntity(tapCatcherEntity)
             val subtitlePanel = attachments.entity("player-subtitle")
             if (subtitlePanel != null) {
+                val subPos = latestStageAnchor.canonicalToStage(VrHudPosition(0f, subtitleY, -1.40f))
+                val half = latestStageAnchor.yawRad * 0.5f
                 subtitleEntity.components.set(
                     TransformComponent().apply {
-                        setPosition(Vector3(0f, subtitleY, -1.40f))
+                        setPosition(Vector3(subPos.x, subPos.y, subPos.z))
+                        setQuaternion(Quat(0f, sin(half), 0f, cos(half)))
                     },
                 )
                 subtitleEntity.addChild(subtitlePanel)

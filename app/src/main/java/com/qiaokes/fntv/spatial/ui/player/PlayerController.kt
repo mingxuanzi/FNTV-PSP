@@ -233,8 +233,8 @@ class PlayerController(
             cinemaMode = configStore.getCinemaMode(),
             immersiveEnvironment = savedEnv,
             immersiveSeatId = savedSeat.id,
-            immersiveEnvBrightness = configStore.getImmersiveEnvBrightness(),
-            screenLightIntensity = configStore.getScreenLightIntensity(),
+            immersiveEnvBrightness = configStore.getImmersiveEnvBrightness(savedEnv.id),
+            screenLightIntensity = configStore.getScreenLightIntensity(savedEnv.id),
             autoSkip = configStore.getAutoSkip(),
             forceHevcToH264 = configStore.getForceHevcToH264(),
             forceSdr = configStore.getForceSdr(),
@@ -1159,6 +1159,8 @@ class PlayerController(
             cinemaMode = next.cinemaMode,
             immersiveEnvironment = next.immersiveEnvironment,
             immersiveSeatId = next.immersiveSeatId,
+            immersiveEnvBrightness = next.immersiveEnvBrightness,
+            screenLightIntensity = next.screenLightIntensity,
             panel = if (current.shouldUseStage != next.shouldUseStage) PlayerPanel.CONTROLS else next.panel,
         )
     }
@@ -1187,11 +1189,15 @@ class PlayerController(
     ) {
         configStore.setImmersiveEnvironmentId(environment.id)
         val seat = environment.seatById(configStore.getImmersiveSeatId(environment.id))
+        val envBrightness = configStore.getImmersiveEnvBrightness(environment.id)
+        val screenLight = configStore.getScreenLightIntensity(environment.id)
         val current = _state.value
         val nextCinema = enterIfInactive || current.cinemaMode
         if (nextCinema != current.cinemaMode) configStore.setCinemaMode(nextCinema)
         if (current.immersiveEnvironment == environment &&
             current.immersiveSeatId == seat.id &&
+            current.immersiveEnvBrightness == envBrightness &&
+            current.screenLightIntensity == screenLight &&
             current.cinemaMode == nextCinema
         ) {
             return
@@ -1200,6 +1206,8 @@ class PlayerController(
             cinemaMode = nextCinema,
             immersiveEnvironment = environment,
             immersiveSeatId = seat.id,
+            immersiveEnvBrightness = envBrightness,
+            screenLightIntensity = screenLight,
         ))
     }
 
@@ -1214,14 +1222,16 @@ class PlayerController(
 
     fun setScreenLightIntensity(intensity: Float) {
         val value = intensity.coerceIn(0f, 1.5f)
-        configStore.setScreenLightIntensity(value)
+        val envId = _state.value.immersiveEnvironment.id
+        configStore.setScreenLightIntensity(value, envId)
         if (_state.value.screenLightIntensity == value) return
         _state.value = _state.value.copy(screenLightIntensity = value)
     }
 
     fun setImmersiveEnvBrightness(brightness: Float) {
         val value = brightness.coerceIn(0.15f, 1.35f)
-        configStore.setImmersiveEnvBrightness(value)
+        val envId = _state.value.immersiveEnvironment.id
+        configStore.setImmersiveEnvBrightness(value, envId)
         if (_state.value.immersiveEnvBrightness == value) return
         _state.value = _state.value.copy(immersiveEnvBrightness = value)
     }

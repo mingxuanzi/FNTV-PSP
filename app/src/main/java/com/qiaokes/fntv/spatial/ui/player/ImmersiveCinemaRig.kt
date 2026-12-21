@@ -36,7 +36,7 @@ import com.pico.spatial.core.math.Vector3
 import com.qiaokes.fntv.spatial.domain.model.ImmersiveEnvironment
 import com.qiaokes.fntv.spatial.domain.model.ImmersiveRootPose
 import com.qiaokes.fntv.spatial.domain.model.ImmersiveSeat
-import com.qiaokes.fntv.spatial.domain.model.VrHudPosition
+import com.qiaokes.fntv.spatial.domain.model.StageAnchorPose
 import com.qiaokes.fntv.spatial.domain.model.computeImmersiveRootPose
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.AmbientLightSample
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.ScreenLight
@@ -85,7 +85,7 @@ internal enum class EnvironmentDimRole {
  * screen and furniture keep their live colour and view-dependent highlights without shadow
  * maps or a second render of the room. Only the two seat templates are instanced.
  */
-internal class ImmersiveCinemaRig {
+internal class ImmersiveCinemaRig(initialEnvBrightness: Float = 1.0f) {
     val rootEntity: Entity = Entity()
     val stageIblEntity: Entity = Entity()
 
@@ -162,7 +162,7 @@ internal class ImmersiveCinemaRig {
     private var loadToken: Int = 0
     private var roomVisible: Boolean = false
     private var disposed: Boolean = false
-    private var currentEnvBrightness: Float = 1.0f
+    private var currentEnvBrightness: Float = initialEnvBrightness.coerceIn(0.15f, 1.35f)
     private var roomVisibility = 1f
     private val roomGain get() = CinemaHandoff.lightGain(roomVisibility)
     private var currentRootQuat: Quat = Quat.identity()
@@ -520,14 +520,14 @@ internal class ImmersiveCinemaRig {
 
     /**
      * Places the 3D environment, room-locked real-time lights, rotated 360° IBL, and
-     * rigidly parented [videoEntity] so the user's eye at `(0, stageEyeHeight, 0)` lands
+     * rigidly parented [videoEntity] so the user's eye at [anchor] lands
      * cleanly on [seat] with zero jitter.
      */
     fun applyPose(
         environment: ImmersiveEnvironment,
         seat: ImmersiveSeat,
         videoEntity: Entity,
-        stageEyeHeight: Float = VrHudPosition.EYE_HEIGHT,
+        anchor: StageAnchorPose = StageAnchorPose.Default,
     ) {
         if (disposed) return
         // No material writes or instance uploads on head movement.
@@ -535,7 +535,7 @@ internal class ImmersiveCinemaRig {
             rig.seatBatches.forEach { it.select(seat) }
             rig.sofa?.select(seat)
         }
-        val pose = computeImmersiveRootPose(seat, stageEyeHeight)
+        val pose = computeImmersiveRootPose(seat, anchor)
         if (pose != lastRootPose) {
             lastRootPose = pose
             val rootQuat = Quat(pose.qx, pose.qy, pose.qz, pose.qw)
@@ -573,31 +573,36 @@ internal class ImmersiveCinemaRig {
     }
 
     /**
-     * Resets [rootEntity] to identity, disables Stage IBL, and centers [videoEntity]
-     * at Stage eye height for VR180 / VR360 spherical playback.
+     * Anchors [rootEntity] to the viewer's captured horizontal position & facing yaw,
+     * disables Stage IBL rotation offset, and centers [videoEntity] at the viewer's
+     * measured eye height for VR180 / VR360 spherical playback.
      */
     fun resetPoseForVr(
         videoEntity: Entity,
-        stageEyeHeight: Float = VrHudPosition.EYE_HEIGHT,
+        anchor: StageAnchorPose = StageAnchorPose.Default,
     ) {
         if (disposed) return
-        val identityPose = ImmersiveRootPose(0f, 0f, 0f, 0f, 0f, 0f, 1f)
-        if (lastRootPose != identityPose) {
-            lastRootPose = identityPose
-            currentRootQuat = Quat.identity()
+        val half = anchor.yawRad * 0.5f
+        val qy = sin(half)
+        val qw = cos(half)
+        val vrPose = ImmersiveRootPose(anchor.anchorX, 0f, anchor.anchorZ, 0f, qy, 0f, qw)
+        if (lastRootPose != vrPose) {
+            lastRootPose = vrPose
+            val rootQuat = Quat(0f, qy, 0f, qw)
+            currentRootQuat = rootQuat
             val rootTransform = rootEntity.components[TransformComponent::class.java]
                 ?: TransformComponent().also { rootEntity.components.set(it) }
-            rootTransform.setPosition(Vector3(0f, 0f, 0f))
-            rootTransform.setQuaternion(Quat.identity())
-            stageIblEntity.components[StageEnvironmentLightingComponent::class.java]?.rotation = Quat.identity()
+            rootTransform.setPosition(Vector3(anchor.anchorX, 0f, anchor.anchorZ))
+            rootTransform.setQuaternion(rootQuat)
+            stageIblEntity.components[StageEnvironmentLightingComponent::class.java]?.rotation = rootQuat
         }
-        if (lastVideoLocalX != 0f || lastVideoLocalY != stageEyeHeight || lastVideoLocalZ != 0f) {
+        if (lastVideoLocalX != 0f || lastVideoLocalY != anchor.eyeY || lastVideoLocalZ != 0f) {
             lastVideoLocalX = 0f
-            lastVideoLocalY = stageEyeHeight
+            lastVideoLocalY = anchor.eyeY
             lastVideoLocalZ = 0f
             val videoTransform = videoEntity.components[TransformComponent::class.java]
                 ?: TransformComponent().also { videoEntity.components.set(it) }
-            videoTransform.setPosition(Vector3(0f, stageEyeHeight, 0f))
+            videoTransform.setPosition(Vector3(0f, anchor.eyeY, 0f))
             videoTransform.setQuaternion(Quat.identity())
         }
     }

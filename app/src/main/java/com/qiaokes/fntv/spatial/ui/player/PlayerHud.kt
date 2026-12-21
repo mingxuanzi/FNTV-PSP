@@ -111,6 +111,7 @@ fun PlayerHud(
     onToggleLock: () -> Unit = {},
     onLockBoundsChanged: (AnchorBounds) -> Unit = {},
     onTimelineBoundsChanged: ((AnchorBounds) -> Unit)? = null,
+    onRecenterStage: (() -> Unit)? = null,
 ) {
     var rootSizePx by remember { mutableStateOf(IntSize.Zero) }
     val latestOnBounds by rememberUpdatedState(onAnchorBoundsChanged)
@@ -158,8 +159,8 @@ fun PlayerHud(
                 onLockBoundsChanged = { latestOnLockBounds(it) },
                 onTimelineBoundsChanged = onTimelineBoundsChanged,
             )
-            PlayerPanel.ENVIRONMENT -> EnvironmentPanel(state, controller)
-            PlayerPanel.SETTINGS -> Settings(state, controller)
+            PlayerPanel.ENVIRONMENT -> EnvironmentPanel(state, controller, onRecenterStage)
+            PlayerPanel.SETTINGS -> Settings(state, controller, onRecenterStage)
             PlayerPanel.AI -> AiQualityPanel(state, controller)
             PlayerPanel.EPISODES -> Episodes(state, controller)
             PlayerPanel.SUBTITLES -> Subtitles(state, controller)
@@ -387,7 +388,11 @@ private fun Controls(
 }
 
 @Composable
-private fun EnvironmentPanel(state: PlayerUiState, controller: PlayerController) {
+private fun EnvironmentPanel(
+    state: PlayerUiState,
+    controller: PlayerController,
+    onRecenterStage: (() -> Unit)? = null,
+) {
     val currentEnv = state.immersiveEnvironment
     val currentSeat = state.currentImmersiveSeat
 
@@ -395,7 +400,7 @@ private fun EnvironmentPanel(state: PlayerUiState, controller: PlayerController)
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        CinemaHeader(currentEnv, currentSeat, state.cinemaMode, controller)
+        CinemaHeader(currentEnv, currentSeat, state.cinemaMode, controller, onRecenterStage)
 
         Row(
             modifier = Modifier
@@ -422,7 +427,13 @@ private fun EnvironmentPanel(state: PlayerUiState, controller: PlayerController)
 }
 
 @Composable
-private fun CinemaHeader(currentEnv: ImmersiveEnvironment, currentSeat: ImmersiveSeat, enabled: Boolean, controller: PlayerController) {
+private fun CinemaHeader(
+    currentEnv: ImmersiveEnvironment,
+    currentSeat: ImmersiveSeat,
+    enabled: Boolean,
+    controller: PlayerController,
+    onRecenterStage: (() -> Unit)? = null,
+) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -455,18 +466,35 @@ private fun CinemaHeader(currentEnv: ImmersiveEnvironment, currentSeat: Immersiv
             Spacer(Modifier.width(10.dp))
             Text("关闭后回到主控室", color = AppColors.textSecondary, fontSize = 13.sp)
         }
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(999.dp))
-                .background(AppColors.brandBlue.copy(alpha = 0.12f))
-                .padding(horizontal = 12.dp, vertical = 5.dp),
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                text = "当前：${currentEnv.title} · ${currentSeat.label}",
-                color = AppColors.brandBlue,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
+            if (onRecenterStage != null) {
+                Button(
+                    onClick = onRecenterStage,
+                    size = ButtonDefaults.Small,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AppColors.surfaceElevated,
+                        contentColor = AppColors.textPrimary,
+                    ),
+                ) {
+                    Text("重新定位", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(AppColors.brandBlue.copy(alpha = 0.12f))
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+            ) {
+                Text(
+                    text = "当前：${currentEnv.title} · ${currentSeat.label}",
+                    color = AppColors.brandBlue,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
         }
     }
 }
@@ -635,7 +663,11 @@ private fun CinemaLighting(intensity: Float, controller: PlayerController) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Settings(state: PlayerUiState, controller: PlayerController) {
+private fun Settings(
+    state: PlayerUiState,
+    controller: PlayerController,
+    onRecenterStage: (() -> Unit)? = null,
+) {
     var scaleDraft by remember(state.screenScale) { mutableFloatStateOf(state.screenScale) }
     var vrFovDraft by remember(state.vrFov) { mutableFloatStateOf(state.vrFov) }
     var vrDistanceDraft by remember(state.vrScreenDistance) {
@@ -777,6 +809,9 @@ private fun Settings(state: PlayerUiState, controller: PlayerController) {
                     )
                     Spacer(Modifier.width(10.dp))
                     Text("自动跳过片头", color = AppColors.textPrimary, fontSize = 14.sp)
+                }
+                if (onRecenterStage != null) {
+                    HudChip(label = "重新定位视角", selected = false, onClick = onRecenterStage)
                 }
             }
             Column(Modifier.weight(1.1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {

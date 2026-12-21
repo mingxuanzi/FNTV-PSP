@@ -143,9 +143,18 @@ client (`QiaoKes/fntv-electron`).
   panel receives input. Keep live progress and telemetry off hidden panels.
   Verify Spatial FPS, PxrMetric and actual film cadence on hardware.
   Regression coverage includes `ImmersiveEnvironmentTest.kt`,
-  `CinemaHandoffTest.kt`, `CinemaResolutionTest.kt`, `CinemaSignalTest.kt`,
+  `StageGroundAnchorTest.kt`, `CinemaHandoffTest.kt`, `CinemaResolutionTest.kt`, `CinemaSignalTest.kt`,
   `ObsidianReflectionTest.kt`, `CinemaStartTest.kt`, `Stereo2D3DTemporalHarnessTest.kt` and
-  `tools/environments/verify_cinema_assets.py`. Player
+  `tools/environments/verify_cinema_assets.py`.
+  Entering `FNTVPlayerStage` runs a one-shot ground & head-height calibration via
+  `StageGroundLocator` (`HMDTrackingProvider` tail-cluster settlement plus optional
+  `PlaneTrackingManager` `FLOOR` refinement when `com.picovr.permission.SPATIAL_DATA` is
+  granted), anchoring the cinema room/IBL, VR dome, HUD, lock orb and subtitles to the
+  viewer's real horizontal pose and measured head-to-floor height (re-anchored on system
+  Recenter via `LocalSpatialContainerRecenterManager`, warm `ON_RESUME`, or the HUD「重新定位」
+  button). Non-credential immersive settings (cinema mode, environment, per-environment seat,
+  per-environment ambient brightness & screen bounce intensity, HUD position) persist in
+  `fntv_playback_prefs` with transparent migration fallback from legacy encrypted prefs. Player
   shell, video and toolbar state are split so progress ticks do not recompose the
   video surface or the whole app. Settings/format/subtitle/episode/source panels
   open as `SpatialPopup`s from the bar; the settings panel includes the FeiNiu

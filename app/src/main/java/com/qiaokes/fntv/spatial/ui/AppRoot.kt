@@ -1,8 +1,11 @@
 package com.qiaokes.fntv.spatial.ui
 
+import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -61,6 +64,7 @@ import com.qiaokes.fntv.spatial.ui.player.CinemaHandoff
 import com.qiaokes.fntv.spatial.ui.player.PLAYER_STAGE_ID
 import com.qiaokes.fntv.spatial.ui.player.PlayerPhase
 import com.qiaokes.fntv.spatial.ui.player.PlayerWindowScreen
+import com.qiaokes.fntv.spatial.ui.player.SPATIAL_DATA_PERMISSION
 import com.qiaokes.fntv.spatial.ui.theme.AppColors
 import com.qiaokes.fntv.spatial.ui.theme.AppThemeState
 import kotlinx.coroutines.CancellationException
@@ -128,6 +132,23 @@ fun AppRoot() {
             }
         }
         restoring = false
+    }
+
+    LaunchedEffect(account, restoring) {
+        val host = activity ?: return@LaunchedEffect
+        if (restoring || account == null) return@LaunchedEffect
+        // Skip runtime permission dialogs during automated debug play launches.
+        if (AppGraph.debugBuild && !debugIntent?.getStringExtra("debug_play_guid").isNullOrBlank()) {
+            return@LaunchedEffect
+        }
+        if (ContextCompat.checkSelfPermission(host, SPATIAL_DATA_PERMISSION) != PackageManager.PERMISSION_GRANTED &&
+            !AppGraph.configStore.hasRequestedSpatialDataPermission()
+        ) {
+            AppGraph.configStore.markSpatialDataPermissionRequested()
+            runCatching {
+                ActivityCompat.requestPermissions(host, arrayOf(SPATIAL_DATA_PERMISSION), 4102)
+            }
+        }
     }
 
     fun resetToHome() {
