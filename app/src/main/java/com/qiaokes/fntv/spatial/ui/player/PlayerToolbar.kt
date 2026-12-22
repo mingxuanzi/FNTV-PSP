@@ -673,6 +673,7 @@ internal class SeekBarGesture(
     usableWidthPx: Float,
     private val dragSlopPx: Float,
     thumbHitRadiusPx: Float,
+    private val thumbDragSlopPx: Float = dragSlopPx,
 ) {
     private val clampedStart = startFraction.coerceIn(0f, 1f)
     private val safeUsableWidth = usableWidthPx.coerceAtLeast(1f)
@@ -690,11 +691,12 @@ internal class SeekBarGesture(
     fun onMove(pointerX: Float, liveFraction: Float = clampedStart): Float? {
         if (!pointerX.isFinite()) return null
         if (!hasDragged) {
+            val activeSlop = if (startedOnThumb) thumbDragSlopPx else dragSlopPx
             val totalDx = pointerX - downX
-            if (abs(totalDx) < dragSlopPx) return null
+            if (abs(totalDx) < activeSlop) return null
             hasDragged = true
             val originFraction = if (startedOnThumb) clampedStart else liveFraction.coerceIn(0f, 1f)
-            val initialDelta = totalDx - sign(totalDx) * dragSlopPx
+            val initialDelta = totalDx - sign(totalDx) * activeSlop
             val next = (originFraction + initialDelta / safeUsableWidth).coerceIn(0f, 1f)
             scrubFraction = next
             lastDragX = pointerX
@@ -806,6 +808,7 @@ private fun PrecisionSeekBar(
                         usableWidthPx = usableWidth,
                         dragSlopPx = dragSlopPx,
                         thumbHitRadiusPx = handleHalfPx,
+                        thumbDragSlopPx = 2.dp.toPx(),
                     )
                     latestOnInteractingChanged(true)
                     try {
@@ -821,17 +824,18 @@ private fun PrecisionSeekBar(
                             val event = awaitPointerEvent()
                             val change = event.changes.firstOrNull { it.id == pointerId }
                             if (change == null) {
-                                if (event.type == PointerEventType.Enter ||
-                                    event.type == PointerEventType.Exit ||
-                                    event.changes.any { it.pressed }
-                                ) {
-                                    continue
-                                } else {
-                                    break
-                                }
+                                val allReleased = event.type == PointerEventType.Release &&
+                                    event.changes.none { it.pressed }
+                                if (allReleased) break else continue
                             }
                             if (!change.pressed) {
                                 completed = !change.isConsumed
+                                if (completed && gesture.hasDragged) {
+                                    gesture.onMove(change.position.x, currentLiveFraction())?.let { finalFraction ->
+                                        scrubFraction = finalFraction
+                                        latestOnPreview((finalFraction * latestDuration).toLong())
+                                    }
+                                }
                                 change.consume()
                                 break
                             }
@@ -857,6 +861,17 @@ private fun PrecisionSeekBar(
             },
     ) {
         val density = LocalDensity.current
+        val scrubLabelPaint = remember(density) {
+            android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = android.graphics.Color.WHITE
+                textSize = 15f * density.density
+                typeface = android.graphics.Typeface.create(
+                    android.graphics.Typeface.DEFAULT,
+                    android.graphics.Typeface.BOLD,
+                )
+                textAlign = android.graphics.Paint.Align.CENTER
+            }
+        }
         val widthPx = with(density) { maxWidth.toPx() }
         val insetPx = with(density) { SeekBarInset.toPx() }
         val usableWidth = (widthPx - insetPx * 2f).coerceAtLeast(1f)
@@ -891,15 +906,7 @@ private fun PrecisionSeekBar(
             // exclusively on the handle node below.
             if (isScrubbing) {
                 val label = formatPosition((activeFraction * latestDuration).toLong())
-                val textPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                    color = android.graphics.Color.WHITE
-                    textSize = 15f * density.density
-                    typeface = android.graphics.Typeface.create(
-                        android.graphics.Typeface.DEFAULT,
-                        android.graphics.Typeface.BOLD,
-                    )
-                    textAlign = android.graphics.Paint.Align.CENTER
-                }
+                val textPaint = scrubLabelPaint
                 val padH = 10.dp.toPx()
                 val padV = 5.dp.toPx()
                 val textWidth = textPaint.measureText(label)
@@ -1120,6 +1127,17 @@ internal fun PrecisionSlider(
             },
     ) {
         val density = LocalDensity.current
+        val scrubLabelPaint = remember(density) {
+            android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = android.graphics.Color.WHITE
+                textSize = 15f * density.density
+                typeface = android.graphics.Typeface.create(
+                    android.graphics.Typeface.DEFAULT,
+                    android.graphics.Typeface.BOLD,
+                )
+                textAlign = android.graphics.Paint.Align.CENTER
+            }
+        }
         val widthPx = with(density) { maxWidth.toPx() }
         val insetPx = with(density) { 15.dp.toPx() }
         val usableWidth = (widthPx - insetPx * 2f).coerceAtLeast(1f)

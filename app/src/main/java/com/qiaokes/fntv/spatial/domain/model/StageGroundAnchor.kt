@@ -176,6 +176,59 @@ fun selectFloorY(
     return genericFloors.minByOrNull { it.y }?.y
 }
 
+private fun isValidHmdSample(s: HmdPoseSample): Boolean =
+    s.x.isFinite() &&
+        s.y.isFinite() &&
+        s.z.isFinite() &&
+        s.qx.isFinite() &&
+        s.qy.isFinite() &&
+        s.qz.isFinite() &&
+        s.qw.isFinite() &&
+        !(
+            abs(s.x) < 1e-4f &&
+                abs(s.y) < 1e-4f &&
+                abs(s.z) < 1e-4f &&
+                abs(s.qx) < 1e-4f &&
+                abs(s.qy) < 1e-4f &&
+                abs(s.qz) < 1e-4f &&
+                abs(s.qw - 1f) < 1e-4f
+            ) &&
+        !(abs(s.x) < 1e-4f && abs(s.y) < 1e-4f && abs(s.z) < 1e-4f)
+
+/**
+ * Returns `true` when the trailing valid HMD samples have stabilized within a tight
+ * envelope for at least [minSpanMs] and [minSamples] readings, allowing entry anchoring
+ * to finish immediately instead of waiting out the full settle window.
+ */
+fun hasConvergedStageAnchor(
+    samples: List<HmdPoseSample>,
+    minSamples: Int = 4,
+    minSpanMs: Long = 120L,
+): Boolean {
+    val requiredSamples = minSamples.coerceAtLeast(1)
+    val valid = samples.filter(::isValidHmdSample)
+    if (valid.size < requiredSamples) return false
+
+    val tail = valid.last()
+    val tailYaw = extractHorizontalYawRad(tail.qx, tail.qy, tail.qz, tail.qw)
+    var clusterCount = 0
+    var earliestMs = tail.elapsedMs
+
+    for (i in valid.lastIndex downTo 0) {
+        val sample = valid[i]
+        val yaw = extractHorizontalYawRad(sample.qx, sample.qy, sample.qz, sample.qw)
+        val tightCluster = abs(sample.x - tail.x) <= 0.025f &&
+            abs(sample.y - tail.y) <= 0.02f &&
+            abs(sample.z - tail.z) <= 0.025f &&
+            abs(shortestAngleDiffRad(yaw, tailYaw)) <= 0.06f
+        if (!tightCluster) break
+        clusterCount++
+        earliestMs = sample.elapsedMs
+    }
+
+    return clusterCount >= requiredSamples && (tail.elapsedMs - earliestMs) >= minSpanMs
+}
+
 /**
  * Computes a settled [StageAnchorPose] from the contiguous stable tail cluster of [samples].
  * Sampling from the tail avoids locking onto a stale pre-recenter plateau reported during
@@ -185,25 +238,7 @@ fun resolveStageAnchor(
     samples: List<HmdPoseSample>,
     detectedFloorY: Float? = null,
 ): StageAnchorPose? {
-    val valid = samples.filter { s ->
-        s.x.isFinite() &&
-            s.y.isFinite() &&
-            s.z.isFinite() &&
-            s.qx.isFinite() &&
-            s.qy.isFinite() &&
-            s.qz.isFinite() &&
-            s.qw.isFinite() &&
-            !(
-                abs(s.x) < 1e-4f &&
-                    abs(s.y) < 1e-4f &&
-                    abs(s.z) < 1e-4f &&
-                    abs(s.qx) < 1e-4f &&
-                    abs(s.qy) < 1e-4f &&
-                    abs(s.qz) < 1e-4f &&
-                    abs(s.qw - 1f) < 1e-4f
-                ) &&
-            !(abs(s.x) < 1e-4f && abs(s.y) < 1e-4f && abs(s.z) < 1e-4f)
-    }
+    val valid = samples.filter(::isValidHmdSample)
     if (valid.isEmpty()) return null
 
     val tail = valid.last()

@@ -20,6 +20,9 @@ import com.qiaokes.fntv.spatial.data.remote.StreamTarget
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.FastStartMatroskaExtractor
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 import org.junit.Assert.assertArrayEquals
@@ -483,6 +486,276 @@ class PlaybackCacheTest {
             assertTrue(session.cacheEnabled())
             assertTrue(cacheEnabled)
         } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun seekJumpCancelsStalePrefetchAndIdleNonBlock0InFlight() {
+        val content = ByteArray(400) { (it % 127).toByte() }
+        val block1Started = CountDownLatch(1)
+        val block1Closed = CountDownLatch(1)
+        val block3Started = CountDownLatch(1)
+        val block3Closed = CountDownLatch(1)
+        val releaseBlock1 = CountDownLatch(1)
+        val releaseBlock3 = CountDownLatch(1)
+        val upstreamFactory = DataSource.Factory {
+            object : BaseDataSource(/* isNetwork = */ false) {
+                private var startPos = 0
+                private var pos = 0
+                private var end = 0
+                private var closed = false
+
+                override fun open(dataSpec: DataSpec): Long {
+                    startPos = dataSpec.position.toInt()
+                    pos = startPos
+                    val len = if (dataSpec.length == C.LENGTH_UNSET.toLong()) {
+                        content.size - pos
+                    } else {
+                        min(dataSpec.length.toInt(), content.size - pos)
+                    }
+                    end = pos + len.coerceAtLeast(0)
+                    closed = false
+                    return len.toLong()
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    if (closed) return C.RESULT_END_OF_INPUT
+                    if (startPos == 40 && pos == 40) {
+                        block1Started.countDown()
+                        releaseBlock1.await(2, TimeUnit.SECONDS)
+                        if (closed) return C.RESULT_END_OF_INPUT
+                    } else if (startPos == 120 && pos == 120) {
+                        block3Started.countDown()
+                        releaseBlock3.await(2, TimeUnit.SECONDS)
+                        if (closed) return C.RESULT_END_OF_INPUT
+                    }
+                    if (pos >= end) return C.RESULT_END_OF_INPUT
+                    val take = min(length, end - pos)
+                    System.arraycopy(content, pos, buffer, offset, take)
+                    pos += take
+                    return take
+                }
+
+                override fun getUri(): Uri? = null
+                override fun close() {
+                    closed = true
+                    if (startPos == 40) block1Closed.countDown()
+                    if (startPos == 120) block3Closed.countDown()
+                }
+            }
+        }
+        var cacheEnabled = true
+        var capGb = 1
+        val manager = PlaybackCacheManager(
+            readEnabled = { cacheEnabled },
+            writeEnabled = { cacheEnabled = it },
+            readCapacityGb = { capGb },
+            writeCapacityGb = { capGb = it },
+            rootDir = File(folder.root, "seek_cancel_cache"),
+            blockSize = 40,
+        )
+        val target = StreamTarget(
+            url = "http://192.168.0.40:5666/v/api/v1/media/range/seek_cancel",
+            headers = emptyMap(),
+            isCloudDirect = false,
+            cloudType = 0,
+            fileName = "episode.mkv",
+        )
+        val session = manager.createSession("ep_seek", target, null, upstreamFactory)
+        session.blockSpecBuilder = { _, _, pos, len -> testDataSpec(pos, len) }
+        try {
+            session.noteProgressiveTotalLength(content.size.toLong())
+            session.recordPlaybackBlockFetch(bytes = 40L, elapsedNanos = 1_000L)
+            session.onPlayhead(0L)
+            assertTrue("Block 1 prefetch should start", block1Started.await(2, TimeUnit.SECONDS))
+
+            // Non-sequential seek to block 9 via PlaybackCacheDataSource must cancel stale block 1 prefetch.
+            val ds = PlaybackCacheDataSource(upstreamFactory, session)
+            assertEquals(10L, ds.open(testDataSpec(360L, 10L)))
+            val buf = ByteArray(10)
+            assertEquals(10, ds.read(buf, 0, 10))
+            ds.close()
+            assertArrayEquals(content.copyOfRange(360, 370), buf)
+            assertTrue("Stale block 1 prefetch must be closed on seek jump", block1Closed.await(2, TimeUnit.SECONDS))
+
+            // Idle non-block-0 InFlightBlock must also be cancelled on seek jump.
+            val flight3 = session.getOrStartInFlightBlock(blockIndex = 3L, startOffsetInBlock = 0)
+            assertNotNull(flight3)
+            assertTrue("Block 3 in-flight should start", block3Started.await(2, TimeUnit.SECONDS))
+            session.onPlayhead(120L)
+            session.onPlayhead(360L)
+            assertTrue("Idle stale non-block-0 in-flight must be cancelled on seek jump", flight3!!.isCancelled())
+            assertTrue("Block 3 upstream must close on cancellation", block3Closed.await(2, TimeUnit.SECONDS))
+        } finally {
+            releaseBlock1.countDown()
+            releaseBlock3.countDown()
+            session.close()
+        }
+    }
+
+    @Test
+    fun midBlockSeekStreamsDirectlyWithoutInFlightAllocation() {
+        val content = ByteArray(120) { ((it * 17 + 3) and 0xFF).toByte() }
+        val upstreamFactory = DataSource.Factory {
+            object : BaseDataSource(/* isNetwork = */ false) {
+                private var pos = 0
+                private var end = 0
+
+                override fun open(dataSpec: DataSpec): Long {
+                    pos = dataSpec.position.toInt()
+                    val len = if (dataSpec.length == C.LENGTH_UNSET.toLong()) {
+                        content.size - pos
+                    } else {
+                        min(dataSpec.length.toInt(), content.size - pos)
+                    }
+                    end = pos + len.coerceAtLeast(0)
+                    return len.toLong()
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    if (pos >= end) return C.RESULT_END_OF_INPUT
+                    val take = min(length, min(4, end - pos))
+                    System.arraycopy(content, pos, buffer, offset, take)
+                    pos += take
+                    return take
+                }
+
+                override fun getUri(): Uri? = null
+                override fun close() = Unit
+            }
+        }
+        var cacheEnabled = true
+        var capGb = 1
+        val manager = PlaybackCacheManager(
+            readEnabled = { cacheEnabled },
+            writeEnabled = { cacheEnabled = it },
+            readCapacityGb = { capGb },
+            writeCapacityGb = { capGb = it },
+            rootDir = File(folder.root, "mid_block_cache"),
+            blockSize = 40,
+        )
+        val target = StreamTarget(
+            url = "http://192.168.0.40:5666/v/api/v1/media/range/mid_block",
+            headers = emptyMap(),
+            isCloudDirect = false,
+            cloudType = 0,
+            fileName = "episode.mkv",
+        )
+        val session = manager.createSession("ep_mid", target, null, upstreamFactory)
+        session.blockSpecBuilder = { _, _, pos, len -> testDataSpec(pos, len) }
+        try {
+            session.noteProgressiveTotalLength(content.size.toLong())
+            val ds = PlaybackCacheDataSource(upstreamFactory, session)
+            assertEquals(12L, ds.open(testDataSpec(50L, 12L)))
+            val firstChunk = ByteArray(4)
+            assertEquals(4, ds.read(firstChunk, 0, 4))
+            assertNull("Mid-block seek must stream directly without creating InFlightBlock", session.findInFlightBlock(1L, 10L))
+            val rest = ByteArray(8)
+            var got = 0
+            while (got < rest.size) {
+                val n = ds.read(rest, got, rest.size - got)
+                assertTrue(n > 0)
+                got += n
+            }
+            ds.close()
+            assertArrayEquals(content.copyOfRange(50, 62), firstChunk + rest)
+            assertFalse("Mid-block partial read must not write block 1 to disk", session.hasBlock(1L))
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun withoutPlayheadTrackingDoesNotCancelBlock1PrefetchOnEofCuesProbe() {
+        val content = ByteArray(400) { (it % 127).toByte() }
+        val block1Started = CountDownLatch(1)
+        val releaseBlock1 = CountDownLatch(1)
+        val block1ClosedBeforeRelease = AtomicBoolean(false)
+        val upstreamFactory = DataSource.Factory {
+            object : BaseDataSource(/* isNetwork = */ false) {
+                private var startPos = 0
+                private var pos = 0
+                private var end = 0
+
+                override fun open(dataSpec: DataSpec): Long {
+                    startPos = dataSpec.position.toInt()
+                    pos = startPos
+                    val len = if (dataSpec.length == C.LENGTH_UNSET.toLong()) {
+                        content.size - pos
+                    } else {
+                        min(dataSpec.length.toInt(), content.size - pos)
+                    }
+                    end = pos + len.coerceAtLeast(0)
+                    return len.toLong()
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    if (startPos == 40 && pos == 40) {
+                        block1Started.countDown()
+                        releaseBlock1.await(2, TimeUnit.SECONDS)
+                    }
+                    if (pos >= end) return C.RESULT_END_OF_INPUT
+                    val take = min(length, end - pos)
+                    System.arraycopy(content, pos, buffer, offset, take)
+                    pos += take
+                    return take
+                }
+
+                override fun getUri(): Uri? = null
+                override fun close() {
+                    if (startPos == 40 && releaseBlock1.count > 0L) {
+                        block1ClosedBeforeRelease.set(true)
+                    }
+                }
+            }
+        }
+        var cacheEnabled = true
+        var capGb = 1
+        val manager = PlaybackCacheManager(
+            readEnabled = { cacheEnabled },
+            writeEnabled = { cacheEnabled = it },
+            readCapacityGb = { capGb },
+            writeCapacityGb = { capGb = it },
+            rootDir = File(folder.root, "cues_track_cache"),
+            blockSize = 40,
+        )
+        val target = StreamTarget(
+            url = "http://192.168.0.40:5666/v/api/v1/media/range/cues_track",
+            headers = emptyMap(),
+            isCloudDirect = false,
+            cloudType = 0,
+            fileName = "episode.mkv",
+        )
+        val session = manager.createSession("ep_cues", target, null, upstreamFactory)
+        session.blockSpecBuilder = { _, _, pos, len -> testDataSpec(pos, len) }
+        try {
+            session.noteProgressiveTotalLength(content.size.toLong())
+            session.recordPlaybackBlockFetch(bytes = 40L, elapsedNanos = 1_000L)
+            session.onPlayhead(0L)
+            assertTrue("Block 1 prefetch should start", block1Started.await(2, TimeUnit.SECONDS))
+
+            val cuesDs = PlaybackCacheDataSource.Factory(upstreamFactory, session)
+                .withoutPlayheadTracking()
+                .createDataSource()
+            assertEquals(16L, cuesDs.open(testDataSpec(360L, 16L)))
+            val cuesBytes = ByteArray(16)
+            assertEquals(16, cuesDs.read(cuesBytes, 0, 16))
+            cuesDs.close()
+            assertArrayEquals(content.copyOfRange(360, 376), cuesBytes)
+            Thread.sleep(50L)
+            assertFalse(
+                "Async EOF Cues probe must not cancel block 1 prefetch",
+                block1ClosedBeforeRelease.get(),
+            )
+            releaseBlock1.countDown()
+            val deadline = System.currentTimeMillis() + 1_500L
+            while (!session.hasBlock(1L) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10L)
+            }
+            assertTrue("Block 1 prefetch should complete and commit to disk", session.hasBlock(1L))
+        } finally {
+            releaseBlock1.countDown()
             session.close()
         }
     }

@@ -129,6 +129,7 @@ private data class StageReanchorRequest(
     val reason: String,
     val settleMs: Long,
     val maxWaitMs: Long,
+    val allowEarlyConverge: Boolean = false,
 )
 
 private fun Entity.placeFacingViewer(
@@ -220,6 +221,8 @@ fun PlayerStageScreen() {
     LaunchedEffect(navigator, handoff.exiting, minimizeRetrySignal) {
         if (handoff.exiting || mainWindowMinimized) return@LaunchedEffect
         val ok = ensureMainWindowMinimized(
+            maxAttempts = 75,
+            retryDelayMs = 40L,
             isExiting = { handoff.exiting },
             minimize = { navigator.minimizeWindowContainer("FNTVMainWindow") },
         )
@@ -342,15 +345,23 @@ private fun PlayerScene(
     var firstAnchorSettled by remember { mutableStateOf(false) }
     var stageOriginAttached by remember { mutableStateOf(false) }
     var reanchorRequest by remember {
-        mutableStateOf(StageReanchorRequest(0, "entry", settleMs = 550L, maxWaitMs = 1_100L))
+        mutableStateOf(
+            StageReanchorRequest(0, "entry", settleMs = 450L, maxWaitMs = 900L, allowEarlyConverge = true),
+        )
     }
     val latestStageAnchor by rememberUpdatedState(stageAnchor)
-    fun requestReanchor(reason: String, settleMs: Long, maxWaitMs: Long) {
+    fun requestReanchor(
+        reason: String,
+        settleMs: Long,
+        maxWaitMs: Long,
+        allowEarlyConverge: Boolean = false,
+    ) {
         reanchorRequest = StageReanchorRequest(
             id = reanchorRequest.id + 1,
             reason = reason,
             settleMs = settleMs,
             maxWaitMs = maxWaitMs,
+            allowEarlyConverge = allowEarlyConverge,
         )
     }
     val recenterManager = LocalSpatialContainerRecenterManager.current
@@ -891,6 +902,7 @@ private fun PlayerScene(
                 stageOriginEntity = stageOriginEntity,
                 settleWindowMs = req.settleMs,
                 maxWaitMs = req.maxWaitMs,
+                allowEarlyConverge = req.allowEarlyConverge,
                 onPreviewEstimate = { preview ->
                     if (!firstAnchorSettled) {
                         stageAnchor = preview
@@ -923,13 +935,16 @@ private fun PlayerScene(
             delay(2_700L)
         }
         if (entering && !firstAnchorSettled && state.error == null) {
-            // Wait for the one-shot ground & height anchor (capped by maxWaitMs = 1100ms).
+            // Wait for the one-shot ground & height anchor (early-converges once stationary).
             return@LaunchedEffect
         }
         if (entering && !mainWindowMinimized && state.error == null) {
             // Hold the entrance curtain briefly until FNTVMainWindow has minimized
-            // once Full Space activates, capped so playback can never stall.
-            delay(1_500L)
+            // once Full Space activates, capped from sceneEntryMs so warm entries never stall.
+            val remainingMinWaitMs = (sceneEntryMs + 650L - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+            if (remainingMinWaitMs > 0L) {
+                delay(remainingMinWaitMs)
+            }
         }
         if (stereoEngine != null && state.error == null) {
             // A new UHD decoder can attach to an already revealed room. Let the
@@ -942,18 +957,22 @@ private fun PlayerScene(
         }
         if (entering && state.error == null) {
             // During a cold wake the Stage can tick well before the compositor
-            // consumes it. Overlap this interval with the room and poster load.
-            if (!isVr && sceneEntryMs - android.os.Process.getStartElapsedRealtime() < 4_000L) {
-                delay((sceneEntryMs + 2_100L - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+            // consumes it. Skip this floor once Full Space is confirmed via minimize.
+            if (!isVr && !mainWindowMinimized &&
+                sceneEntryMs - android.os.Process.getStartElapsedRealtime() < 4_000L
+            ) {
+                delay((sceneEntryMs + 1_100L - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
             }
         }
         if (entering) {
             Log.i(TAG, "Cinema entrance fade started")
+            stereoEngine?.onFirstRoomReady()
             curtain?.fade(reveal = true)
             handoff.revealed = true
             Log.i(TAG, "Cinema entrance revealed")
+        } else {
+            stereoEngine?.onFirstRoomReady()
         }
-        stereoEngine?.onFirstRoomReady()
         if (!handoff.exiting && latestState.shouldUseStage) controller.finishCinemaTransfer()
     }
 
@@ -1264,7 +1283,7 @@ private fun PlayerScene(
                         timelineBounds = bounds
                     },
                     onRecenterStage = {
-                        requestReanchor("manual-hud", settleMs = 220L, maxWaitMs = 600L)
+                        requestReanchor("manual-hud", settleMs = 220L, maxWaitMs = 600L, allowEarlyConverge = true)
                         hudInteraction++
                     },
                 )
@@ -1293,7 +1312,7 @@ private fun PlayerScene(
                     onInteraction = { hudInteraction++ },
                     controlsVisible = false,
                     onRecenterStage = {
-                        requestReanchor("manual-hud", settleMs = 220L, maxWaitMs = 600L)
+                        requestReanchor("manual-hud", settleMs = 220L, maxWaitMs = 600L, allowEarlyConverge = true)
                         hudInteraction++
                     },
                 )

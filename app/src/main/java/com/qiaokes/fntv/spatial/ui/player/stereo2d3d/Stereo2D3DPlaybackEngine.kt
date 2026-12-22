@@ -43,6 +43,7 @@ import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
+import com.qiaokes.fntv.spatial.data.remote.PlaybackCacheDataSource
 import com.qiaokes.fntv.spatial.data.remote.StreamTarget
 import com.qiaokes.fntv.spatial.data.remote.UnexpectedHlsStreamException
 import com.qiaokes.fntv.spatial.domain.model.AudioTrack
@@ -535,7 +536,9 @@ internal class Stereo2D3DPlaybackEngine(
                     dataSourceFactory,
                     CinemaExtractorsFactory(
                         initialSubtitleParserFactory = subtitleParserFactory,
-                        cuesDataSourceFactory = dataSourceFactory,
+                        cuesDataSourceFactory =
+                            (dataSourceFactory as? PlaybackCacheDataSource.Factory)?.withoutPlayheadTracking()
+                                ?: dataSourceFactory,
                         deferMkvCuesSeek = !isHls && startPositionMs <= 0L,
                     ),
                 )
@@ -1028,9 +1031,16 @@ internal class Stereo2D3DPlaybackEngine(
         if (!directSurfaceMode && rendererStarted.get()) {
             renderer.onSeekOrCut()
         }
-        mainHandler.post {
+        val target = positionMs.coerceAtLeast(0L)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
             if (!released.get()) {
-                exoPlayer?.seekTo(positionMs.coerceAtLeast(0L))
+                exoPlayer?.seekTo(target)
+            }
+        } else {
+            mainHandler.post {
+                if (!released.get()) {
+                    exoPlayer?.seekTo(target)
+                }
             }
         }
     }

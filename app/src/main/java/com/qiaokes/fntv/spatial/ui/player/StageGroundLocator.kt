@@ -20,6 +20,7 @@ import com.pico.spatial.tracking.hmd.HMDTrackingProvider
 import com.qiaokes.fntv.spatial.domain.model.FloorPlaneCandidate
 import com.qiaokes.fntv.spatial.domain.model.HmdPoseSample
 import com.qiaokes.fntv.spatial.domain.model.StageAnchorPose
+import com.qiaokes.fntv.spatial.domain.model.hasConvergedStageAnchor
 import com.qiaokes.fntv.spatial.domain.model.resolveStageAnchor
 import com.qiaokes.fntv.spatial.domain.model.selectFloorY
 import java.util.Locale
@@ -27,8 +28,11 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -39,6 +43,7 @@ private const val TAG = "FntvGroundAnchor"
 private const val POLL_INTERVAL_MS = 30L
 private const val MIN_COLLECT_AFTER_FIRST_MS = 180L
 private const val PLANE_LOAD_TIMEOUT_MS = 250L
+private const val EARLY_PLANE_LOAD_TIMEOUT_MS = 100L
 
 internal data class GroundAnchorResult(
     val pose: StageAnchorPose,
@@ -58,6 +63,7 @@ internal suspend fun sampleStageGroundAnchor(
     stageOriginEntity: Entity?,
     settleWindowMs: Long,
     maxWaitMs: Long,
+    allowEarlyConverge: Boolean = false,
     onPreviewEstimate: (StageAnchorPose) -> Unit = {},
 ): GroundAnchorResult? = withContext(Dispatchers.Main.immediate) {
     val startMs = SystemClock.elapsedRealtime()
@@ -65,15 +71,18 @@ internal suspend fun sampleStageGroundAnchor(
         .onFailure { Log.w(TAG, "HMDTrackingProvider unavailable", it) }
         .getOrNull() ?: return@withContext null
 
-    val latestPoseChannel = Channel<HMDPose>(capacity = Channel.CONFLATED)
-    val hmdListener = DataProvider.DataListener<HMDTrackingData> { data ->
-        // Callback runs off the main thread; never touch ECS entities here.
-        latestPoseChannel.trySend(data.hmdPose)
-    }
+    coroutineScope {
+        val latestPoseChannel = Channel<HMDPose>(capacity = Channel.CONFLATED)
+        val hmdListener = DataProvider.DataListener<HMDTrackingData> { data ->
+            // Callback runs off the main thread; never touch ECS entities here.
+            latestPoseChannel.trySend(data.hmdPose)
+        }
 
-    val observedPlanes = ConcurrentHashMap<UUID, PlaneAnchor>()
-    var planeSubscription: Cancellable? = null
-    var planeStarted = false
+        val observedPlanes = ConcurrentHashMap<UUID, PlaneAnchor>()
+        var planeSubscription: Cancellable? = null
+        var planeStarted = false
+        var planeLoadJob: Deferred<Array<PlaneAnchor>>? = null
+        val planeLoadTimeoutMs = if (allowEarlyConverge) EARLY_PLANE_LOAD_TIMEOUT_MS else PLANE_LOAD_TIMEOUT_MS
 
     val samples = mutableListOf<HmdPoseSample>()
     var firstValidAtMs: Long? = null
@@ -185,9 +194,20 @@ internal suspend fun sampleStageGroundAnchor(
                 }
             }
 
+            if (planeStarted &&
+                planeLoadJob == null &&
+                runCatching { PlaneTrackingManager.state }.getOrNull() == TrackingState.RUNNING
+            ) {
+                planeLoadJob = async(Dispatchers.IO) {
+                    runCatching { PlaneTrackingManager.loadAllAnchors() }.getOrDefault(emptyArray())
+                }
+            }
+
             val elapsed = nowMs - startMs
             val firstValid = firstValidAtMs
+            val convergedEarly = allowEarlyConverge && hasConvergedStageAnchor(samples)
             val done = elapsed >= maxWaitMs ||
+                convergedEarly ||
                 (firstValid != null && elapsed >= settleWindowMs && (nowMs - firstValid) >= MIN_COLLECT_AFTER_FIRST_MS)
             if (done) break
 
@@ -198,42 +218,56 @@ internal suspend fun sampleStageGroundAnchor(
         var detectedFloorY: Float? = null
         var floorSource = "stage-y0"
 
-        if (rough != null && planeStarted && runCatching { PlaneTrackingManager.state }.getOrNull() == TrackingState.RUNNING) {
-            val snapshot = withTimeoutOrNull(PLANE_LOAD_TIMEOUT_MS) {
-                withContext(Dispatchers.IO) {
+        if (rough != null && planeStarted) {
+            val activePlaneJob = planeLoadJob ?: if (
+                runCatching { PlaneTrackingManager.state }.getOrNull() == TrackingState.RUNNING
+            ) {
+                async(Dispatchers.IO) {
                     runCatching { PlaneTrackingManager.loadAllAnchors() }.getOrDefault(emptyArray())
-                }
-            }.orEmpty()
-            for (anchor in snapshot) {
-                observedPlanes[anchor.anchorUUID] = anchor
+                }.also { planeLoadJob = it }
+            } else {
+                null
             }
-            if (observedPlanes.isNotEmpty()) {
-                val candidates = observedPlanes.values.mapNotNull { anchor ->
-                    val worldPos = anchor.transform.position
-                    val localPos = if (stageOriginEntity != null) {
-                        runCatching { stageOriginEntity.convertPositionFrom(worldPos, null) }
-                            .getOrDefault(worldPos)
-                    } else {
-                        worldPos
-                    }
-                    FloorPlaneCandidate(
-                        x = localPos.x,
-                        y = localPos.y,
-                        z = localPos.z,
-                        extentX = anchor.boundingBoxSize.x,
-                        extentZ = anchor.boundingBoxSize.y,
-                        isFloorSemantic = anchor.semantics == SemanticLabelType.FLOOR,
-                        isHorizontalUpward = anchor.planeOrientation == PlaneOrientation.HORIZONTAL_UPWARD,
-                    )
+            if (activePlaneJob != null) {
+                val snapshot = withTimeoutOrNull(planeLoadTimeoutMs) {
+                    activePlaneJob.await()
                 }
-                detectedFloorY = selectFloorY(rough.anchorX, rough.eyeY, rough.anchorZ, candidates)
-                if (detectedFloorY != null) {
-                    floorSource = "plane-floor(${candidates.size})"
+                if (snapshot == null) {
+                    activePlaneJob.cancel()
+                }
+                for (anchor in snapshot.orEmpty()) {
+                    observedPlanes[anchor.anchorUUID] = anchor
+                }
+                if (observedPlanes.isNotEmpty()) {
+                    val candidates = observedPlanes.values.mapNotNull { anchor ->
+                        val worldPos = anchor.transform.position
+                        val localPos = if (stageOriginEntity != null) {
+                            runCatching { stageOriginEntity.convertPositionFrom(worldPos, null) }
+                                .getOrDefault(worldPos)
+                        } else {
+                            worldPos
+                        }
+                        FloorPlaneCandidate(
+                            x = localPos.x,
+                            y = localPos.y,
+                            z = localPos.z,
+                            extentX = anchor.boundingBoxSize.x,
+                            extentZ = anchor.boundingBoxSize.y,
+                            isFloorSemantic = anchor.semantics == SemanticLabelType.FLOOR,
+                            isHorizontalUpward = anchor.planeOrientation == PlaneOrientation.HORIZONTAL_UPWARD,
+                        )
+                    }
+                    detectedFloorY = selectFloorY(rough.anchorX, rough.eyeY, rough.anchorZ, candidates)
+                    if (detectedFloorY != null) {
+                        floorSource = "plane-floor(${candidates.size})"
+                    } else {
+                        floorSource = "stage-y0(planes=${candidates.size})"
+                    }
                 } else {
-                    floorSource = "stage-y0(planes=${candidates.size})"
+                    floorSource = "stage-y0(no-planes)"
                 }
             } else {
-                floorSource = "stage-y0(no-planes)"
+                floorSource = "stage-y0(plane-state=${runCatching { PlaneTrackingManager.state }.getOrNull()})"
             }
         } else if (hasSpatialPermission && planeStarted) {
             floorSource = "stage-y0(plane-state=${runCatching { PlaneTrackingManager.state }.getOrNull()})"
@@ -278,6 +312,7 @@ internal suspend fun sampleStageGroundAnchor(
             null
         }
     } finally {
+        planeLoadJob?.cancel()
         runCatching { hmdProvider.removeListener(hmdListener) }
         runCatching { hmdProvider.stop() }
         latestPoseChannel.close()
@@ -285,5 +320,6 @@ internal suspend fun sampleStageGroundAnchor(
         if (planeStarted) {
             runCatching { PlaneTrackingManager.stop() }
         }
+    }
     }
 }

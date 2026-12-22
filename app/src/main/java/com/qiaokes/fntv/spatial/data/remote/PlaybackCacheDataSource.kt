@@ -32,13 +32,18 @@ import kotlin.math.min
 internal class PlaybackCacheDataSource(
     private val upstreamFactory: DataSource.Factory,
     private val session: PlaybackCacheSession,
+    private val trackPlayhead: Boolean = true,
 ) : BaseDataSource(/* isNetwork = */ true) {
     class Factory(
         private val upstreamFactory: DataSource.Factory,
         private val session: PlaybackCacheSession,
+        private val trackPlayhead: Boolean = true,
     ) : DataSource.Factory {
+        fun withoutPlayheadTracking(): Factory =
+            if (!trackPlayhead) this else Factory(upstreamFactory, session, trackPlayhead = false)
+
         override fun createDataSource(): DataSource =
-            PlaybackCacheDataSource(upstreamFactory, session)
+            PlaybackCacheDataSource(upstreamFactory, session, trackPlayhead)
     }
 
     private var dataSpec: DataSpec? = null
@@ -80,7 +85,7 @@ internal class PlaybackCacheDataSource(
         upstreamOpenedAtNanos = 0L
         upstreamBytesRead = 0L
         opened = true
-        session.onPlayhead(position)
+        if (trackPlayhead) session.onPlayhead(position)
         transferStarted(dataSpec)
         return resolvedLength
     }
@@ -113,7 +118,7 @@ internal class PlaybackCacheDataSource(
                         position += read
                         if (bytesRemaining != C.LENGTH_UNSET.toLong()) bytesRemaining -= read
                         bytesTransferred(read)
-                        session.onPlayhead(position)
+                        if (trackPlayhead) session.onPlayhead(position)
                         if (cacheInputAvailable <= 0L) closeCacheInput()
                         return read
                     }
@@ -137,7 +142,7 @@ internal class PlaybackCacheDataSource(
                         position += read
                         if (bytesRemaining != C.LENGTH_UNSET.toLong()) bytesRemaining -= read
                         bytesTransferred(read)
-                        session.onPlayhead(position)
+                        if (trackPlayhead) session.onPlayhead(position)
                         if (position / blockSize != inFlight.blockIndex) {
                             currentInFlight = null
                         }
@@ -188,7 +193,7 @@ internal class PlaybackCacheDataSource(
                     upstreamBytesRead += read
                     tee?.write(buffer, offset, read)
                     bytesTransferred(read)
-                    session.onPlayhead(position)
+                    if (trackPlayhead) session.onPlayhead(position)
                     if (upstreamRemainingInBlock != C.LENGTH_UNSET.toLong() && upstreamRemainingInBlock <= 0L) {
                         closeUpstream(commitTee = true, recordThroughput = true)
                     }
@@ -245,14 +250,16 @@ internal class PlaybackCacheDataSource(
                     continue
                 }
 
-                val startedFlight = session.getOrStartInFlightBlock(
-                    blockIndex = blockIndex,
-                    uriHint = dataSpec?.uri,
-                    startOffsetInBlock = offsetInBlock.toInt(),
-                )
-                if (startedFlight != null) {
-                    currentInFlight = startedFlight
-                    continue
+                if (trackPlayhead && offsetInBlock == 0L) {
+                    val startedFlight = session.getOrStartInFlightBlock(
+                        blockIndex = blockIndex,
+                        uriHint = dataSpec?.uri,
+                        startOffsetInBlock = 0,
+                    )
+                    if (startedFlight != null) {
+                        currentInFlight = startedFlight
+                        continue
+                    }
                 }
             }
             openUpstreamBlock()
@@ -295,7 +302,7 @@ internal class PlaybackCacheDataSource(
             return
         }
         val blockSpec = session.blockSpecBuilder(spec.uri, spec.uri?.toString().orEmpty(), position, rangeLength)
-        session.cancelPrefetchForPlayback(position / blockSize)
+        if (trackPlayhead) session.cancelPrefetchForPlayback(position / blockSize)
         val source = upstreamFactory.createDataSource()
         try {
             source.open(blockSpec)
@@ -344,7 +351,7 @@ internal class PlaybackCacheDataSource(
             if (commitTee) activeTee.finish() else activeTee.cancel()
         }
         runCatching { source?.close() }
-        if (recordThroughput && bytes > 0L && openedAt > 0L) {
+        if (trackPlayhead && recordThroughput && bytes > 0L && openedAt > 0L) {
             val elapsed = System.nanoTime() - openedAt
             if (elapsed > 0L) session.recordPlaybackBlockFetch(bytes, elapsed)
         }

@@ -139,4 +139,52 @@ class SeekBarGestureTest {
         assertEquals(0.55f, gesture.scrubFraction, 1e-6f)
         assertEquals(0.55f, gesture.onRelease()!!, 1e-6f)
     }
+
+    @Test
+    fun thumbDragUsesSmallerSlopThanTrackTapToDrag() {
+        val start = 0.30f
+        val thumbDownX = xAt(start) + 4f
+        val thumbGesture = SeekBarGesture(
+            downX = thumbDownX,
+            startFraction = start,
+            insetPx = insetPx,
+            usableWidthPx = usableWidthPx,
+            dragSlopPx = 12f,
+            thumbHitRadiusPx = thumbHitRadiusPx,
+            thumbDragSlopPx = 2f,
+        )
+        assertTrue(thumbGesture.startedOnThumb)
+        assertNull(thumbGesture.onMove(thumbDownX + 1.5f))
+        assertEquals(start + 0.004f, thumbGesture.onMove(thumbDownX + 6f)!!, 1e-6f)
+        assertTrue(thumbGesture.hasDragged)
+        assertEquals(start + 0.004f, thumbGesture.onRelease()!!, 1e-6f)
+
+        val trackDownX = xAt(0.75f)
+        val trackGesture = SeekBarGesture(
+            downX = trackDownX,
+            startFraction = start,
+            insetPx = insetPx,
+            usableWidthPx = usableWidthPx,
+            dragSlopPx = 12f,
+            thumbHitRadiusPx = thumbHitRadiusPx,
+            thumbDragSlopPx = 2f,
+        )
+        assertFalse(trackGesture.startedOnThumb)
+        assertNull(trackGesture.onMove(trackDownX + 6f, liveFraction = 0.31f))
+        assertFalse(trackGesture.hasDragged)
+        assertEquals(0.75f, trackGesture.onRelease()!!, 1e-6f)
+
+        val trackDragGesture = SeekBarGesture(
+            downX = trackDownX,
+            startFraction = start,
+            insetPx = insetPx,
+            usableWidthPx = usableWidthPx,
+            dragSlopPx = 12f,
+            thumbHitRadiusPx = thumbHitRadiusPx,
+            thumbDragSlopPx = 2f,
+        )
+        assertEquals(0.35f, trackDragGesture.onMove(trackDownX + 52f, liveFraction = 0.31f)!!, 1e-6f)
+        assertTrue(trackDragGesture.hasDragged)
+        assertEquals(0.35f, trackDragGesture.onRelease()!!, 1e-6f)
+    }
 }

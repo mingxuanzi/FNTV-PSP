@@ -254,6 +254,9 @@ internal class PlaybackCacheSession(
     private var activePrefetchBlock: Long = -1L
 
     @Volatile
+    private var prefetchDeferUntilNanos: Long = 0L
+
+    @Volatile
     private var activeInFlight: InFlightBlock? = null
 
     private val prefetchBufferLock = Any()
@@ -582,10 +585,16 @@ internal class PlaybackCacheSession(
 
     fun onPlayhead(positionBytes: Long) {
         val block = positionBytes.coerceAtLeast(0L) / blockSize.toLong()
-        if (block == lastNotifiedBlock) return
+        val previousBlock = lastNotifiedBlock
+        if (block == previousBlock) return
         if (closed || !manager.enabled) return
+        val isSeekJump = previousBlock >= 0L && (block < previousBlock || block > previousBlock + 1L)
         lastNotifiedBlock = block
         playheadBlock = block
+        if (isSeekJump) {
+            prefetchDeferUntilNanos = System.nanoTime() + SEEK_PREFETCH_COOLDOWN_NANOS
+            cancelStaleBackgroundForSeek(block)
+        }
         if (prefetchThroughputOk()) ensurePrefetch()
     }
 
@@ -623,6 +632,11 @@ internal class PlaybackCacheSession(
 
     private suspend fun runPrefetchLoop(gen: Long) {
         while (isActiveScope(gen)) {
+            val deferRemainingNs = prefetchDeferUntilNanos - System.nanoTime()
+            if (deferRemainingNs > 0L) {
+                delay((deferRemainingNs / 1_000_000L).coerceIn(25L, 250L))
+                continue
+            }
             if (!prefetchThroughputOk()) {
                 delay(500)
                 continue
@@ -690,18 +704,25 @@ internal class PlaybackCacheSession(
             source = ds
             activePrefetchSource = ds
             activePrefetchBlock = index
+            if (!isActiveScope(gen) || activePrefetchBlock != index || activePrefetchSource !== ds) {
+                return FetchResult.CANCELLED
+            }
             ds.open(spec)
             val buffer = prefetchBuffer ?: ByteArray(blockSize).also { prefetchBuffer = it }
             var total = 0
             while (total < requestLength) {
-                if (!isActiveScope(gen)) return FetchResult.CANCELLED
+                if (!isActiveScope(gen) || activePrefetchBlock != index || activePrefetchSource !== ds) {
+                    return FetchResult.CANCELLED
+                }
                 val read = ds.read(buffer, total, (requestLength - total).toInt())
                 if (read == C.RESULT_END_OF_INPUT) break
                 if (read <= 0) break
                 total += read
             }
             if (total > 0) {
-                if (!isActiveScope(gen)) return FetchResult.CANCELLED
+                if (!isActiveScope(gen) || activePrefetchBlock != index || activePrefetchSource !== ds) {
+                    return FetchResult.CANCELLED
+                }
                 if (!writeBlock(index, buffer, total, gen)) return FetchResult.CANCELLED
             }
             if (requestLength < blockSize.toLong() || total < requestLength) FetchResult.EOF else FetchResult.OK
@@ -711,7 +732,9 @@ internal class PlaybackCacheSession(
             if (error is HttpDataSource.InvalidResponseCodeException && error.responseCode == 416) {
                 return FetchResult.EOF
             }
-            if (closed || !manager.enabled || manager.clearGeneration != gen) {
+            val superseded = source != null &&
+                (activePrefetchBlock != index || activePrefetchSource !== source)
+            if (closed || !manager.enabled || manager.clearGeneration != gen || superseded) {
                 FetchResult.CANCELLED
             } else {
                 Log.w(TAG, "progressive prefetch failed block=$index: ${error.message}")
@@ -732,6 +755,33 @@ internal class PlaybackCacheSession(
         activePrefetchSource = null
         activePrefetchBlock = -1L
         if (active != null) runCatching { active.close() }
+    }
+
+    /** Aborts stale prefetch and idle non-block-0 in-flight downloads when playback seeks. */
+    @OptIn(UnstableApi::class)
+    private fun cancelStaleBackgroundForSeek(targetBlock: Long) {
+        val prefetchBlock = activePrefetchBlock
+        if (prefetchBlock >= 0L && (prefetchBlock < targetBlock || prefetchBlock > targetBlock + LOOKAHEAD_BLOCKS)) {
+            val active = activePrefetchSource
+            activePrefetchSource = null
+            activePrefetchBlock = -1L
+            if (active != null) runCatching { active.close() }
+        }
+        val staleFlight: InFlightBlock? = synchronized(lock) {
+            val existing = activeInFlight
+            if (existing != null &&
+                !existing.isDone() &&
+                existing.blockIndex != targetBlock &&
+                existing.blockIndex != 0L &&
+                existing.activeReaders.get() == 0
+            ) {
+                activeInFlight = null
+                existing
+            } else {
+                null
+            }
+        }
+        staleFlight?.cancel()
     }
 
     fun onCacheCleared() {
@@ -782,6 +832,7 @@ internal class PlaybackCacheSession(
     private companion object {
         const val TAG = "FntvPlaybackCache"
         const val LOOKAHEAD_BLOCKS = 6L
+        const val SEEK_PREFETCH_COOLDOWN_NANOS = 600_000_000L
         const val MIN_PREFETCH_THROUGHPUT_BYTES_PER_SEC = 3.0 * 1024.0 * 1024.0
     }
 }

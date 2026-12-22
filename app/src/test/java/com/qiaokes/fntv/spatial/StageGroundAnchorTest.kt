@@ -9,6 +9,7 @@ import com.qiaokes.fntv.spatial.domain.model.StageAnchorPose
 import com.qiaokes.fntv.spatial.domain.model.VrHudPosition
 import com.qiaokes.fntv.spatial.domain.model.computeImmersiveRootPose
 import com.qiaokes.fntv.spatial.domain.model.extractHorizontalYawRad
+import com.qiaokes.fntv.spatial.domain.model.hasConvergedStageAnchor
 import com.qiaokes.fntv.spatial.domain.model.resolveStageAnchor
 import com.qiaokes.fntv.spatial.domain.model.selectFloorY
 import com.qiaokes.fntv.spatial.ui.player.AnchorSource
@@ -299,6 +300,50 @@ class StageGroundAnchorTest {
         assertEquals(1.40f, store2.getScreenLightIntensity(ImmersiveEnvironment.IMAX_THEATER.id), 1e-4f)
         assertEquals(VrHudPosition(-0.20f, 1.25f, -1.55f), store2.getVrHudPosition())
         assertTrue(store2.hasRequestedSpatialDataPermission())
+    }
+
+    @Test
+    fun hasConvergedStageAnchorRequiresTightStationaryTailCluster() {
+        val q = quatAxisAngle(0f, 1f, 0f, 0.25f)
+        fun sample(x: Float, y: Float, z: Float, elapsedMs: Long, rot: FloatArray = q) =
+            HmdPoseSample(x, y, z, rot[0], rot[1], rot[2], rot[3], elapsedMs)
+
+        // Too few valid samples or insufficient span.
+        val tooFew = listOf(
+            sample(0f, 0f, 0f, 0L, floatArrayOf(0f, 0f, 0f, 1f)),
+            sample(0.1f, 1.5f, -0.2f, 30L),
+            sample(0.1f, 1.5f, -0.2f, 90L),
+            sample(0.1f, 1.5f, -0.2f, 150L),
+        )
+        assertEquals(false, hasConvergedStageAnchor(tooFew))
+
+        val shortSpan = listOf(
+            sample(0.1f, 1.5f, -0.2f, 0L),
+            sample(0.1f, 1.5f, -0.2f, 30L),
+            sample(0.1f, 1.5f, -0.2f, 60L),
+            sample(0.1f, 1.5f, -0.2f, 90L),
+        )
+        assertEquals(false, hasConvergedStageAnchor(shortSpan))
+
+        // Still moving within the trailing window (exceeds 0.025m envelope).
+        val moving = listOf(
+            sample(0.10f, 1.50f, -0.20f, 0L),
+            sample(0.12f, 1.50f, -0.20f, 40L),
+            sample(0.14f, 1.50f, -0.20f, 80L),
+            sample(0.16f, 1.50f, -0.20f, 120L),
+        )
+        assertEquals(false, hasConvergedStageAnchor(moving))
+
+        // Initial zero / unstable poses followed by 4 tight stationary samples spanning >= 120ms.
+        val converged = listOf(
+            sample(0f, 0f, 0f, 0L, floatArrayOf(0f, 0f, 0f, 1f)),
+            sample(0.50f, 1.50f, 0.30f, 20L),
+            sample(0.10f, 1.50f, -0.20f, 50L),
+            sample(0.105f, 1.502f, -0.195f, 90L),
+            sample(0.11f, 1.498f, -0.202f, 130L),
+            sample(0.108f, 1.501f, -0.198f, 170L),
+        )
+        assertTrue(hasConvergedStageAnchor(converged))
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

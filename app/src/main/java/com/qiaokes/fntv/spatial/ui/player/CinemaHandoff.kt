@@ -54,10 +54,10 @@ internal class CinemaHandoff {
     }
 
     companion object {
-        const val WINDOW_OUT_MS = 260
-        const val ROOM_IN_MS = 620
-        const val ROOM_OUT_MS = 340
-        const val WINDOW_IN_MS = 420
+        const val WINDOW_OUT_MS = 160
+        const val ROOM_IN_MS = 360
+        const val ROOM_OUT_MS = 300
+        const val WINDOW_IN_MS = 320
         const val SWITCH_OUT_MS = 260
         const val SWITCH_IN_MS = 560
 

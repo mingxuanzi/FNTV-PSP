@@ -300,14 +300,19 @@ client (`QiaoKes/fntv-electron`).
   cross move until release. The planar player's advanced settings can restore
   the default if the bar is out of sight.
   Seeking commits on release; `SeekBarGesture` drags relatively from current
-  progress while held (only clicking the track outside the dot jumps), and the
+  progress while held (tighter `thumbDragSlopPx` on the dot, hover-safe pointer loop,
+  and only clicking the track outside the dot jumps), and the
   HUD polls progress at 200ms and holds the seek target until the player reports
   completion (5s cap) instead of snapping back while the NAS transcode catches
-  up. Cold Stage entry retries `minimizeWindowContainer("FNTVMainWindow")` via
-  `ensureMainWindowMinimized` (gating entrance reveal with a 1500ms cap), and
-  exiting the Stage calls `restoreWindowContainer("FNTVMainWindow")` before
-  `closeStage` so it always returns to Home, even when the window was already
-  minimized by a previous Stage entry.
+  up. Progressive cache `onPlayhead` cancels stale prefetch and idle non-block-0
+  in-flight downloads on seek jumps (with a short prefetch cooldown), mid-block
+  seeks stream directly, and async MKV `Cues` uses `withoutPlayheadTracking()`.
+  Cold Stage entry retries `minimizeWindowContainer("FNTVMainWindow")` via
+  `ensureMainWindowMinimized` (40ms poll, deadline measured from `sceneEntryMs`),
+  early-converges `StageGroundLocator` with parallel plane loading on entry,
+  starts playback as the iris opens, and exiting the Stage calls
+  `restoreWindowContainer("FNTVMainWindow")` before `closeStage` so it always
+  returns to Home, even when the window was already minimized by a previous Stage entry.
   Media3 direct playback applies the planned or manually selected audio track
   after track discovery. DtsCoreRenderer keeps the FFmpeg decoder on the DTS
   core for audio/vnd.dts packets with intermittent HD extensions. Explicit
