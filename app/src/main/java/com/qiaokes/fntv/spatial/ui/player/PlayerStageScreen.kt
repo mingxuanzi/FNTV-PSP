@@ -169,6 +169,9 @@ fun PlayerStageScreen() {
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val handoff = remember { CinemaHandoff() }
+    var mainWindowMinimized by remember { mutableStateOf(false) }
+    var minimizeRetrySignal by remember { mutableStateOf(0) }
+    val mainWindowRestored = remember { booleanArrayOf(false) }
     if (LocalOnBackPressedDispatcherOwner.current != null) {
         BackHandler { handoff.requestExit() }
     }
@@ -198,6 +201,9 @@ fun PlayerStageScreen() {
                         resumeStageOnForeground = false
                         controller.resume()
                     }
+                    if (!handoff.exiting && !mainWindowMinimized) {
+                        minimizeRetrySignal++
+                    }
                     if (!handoff.exiting &&
                         android.os.SystemClock.elapsedRealtime() - stageAttachElapsedMs >= 1_200L
                     ) {
@@ -209,6 +215,20 @@ fun PlayerStageScreen() {
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(navigator, handoff.exiting, minimizeRetrySignal) {
+        if (handoff.exiting || mainWindowMinimized) return@LaunchedEffect
+        val ok = ensureMainWindowMinimized(
+            isExiting = { handoff.exiting },
+            minimize = { navigator.minimizeWindowContainer("FNTVMainWindow") },
+        )
+        if (ok) {
+            mainWindowMinimized = true
+            Log.i(TAG, "Minimized FNTVMainWindow while Stage is active")
+        } else if (!handoff.exiting) {
+            Log.w(TAG, "FNTVMainWindow did not minimize within retry window")
+        }
     }
 
     DisposableEffect(activity) {
@@ -235,9 +255,13 @@ fun PlayerStageScreen() {
         }
         Log.i(TAG, "Cinema exit covered")
         stageCloseScope.launch {
+            // restoreWindowContainer requires Full Space to still be active;
+            // restore while the exit curtain covers both eyes, before closing the Stage.
+            mainWindowRestored[0] = runCatching {
+                navigator.restoreWindowContainer("FNTVMainWindow")
+            }.getOrDefault(false)
             runCatching { navigator.closeStage() }
             if (!toWindow) model.onEvent(PlayerStageEvent.Close)
-            runCatching { navigator.restoreWindowContainer("FNTVMainWindow") }
             delay(150)
             // Closing a Full Space Stage leaves the app's task in the
             // background on PICO OS. restoreWindowContainer only un-minimizes
@@ -258,22 +282,21 @@ fun PlayerStageScreen() {
 
     DisposableEffect(model) {
         model.onEvent(PlayerStageEvent.Attached)
-        runCatching {
-            navigator.minimizeWindowContainer("FNTVMainWindow")
-        }
         onDispose {
             model.onEvent(PlayerStageEvent.Detached)
             // Always restore, even when the window was already minimized before
             // this Stage opened. Tracking "did we minimize it" left the browse
             // window hidden after the second Stage entry, which looked like an
             // empty home screen after exit.
-            runCatching { navigator.restoreWindowContainer("FNTVMainWindow") }
+            if (!mainWindowRestored[0]) {
+                runCatching { navigator.restoreWindowContainer("FNTVMainWindow") }
+            }
         }
     }
 
     val hasBackend = controller.stereoEngine != null || controller.player != null
     if ((state.plan != null && hasBackend) || handoff.keepRoomWhileLoading(state)) {
-        PlayerScene(state, controller, handoff, reanchorOnResumeSignal)
+        PlayerScene(state, controller, handoff, reanchorOnResumeSignal, mainWindowMinimized)
     } else if (!handoff.exiting) {
         StageLoading(state.error, handoff::requestExit)
     }
@@ -285,6 +308,7 @@ private fun PlayerScene(
     controller: PlayerController,
     handoff: CinemaHandoff,
     reanchorOnResumeSignal: Int,
+    mainWindowMinimized: Boolean,
 ) {
     val plan = state.plan
     val player = controller.player.takeIf { plan != null }
@@ -881,7 +905,15 @@ private fun PlayerScene(
         }
     }
 
-    LaunchedEffect(stereoEngine, isVr, firstRoomSettled, firstAnchorSettled, handoff.exiting, state.error != null) {
+    LaunchedEffect(
+        stereoEngine,
+        isVr,
+        firstRoomSettled,
+        firstAnchorSettled,
+        mainWindowMinimized,
+        handoff.exiting,
+        state.error != null,
+    ) {
         if (handoff.exiting) return@LaunchedEffect
         val entering = !handoff.revealed
         if (!entering && stereoEngine?.needsFirstRoom != true) return@LaunchedEffect
@@ -893,6 +925,11 @@ private fun PlayerScene(
         if (entering && !firstAnchorSettled && state.error == null) {
             // Wait for the one-shot ground & height anchor (capped by maxWaitMs = 1100ms).
             return@LaunchedEffect
+        }
+        if (entering && !mainWindowMinimized && state.error == null) {
+            // Hold the entrance curtain briefly until FNTVMainWindow has minimized
+            // once Full Space activates, capped so playback can never stall.
+            delay(1_500L)
         }
         if (stereoEngine != null && state.error == null) {
             // A new UHD decoder can attach to an already revealed room. Let the

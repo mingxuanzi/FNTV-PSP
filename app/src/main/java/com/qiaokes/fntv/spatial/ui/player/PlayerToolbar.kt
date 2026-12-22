@@ -119,6 +119,7 @@ import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.SrAccelerator
 import com.qiaokes.fntv.spatial.ui.theme.AppColors
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.math.sign
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -597,6 +598,8 @@ private fun ToolbarTitleSection(
 }
 
 internal val PlaybackTimelineHeight = 82.dp
+private val SeekBarInset = 18.dp
+private val SeekBarHandleSize = 64.dp
 
 @Composable
 internal fun PlaybackTimeline(
@@ -634,10 +637,8 @@ internal fun PlaybackTimeline(
             positionMs = { progress.value.positionMs },
             durationMs = durationMs,
             enabled = hasPlan && durationMs > 0L,
-            onScrubPreview = { preview ->
-                scrubPreviewMs = preview
-                onScrubbingChanged(preview != null)
-            },
+            onScrubPreview = { preview -> scrubPreviewMs = preview },
+            onInteractingChanged = onScrubbingChanged,
             onSeekCommit = { targetMs ->
                 controller.seekTo(targetMs)
             },
@@ -658,9 +659,68 @@ internal fun PlaybackTimeline(
 }
 
 /**
+ * Tracks a single seek-bar press/drag gesture in pointer pixels:
+ * - Holding and dragging always moves relatively from the thumb's original
+ *   position (原位), never jumping to where the user looked on down.
+ * - Tapping/clicking the track away from the thumb (release before drag slop)
+ *   jumps directly to the clicked position.
+ * - Tapping the thumb without dragging is a no-op so gaze offset never seeks.
+ */
+internal class SeekBarGesture(
+    private val downX: Float,
+    startFraction: Float,
+    private val insetPx: Float,
+    usableWidthPx: Float,
+    private val dragSlopPx: Float,
+    thumbHitRadiusPx: Float,
+) {
+    private val clampedStart = startFraction.coerceIn(0f, 1f)
+    private val safeUsableWidth = usableWidthPx.coerceAtLeast(1f)
+    private val thumbCenterX = insetPx + safeUsableWidth * clampedStart
+
+    val startedOnThumb: Boolean = abs(downX - thumbCenterX) <= thumbHitRadiusPx
+    var hasDragged: Boolean = false
+        private set
+    val isScrubbing: Boolean
+        get() = startedOnThumb || hasDragged
+    var scrubFraction: Float = clampedStart
+        private set
+    private var lastDragX: Float = downX
+
+    fun onMove(pointerX: Float, liveFraction: Float = clampedStart): Float? {
+        if (!pointerX.isFinite()) return null
+        if (!hasDragged) {
+            val totalDx = pointerX - downX
+            if (abs(totalDx) < dragSlopPx) return null
+            hasDragged = true
+            val originFraction = if (startedOnThumb) clampedStart else liveFraction.coerceIn(0f, 1f)
+            val initialDelta = totalDx - sign(totalDx) * dragSlopPx
+            val next = (originFraction + initialDelta / safeUsableWidth).coerceIn(0f, 1f)
+            scrubFraction = next
+            lastDragX = pointerX
+            return next
+        }
+        val stepDx = pointerX - lastDragX
+        lastDragX = pointerX
+        if (stepDx == 0f) return null
+        val next = (scrubFraction + stepDx / safeUsableWidth).coerceIn(0f, 1f)
+        if (next == scrubFraction) return null
+        scrubFraction = next
+        return next
+    }
+
+    fun onRelease(): Float? {
+        if (hasDragged) return scrubFraction
+        if (startedOnThumb) return null
+        return ((downX - insetPx) / safeUsableWidth).coerceIn(0f, 1f)
+    }
+}
+
+/**
  * Spatial-first precision seek bar:
- * - Single [awaitEachGesture] pipeline: locks immediately on [awaitFirstDown]
- *   with zero horizontal-slop delay and full immunity to VR hand vertical arc.
+ * - Single [awaitEachGesture] pipeline with full immunity to VR hand vertical arc.
+ * - Dragging always scrubs relatively from the dot's original position (原位);
+ *   only clicking/tapping the track when not holding the dot jumps to that point.
  * - Reads live `size.width` and latest `durationMs` without restarting gestures
  *   when HLS duration adjusts.
  * - Commits a single clean seek on pointer release so the decoder and loopback
@@ -674,10 +734,12 @@ private fun PrecisionSeekBar(
     onScrubPreview: (Long?) -> Unit,
     onSeekCommit: (Long) -> Unit,
     modifier: Modifier = Modifier,
+    onInteractingChanged: (Boolean) -> Unit = {},
 ) {
     val latestDuration by rememberUpdatedState(durationMs.coerceAtLeast(1L))
     val latestOnPreview by rememberUpdatedState(onScrubPreview)
     val latestOnCommit by rememberUpdatedState(onSeekCommit)
+    val latestOnInteractingChanged by rememberUpdatedState(onInteractingChanged)
 
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
@@ -723,59 +785,83 @@ private fun PrecisionSeekBar(
                         isScrubbing = false
                         latestOnPreview(null)
                     }
+                    latestOnInteractingChanged(false)
                     return@pointerInput
                 }
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     down.consume()
-                    val insetPx = 18.dp.toPx()
+                    val insetPx = SeekBarInset.toPx()
+                    val usableWidth = (size.width - insetPx * 2f).coerceAtLeast(1f)
+                    val handleHalfPx = SeekBarHandleSize.toPx() / 2f
+                    val dragSlopPx = viewConfiguration.touchSlop.coerceIn(8.dp.toPx(), 14.dp.toPx())
 
-                    fun fractionFor(x: Float): Float {
-                        val usableWidth = (size.width - insetPx * 2f).coerceAtLeast(1f)
-                        return ((x - insetPx) / usableWidth).coerceIn(0f, 1f)
-                    }
+                    fun currentLiveFraction(): Float =
+                        (positionMs().toFloat() / latestDuration.toFloat()).coerceIn(0f, 1f)
 
-                    val initialFraction = fractionFor(down.position.x)
-                    isScrubbing = true
-                    scrubFraction = initialFraction
-                    latestOnPreview((initialFraction * latestDuration).toLong())
-
-                    val pointerId = down.id
-                    var completed = false
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == pointerId }
-                            ?: event.changes.firstOrNull()
-                            ?: break
-                        if (!change.pressed) {
-                            val finalFraction = fractionFor(change.position.x)
-                            scrubFraction = finalFraction
-                            change.consume()
-                            completed = true
-                            break
+                    val gesture = SeekBarGesture(
+                        downX = down.position.x,
+                        startFraction = currentLiveFraction(),
+                        insetPx = insetPx,
+                        usableWidthPx = usableWidth,
+                        dragSlopPx = dragSlopPx,
+                        thumbHitRadiusPx = handleHalfPx,
+                    )
+                    latestOnInteractingChanged(true)
+                    try {
+                        if (gesture.isScrubbing) {
+                            isScrubbing = true
+                            scrubFraction = gesture.scrubFraction
+                            latestOnPreview((scrubFraction * latestDuration).toLong())
                         }
-                        val nextFraction = fractionFor(change.position.x)
-                        if (nextFraction != scrubFraction) {
-                            scrubFraction = nextFraction
-                            latestOnPreview((nextFraction * latestDuration).toLong())
+
+                        val pointerId = down.id
+                        var completed = false
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId }
+                            if (change == null) {
+                                if (event.type == PointerEventType.Enter ||
+                                    event.type == PointerEventType.Exit ||
+                                    event.changes.any { it.pressed }
+                                ) {
+                                    continue
+                                } else {
+                                    break
+                                }
+                            }
+                            if (!change.pressed) {
+                                completed = !change.isConsumed
+                                change.consume()
+                                break
+                            }
+                            val nextFraction = gesture.onMove(change.position.x, currentLiveFraction())
+                            if (nextFraction != null) {
+                                isScrubbing = true
+                                scrubFraction = nextFraction
+                                latestOnPreview((nextFraction * latestDuration).toLong())
+                            }
+                            event.changes.forEach { if (it.pressed || it.id == pointerId) it.consume() }
                         }
-                        change.consume()
-                    }
-                    val commitTarget = (scrubFraction * latestDuration).toLong()
-                    isScrubbing = false
-                    latestOnPreview(null)
-                    if (completed) {
-                        latestOnCommit(commitTarget)
+                        if (completed) {
+                            gesture.onRelease()?.let { targetFraction ->
+                                latestOnCommit((targetFraction * latestDuration).toLong())
+                            }
+                        }
+                    } finally {
+                        isScrubbing = false
+                        latestOnPreview(null)
+                        latestOnInteractingChanged(false)
                     }
                 }
             },
     ) {
         val density = LocalDensity.current
         val widthPx = with(density) { maxWidth.toPx() }
-        val insetPx = with(density) { 18.dp.toPx() }
+        val insetPx = with(density) { SeekBarInset.toPx() }
         val usableWidth = (widthPx - insetPx * 2f).coerceAtLeast(1f)
         val centerY = with(density) { maxHeight.toPx() * 0.5f }
-        val handleSize = 64.dp
+        val handleSize = SeekBarHandleSize
         val handleHalfPx = with(density) { handleSize.toPx() } / 2f
 
         Canvas(Modifier.fillMaxSize()) {

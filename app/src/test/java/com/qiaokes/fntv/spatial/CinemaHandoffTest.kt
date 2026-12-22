@@ -7,6 +7,8 @@ import com.qiaokes.fntv.spatial.ui.player.PlayerPanel
 import com.qiaokes.fntv.spatial.ui.player.ImmersiveCinemaRig
 import com.qiaokes.fntv.spatial.ui.player.PlayerPhase
 import com.qiaokes.fntv.spatial.ui.player.PlayerUiState
+import com.qiaokes.fntv.spatial.ui.player.ensureMainWindowMinimized
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -98,5 +100,81 @@ class CinemaHandoffTest {
         val second = CinemaHandoff()
         assertFalse(second.exiting)
         assertFalse(second.revealed)
+    }
+
+    @Test
+    fun minimizeSucceedsImmediatelyOnWarmEntryWithoutWaiting() = runBlocking {
+        var calls = 0
+        var waits = 0
+        val ok = ensureMainWindowMinimized(
+            wait = { waits++ },
+            minimize = {
+                calls++
+                true
+            },
+        )
+        assertTrue(ok)
+        assertEquals(1, calls)
+        assertEquals(0, waits)
+    }
+
+    @Test
+    fun minimizeRetriesUntilFullSpaceActivates() = runBlocking {
+        var calls = 0
+        val waited = mutableListOf<Long>()
+        val ok = ensureMainWindowMinimized(
+            maxAttempts = 10,
+            retryDelayMs = 80L,
+            wait = { waited.add(it) },
+            minimize = {
+                calls++
+                calls >= 4
+            },
+        )
+        assertTrue(ok)
+        assertEquals(4, calls)
+        assertEquals(listOf(80L, 80L, 80L), waited)
+    }
+
+    @Test
+    fun minimizeStopsImmediatelyWhenExiting() = runBlocking {
+        var calls = 0
+        var exiting = false
+        val waited = mutableListOf<Long>()
+        val ok = ensureMainWindowMinimized(
+            maxAttempts = 10,
+            retryDelayMs = 50L,
+            isExiting = { exiting },
+            wait = {
+                waited.add(it)
+                exiting = true
+            },
+            minimize = {
+                calls++
+                false
+            },
+        )
+        assertFalse(ok)
+        assertEquals(1, calls)
+        assertEquals(listOf(50L), waited)
+    }
+
+    @Test
+    fun minimizeRespectsMaxAttemptsAndHandlesExceptions() = runBlocking {
+        var calls = 0
+        var waits = 0
+        val ok = ensureMainWindowMinimized(
+            maxAttempts = 3,
+            retryDelayMs = 25L,
+            wait = { waits++ },
+            minimize = {
+                calls++
+                if (calls == 2) throw IllegalStateException("transient")
+                false
+            },
+        )
+        assertFalse(ok)
+        assertEquals(3, calls)
+        assertEquals(2, waits)
     }
 }

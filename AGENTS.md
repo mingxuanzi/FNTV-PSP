@@ -143,7 +143,7 @@ client (`QiaoKes/fntv-electron`).
   panel receives input. Keep live progress and telemetry off hidden panels.
   Verify Spatial FPS, PxrMetric and actual film cadence on hardware.
   Regression coverage includes `ImmersiveEnvironmentTest.kt`,
-  `StageGroundAnchorTest.kt`, `CinemaHandoffTest.kt`, `CinemaResolutionTest.kt`, `CinemaSignalTest.kt`,
+  `StageGroundAnchorTest.kt`, `CinemaHandoffTest.kt`, `SeekBarGestureTest.kt`, `CinemaResolutionTest.kt`, `CinemaSignalTest.kt`,
   `ObsidianReflectionTest.kt`, `CinemaStartTest.kt`, `Stereo2D3DTemporalHarnessTest.kt` and
   `tools/environments/verify_cinema_assets.py`.
   Entering `FNTVPlayerStage` runs a one-shot ground & head-height calibration via
@@ -299,11 +299,15 @@ client (`QiaoKes/fntv-electron`).
   inverse motion as part of local drag deltas. Only the visible HUD and active
   cross move until release. The planar player's advanced settings can restore
   the default if the bar is out of sight.
-  Seeking commits on release; the HUD polls progress at 200ms and holds the
-  seek target until the player reports completion (5s cap) instead of snapping
-  back while the NAS transcode catches up.
-  Exiting the Stage always restores `FNTVMainWindow` and returns to Home, even
-  when the window was already minimized by a previous Stage entry.
+  Seeking commits on release; `SeekBarGesture` drags relatively from current
+  progress while held (only clicking the track outside the dot jumps), and the
+  HUD polls progress at 200ms and holds the seek target until the player reports
+  completion (5s cap) instead of snapping back while the NAS transcode catches
+  up. Cold Stage entry retries `minimizeWindowContainer("FNTVMainWindow")` via
+  `ensureMainWindowMinimized` (gating entrance reveal with a 1500ms cap), and
+  exiting the Stage calls `restoreWindowContainer("FNTVMainWindow")` before
+  `closeStage` so it always returns to Home, even when the window was already
+  minimized by a previous Stage entry.
   Media3 direct playback applies the planned or manually selected audio track
   after track discovery. DtsCoreRenderer keeps the FFmpeg decoder on the DTS
   core for audio/vnd.dts packets with intermittent HD extensions. Explicit

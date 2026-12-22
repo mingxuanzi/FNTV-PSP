@@ -32,6 +32,7 @@ import com.pico.spatial.core.ecs.resource.UnlitMaterial
 import com.pico.spatial.core.math.Color4
 import com.pico.spatial.core.math.Vector3
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 
 /** One passage through full space. Replacing a source inside it must not repeat the entrance. */
 internal class CinemaHandoff {
@@ -73,6 +74,35 @@ internal class CinemaHandoff {
             return light * light
         }
     }
+}
+
+/**
+ * Retries minimizing the host planar window until PICO OS finishes entering Full Space
+ * (`SpaceContext.checkSelfFullSpace() == 1`) and `minimizeWindowContainer` returns `true`.
+ */
+internal suspend fun ensureMainWindowMinimized(
+    maxAttempts: Int = 50,
+    retryDelayMs: Long = 80L,
+    isExiting: () -> Boolean = { false },
+    wait: suspend (Long) -> Unit = { delay(it) },
+    minimize: () -> Boolean,
+): Boolean {
+    val attempts = maxAttempts.coerceAtLeast(1)
+    for (attempt in 0 until attempts) {
+        if (isExiting()) return false
+        val minimized = try {
+            minimize()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            false
+        }
+        if (minimized) return true
+        if (attempt + 1 < attempts && !isExiting()) {
+            wait(retryDelayMs)
+        }
+    }
+    return false
 }
 
 /**
