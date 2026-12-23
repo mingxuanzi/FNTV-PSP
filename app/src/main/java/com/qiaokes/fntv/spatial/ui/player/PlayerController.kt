@@ -2406,7 +2406,6 @@ class PlayerController(
             if (gen != subtitleGeneration) return@launch
             val parsedSidecar = sidecar
                 ?.takeIf { it.isNotBlank() }
-                ?.toByteArray(Charsets.UTF_8)
                 ?.let { SubtitleParser.parse(it) }
                 .orEmpty()
             Log.i(
@@ -2502,7 +2501,6 @@ class PlayerController(
                 subtitleRetryAfterMs.remove(key)
                 subtitleSegmentCues[key] = text
                     .takeIf { it.isNotBlank() }
-                    ?.toByteArray(Charsets.UTF_8)
                     ?.let { SubtitleParser.parse(it) }
                     .orEmpty()
                 Log.i(

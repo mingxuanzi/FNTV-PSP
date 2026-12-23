@@ -53,6 +53,7 @@ import com.qiaokes.fntv.spatial.domain.model.Stereo3DLevel
 import com.qiaokes.fntv.spatial.domain.model.StereoMode
 import com.qiaokes.fntv.spatial.domain.model.SubtitleSettings
 import com.qiaokes.fntv.spatial.domain.model.SuperResolutionMode
+import com.qiaokes.fntv.spatial.domain.usecase.SubtitleTextDecoder
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -597,7 +598,14 @@ internal class Stereo2D3DPlaybackEngine(
                 if (released.get()) return
                 if (!embeddedSubtitleRequest.enabled) return
                 val text = cueGroup.cues
-                    .mapNotNull { it.text?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                    .mapNotNull { cue ->
+                        cue.text?.toString()
+                            ?.replace('\u00A0', ' ')
+                            ?.let { SubtitleTextDecoder.stripControlChars(it) }
+                            ?.trim()
+                            ?.takeIf { s -> s.isNotEmpty() }
+                    }
+                    .distinct()
                     .joinToString("\n")
                 val bitmapCue = compositeBitmapCue(cueGroup.cues)
                 Log.i(

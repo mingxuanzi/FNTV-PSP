@@ -1,7 +1,10 @@
 package com.qiaokes.fntv.spatial
 
 import com.qiaokes.fntv.spatial.domain.usecase.SubtitleParser
+import com.qiaokes.fntv.spatial.domain.usecase.SubtitleTextDecoder
+import java.nio.charset.Charset
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -107,5 +110,96 @@ class SubtitleParserTest {
     fun emptyInputIsSafe() {
         assertTrue(SubtitleParser.parse(ByteArray(0)).isEmpty())
         assertTrue(SubtitleParser.parse("not a subtitle".toByteArray()).isEmpty())
+    }
+
+    @Test
+    fun decodesUtf16LeAndBeWithAndWithoutBom() {
+        val ass = """
+            [Script Info]
+            Title: 异世界圣机师物语
+            [Events]
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,一觉醒来就有了最强装备跟太空船
+        """.trimIndent()
+        val utf16LeBom = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + ass.toByteArray(Charsets.UTF_16LE)
+        val utf16BeBom = byteArrayOf(0xFE.toByte(), 0xFF.toByte()) + ass.toByteArray(Charsets.UTF_16BE)
+        val utf16LeNoBom = ass.toByteArray(Charsets.UTF_16LE)
+        val utf16BeNoBom = ass.toByteArray(Charsets.UTF_16BE)
+
+        for (payload in listOf(utf16LeBom, utf16BeBom, utf16LeNoBom, utf16BeNoBom)) {
+            val cues = SubtitleParser.parse(payload)
+            assertEquals(1, cues.size)
+            assertEquals("一觉醒来就有了最强装备跟太空船", cues[0].text)
+        }
+    }
+
+    @Test
+    fun decodesGb18030Big5ShiftJisEucKrAndWindows1252WithoutMojibake() {
+        val gbSrt = """
+            1
+            00:00:01,000 --> 00:00:03,000
+            敌方太空盗贼舰船已击沉两艘，还剩下三艘舰船。
+        """.trimIndent()
+        val gbCues = SubtitleParser.parse(gbSrt.toByteArray(Charset.forName("GB18030")))
+        assertEquals("敌方太空盗贼舰船已击沉两艘，还剩下三艘舰船。", gbCues.single().text)
+
+        val big5Srt = """
+            1
+            00:00:01,000 --> 00:00:03,000
+            敵方太空盜賊艦船已擊沉兩艘，這個裝備真的很厲害喔！
+        """.trimIndent()
+        val big5Cues = SubtitleParser.parse(big5Srt.toByteArray(Charset.forName("Big5")))
+        assertEquals("敵方太空盜賊艦船已擊沉兩艘，這個裝備真的很厲害喔！", big5Cues.single().text)
+
+        val sjisSrt = """
+            1
+            00:00:01,000 --> 00:00:03,000
+            目覚めたら最強装備と宇宙船持ちだったので、一戸建て目指して傭兵として自由に生きたい
+        """.trimIndent()
+        val sjisCues = SubtitleParser.parse(sjisSrt.toByteArray(Charset.forName("Shift_JIS")))
+        assertEquals(
+            "目覚めたら最強装備と宇宙船持ちだったので、一戸建て目指して傭兵として自由に生きたい",
+            sjisCues.single().text,
+        )
+
+        val krSrt = """
+            1
+            00:00:01,000 --> 00:00:03,000
+            안녕하세요, 우주 해적 함선을 격침했습니다.
+        """.trimIndent()
+        val krCues = SubtitleParser.parse(krSrt.toByteArray(Charset.forName("EUC-KR")))
+        assertEquals("안녕하세요, 우주 해적 함선을 격침했습니다.", krCues.single().text)
+
+        val latinSrt = """
+            1
+            00:00:01,000 --> 00:00:03,000
+            ¿Dónde está José? Café naïve über!
+        """.trimIndent()
+        val latinCues = SubtitleParser.parse(latinSrt.toByteArray(Charset.forName("windows-1252")))
+        assertEquals("¿Dónde está José? Café naïve über!", latinCues.single().text)
+    }
+
+    @Test
+    fun validUtf8ContainingReplacementCharNeverMutatesIntoGb18030Mojibake() {
+        val input = "1\n00:00:01,000 --> 00:00:02,000\nhello \uFFFD\uFFFD world"
+        val decoded = SubtitleTextDecoder.decode(input.toByteArray(Charsets.UTF_8))
+        assertFalse(decoded.contains("锟斤拷"))
+        assertEquals("hello \uFFFD\uFFFD world", SubtitleParser.parse(input.toByteArray(Charsets.UTF_8)).single().text)
+    }
+
+    @Test
+    fun stripsAssVectorDrawingCommandsWhilePreservingPositionTagsAndDialogue() {
+        val ass = """
+            [Events]
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            Dialogue: 0,0:00:01.00,0:00:03.00,OP,,0,0,0,,{\an7\pos(0,0)\p1}m 0 0 l 1920 0 1920 1080 0 1080{\p0}
+            Dialogue: 0,0:00:01.00,0:00:03.00,OP,,0,0,0,,{\p4\c&HFFFFFF&}m 10 20 b 30 40 50 60 70 80
+            Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\pos(320,300)\an8}标题\h字幕
+            Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\p1}m 0 0 l 10 10{\p0}正常台词&amp;测试&nbsp;1
+        """.trimIndent()
+        val cues = SubtitleParser.parse(ass.toByteArray(Charsets.UTF_8))
+        assertEquals(2, cues.size)
+        assertEquals("标题 字幕", cues[0].text)
+        assertEquals("正常台词&测试 1", cues[1].text)
     }
 }

@@ -9,8 +9,11 @@ object SubtitleParser {
     // Android's ICU parser requires the closing literal brace to be escaped too.
     private val tags = Regex("""<[^>]+>|\{[^}]*\}""")
 
-    fun parse(content: ByteArray): List<SubtitleCue> {
-        val text = decode(content)
+    fun parse(content: ByteArray, declaredCharset: Charset? = null): List<SubtitleCue> =
+        parse(SubtitleTextDecoder.decode(content, declaredCharset))
+
+    fun parse(text: String): List<SubtitleCue> {
+        if (text.isBlank()) return emptyList()
         val cues = when {
             text.contains("[Events]", ignoreCase = true) || text.contains("Dialogue:", ignoreCase = true) ->
                 parseAss(text)
@@ -18,12 +21,6 @@ object SubtitleParser {
             else -> emptyList()
         }
         return IndexedCues(cues.sortedBy { it.startMs })
-    }
-
-    private fun decode(content: ByteArray): String {
-        val utf8 = runCatching { content.toString(Charsets.UTF_8) }.getOrDefault("")
-        if (utf8.isNotEmpty() && !utf8.contains('\uFFFD')) return utf8
-        return runCatching { content.toString(Charset.forName("GB18030")) }.getOrDefault(utf8)
     }
 
     private fun parseSrt(text: String): List<SubtitleCue> {
@@ -102,7 +99,18 @@ object SubtitleParser {
         }
     }
 
-    private fun String.stripTags(): String = replace(lineBreak, "\n").replace(tags, "").trim()
+    private fun String.stripTags(): String {
+        val withoutDrawings = SubtitleTextDecoder.stripAssDrawings(this)
+        val withoutTags = withoutDrawings
+            .replace(lineBreak, "\n")
+            .replace("\\h", " ")
+            .replace(tags, "")
+        val decoded = SubtitleTextDecoder.decodeHtmlEntities(withoutTags)
+        return SubtitleTextDecoder.stripControlChars(decoded)
+            .lines()
+            .joinToString("\n") { it.trim() }
+            .trim()
+    }
 
     // End times are not sorted when short translations overlap a longer cue.
     // Index their running maximum once, so even a backwards seek can skip every

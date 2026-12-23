@@ -24,6 +24,8 @@ import com.qiaokes.fntv.spatial.domain.model.StreamFileInfo
 import com.qiaokes.fntv.spatial.domain.model.StreamInfo
 import com.qiaokes.fntv.spatial.domain.model.StreamQuality
 import com.qiaokes.fntv.spatial.domain.model.SubtitleTrack
+import com.qiaokes.fntv.spatial.domain.usecase.SubtitleTextDecoder
+import java.nio.charset.Charset
 import com.qiaokes.fntv.spatial.domain.model.VideoTrack
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -1077,8 +1079,9 @@ class FntvApi(
     }
 
     suspend fun downloadSubtitle(guid: String): String? {
-        // Subtitle endpoints return SRT/ASS text, not the JSON envelope used by
-        // the rest of the API, so this call must bypass ApiEnvelope parsing.
+        // Subtitle endpoints return raw SRT/ASS/WebVTT bytes (often UTF-16LE, GB18030,
+        // or Big5 without an HTTP charset header). Capture raw bytes directly so
+        // OkHttp's default UTF-8 decoding never corrupts non-UTF-8 characters into U+FFFD.
         val outcome = http.call(
             baseUrl = normalizedBaseUrl,
             path = "/v/api/v1/subtitle/dl/$guid",
@@ -1088,16 +1091,30 @@ class FntvApi(
             trustAll = trustAll,
             isFnConnect = isFnConnect,
             timeoutSeconds = 60,
+            captureRawBytes = true,
         )
         if (!outcome.isSuccessful) return null
-        return decodeSubtitleBody(outcome.body).takeIf { it.isNotBlank() }
+        val raw = outcome.rawBody
+        val decoded = if (raw != null) {
+            decodeSubtitleBytes(raw, outcome.charset)
+        } else {
+            decodeSubtitleBody(outcome.body)
+        }
+        return decoded.takeIf { it.isNotBlank() }
     }
 
     /**
-     * fnOS normally returns raw SRT/ASS/WebVTT. Some builds wrap the payload in
-     * the usual `{code,data}` envelope, and occasionally base64-encode it. Accept
-     * all three so a single track format cannot silently kill subtitles.
+     * fnOS normally returns raw SRT/ASS/WebVTT bytes. Some builds wrap the payload in
+     * the usual `{code,data}` envelope, and occasionally base64-encode it. Decode the
+     * underlying raw bytes with [SubtitleTextDecoder] so GB18030/Big5/UTF-16/Shift-JIS
+     * sidecars never turn into mojibake.
      */
+    internal fun decodeSubtitleBytes(raw: ByteArray, headerCharset: Charset? = null): String {
+        if (raw.isEmpty()) return ""
+        val decoded = SubtitleTextDecoder.decode(raw, headerCharset)
+        return decodeSubtitleBody(decoded)
+    }
+
     private fun decodeSubtitleBody(body: String): String {
         val trimmed = body.trimStart('\uFEFF', ' ', '\n', '\r')
         if (!trimmed.startsWith("{")) return body
@@ -1106,10 +1123,14 @@ class FntvApi(
             val data = json.opt("data")
             if (data is String && data.isNotBlank()) {
                 val decoded = runCatching {
-                    Base64.decode(data, Base64.DEFAULT).toString(Charsets.UTF_8)
+                    val decodedBytes = Base64.decode(data, Base64.DEFAULT)
+                    SubtitleTextDecoder.decode(decodedBytes)
                 }.getOrNull()
                 if (decoded != null &&
-                    (decoded.contains("-->") || decoded.contains("[Events]") || decoded.startsWith("WEBVTT"))
+                    (decoded.contains("-->") ||
+                        decoded.contains("[Events]", ignoreCase = true) ||
+                        decoded.contains("Dialogue:", ignoreCase = true) ||
+                        decoded.trimStart('\uFEFF').startsWith("WEBVTT"))
                 ) {
                     decoded
                 } else {
@@ -1129,7 +1150,7 @@ class FntvApi(
             trustAll = trustAll,
             readTimeoutSeconds = readTimeoutSeconds,
         ) ?: return null
-        return bytes.toString(Charsets.UTF_8)
+        return SubtitleTextDecoder.decode(bytes)
     }
 
     internal fun fetchPoster(path: String): ByteArray? =

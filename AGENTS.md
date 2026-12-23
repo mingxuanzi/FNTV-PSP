@@ -164,9 +164,18 @@ client (`QiaoKes/fntv-electron`).
   the GPU renderer or the overlay in `WindowMovieLayer`. The settings and
   subtitle panels share `SubtitleSettings`. Font size defaults to 100% and
   scales text or the entire PGS cue from 50% to 200% in 5% steps. The Media3
-  factory in `PgsSubtitleParser.kt` splits two-object PGS samples before decoding.
+  factory in `PgsSubtitleParser.kt` splits two-object PGS samples before decoding,
+  transcodes non-UTF-8 embedded SubRip/SSA/VTT samples and SSA `CodecPrivate`
+  headers via `SubtitleTextDecoder`, and strips ASS vector drawing commands
+  (`{\p1}...{\p0}`). `FastStartMatroskaExtractor` decompresses Matroska
+  `ContentCompression` (default/explicit zlib, `scope=2/3` `CodecPrivate`, text
+  header stripping, laced blocks) before Media3 null-truncation and maps legacy
+  `S_TEXT/SSA` to `S_TEXT/ASS`. Sidecar `/subtitle/dl` and HLS subtitle fetches
+  keep raw bytes before `SubtitleTextDecoder` (UTF-8/16/32, GB18030, Big5,
+  Shift-JIS, EUC-KR, Windows-1252).
   Composite both images at their original offsets before scaling or applying
-  parallax. `SubtitleParser` merges overlapping text cues across VTT segments.
+  parallax. `SubtitleParser` merges overlapping text cues across VTT segments
+  (regression coverage: `SubtitleParserTest.kt`, `MatroskaSubtitleCompressionTest.kt`).
   Height ranges from bottom (0%)
   to top (100%) of the available space after fitting the cue, default 2%.
   Signed delay uses 100 ms steps up to ±10 s. Apply it once to the sidecar

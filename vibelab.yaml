@@ -29,11 +29,11 @@ app:
     - file: assets/immersive-cinema-demo.mp4
       cover: assets/immersive-cinema-demo-cover.jpg
 version:
-  name: "V1.2.3"
+  name: "V1.2.4"
   notes: |-
-    - 优化沉浸式影院与 VR 载入速度：地面锚点静止快速收敛并与平面探测并行加载，移除入场揭示串行阻塞与冗余冷启动等待，缩短转场耗时并在虹膜打开同时恢复播放。
-    - 修复进度条拖动与 Seek 流畅度：按住圆点/轨道始终从原位相对拖动（点击空白轨道仍直接跳转），修复眼动/多指针悬停误中断拖动并收紧圆点起拖阈值；Seek 时立即取消旧预取与空闲旧块下载、设置预取让路冷却、块内 Seek 改为直连流式读取，并隔离异步 MKV Cues 索引读取以消除 Seek 后画面卡顿。
-    - 修复冷启动首次进入沉浸式影院/VR 时主窗口偶现未自动隐藏的问题，完善退出沉浸式场景时的主窗口恢复顺序。
+    - 修复 MKV 内嵌字幕乱码问题：支持 Matroska ContentCompression（含默认省略或显式 zlib 压缩、压缩 CodecPrivate、文本轨 Header Stripping 及交错块）实时解压，避免 Media3 截断含 0x00 的压缩字幕包，并兼容旧式 S_TEXT/SSA 字幕轨。
+    - 全面增强多字符集字幕解码：新增统一字幕编码检测器，外挂与 HLS 字幕保留原始字节解码，支持 UTF-8、UTF-16/UTF-32（含无 BOM）、GB18030、Big5、Shift-JIS、EUC-KR 与 Windows-1252，彻底消除非 UTF-8 字幕乱码与「锟斤拷」。
+    - 优化 ASS/SSA 与内嵌文本字幕渲染：自动剥离 ASS 矢量绘图指令（{\p1}...{\p0}）防止坐标串误显示为乱码，统一处理 \h 空格、HTML 实体与异常控制字符，并对 Media3 内嵌非 UTF-8 字幕及 CodecPrivate 自动归一化转码。
   contact_email: "867825636@qq.com"
   review_notes: >-
     本应用为飞牛影视第三方空间客户端，需连接已开启飞牛影视服务的飞牛 NAS。登录页支持输入局域网 IP / 域名加账号密码直连，或输入 FN ID 进行原生连接与网页授权登录。登录后可体验推荐、媒体库、搜索、平面/3D/VR180/VR360 播放、字幕调节以及播放器工具栏中的「AI 画质」（2D 转 3D 与 4K 超分）功能。

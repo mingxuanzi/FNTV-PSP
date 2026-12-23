@@ -21,8 +21,10 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import com.qiaokes.fntv.spatial.domain.usecase.SubtitleTextDecoder
 import java.io.IOException
 import java.net.URLEncoder
+import java.nio.charset.Charset
 import kotlin.coroutines.resume
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -113,6 +115,7 @@ class FntvHttp {
         allowApiRedirect: Boolean = true,
         maxAttempts: Int = 4,
         timeoutSeconds: Long = 30,
+        captureRawBytes: Boolean = false,
     ): HttpOutcome {
         var currentBase = baseUrl.trimEnd('/')
         var currentPath = path
@@ -182,10 +185,19 @@ class FntvHttp {
                         base.newBuilder().readTimeout(timeoutSeconds, TimeUnit.SECONDS).build()
                     }
                     client.newCall(request).execute().use { response ->
-                        val text = response.body?.string().orEmpty()
+                        val responseBody = response.body
+                        val responseCharset = responseBody?.contentType()?.charset()
+                        val rawBytes = if (captureRawBytes) responseBody?.bytes() else null
+                        val text = if (rawBytes != null) {
+                            SubtitleTextDecoder.decode(rawBytes, responseCharset)
+                        } else {
+                            responseBody?.string().orEmpty()
+                        }
                         HttpOutcome(
                             httpCode = response.code,
                             body = text,
+                            rawBody = rawBytes,
+                            charset = responseCharset,
                             finalUrl = response.request.url.toString(),
                             baseUrl = currentBase,
                             location = response.header("Location"),
@@ -758,6 +770,8 @@ data class FnConnectCandidate(
 data class HttpOutcome(
     val httpCode: Int = 0,
     val body: String = "",
+    val rawBody: ByteArray? = null,
+    val charset: Charset? = null,
     val finalUrl: String = "",
     val baseUrl: String = "",
     val location: String? = null,
