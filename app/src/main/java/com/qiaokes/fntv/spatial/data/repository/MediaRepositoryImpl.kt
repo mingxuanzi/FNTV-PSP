@@ -274,6 +274,16 @@ class MediaRepositoryImpl(
             width = selected.width,
             height = selected.height,
         )
+        val canSoftwareDirectDecode = !usesCypressBackend &&
+            exceedsHardwareDecoder &&
+            DeviceCodecCapabilities.supportsSoftwareDirectDecode(
+                codecName = selected.codecName,
+                width = selected.width,
+                height = selected.height,
+                bitDepth = selected.bitDepth,
+                hdrSource = hdrSource,
+                profile = selected.profile,
+            )
         val codec = selected.codecName.lowercase()
         val isHevc = codec.contains("hevc") ||
             codec.contains("h265") ||
@@ -323,10 +333,11 @@ class MediaRepositoryImpl(
             // NAS transcoder: ExoPlayer still uses hardware HEVC for these.
             (decoderMode == DecoderMode.SOFTWARE && !hdrSource && !isHevc) ||
             (forceHevcToH264 && isHevc) ||
-            exceedsHardwareDecoder ||
+            (exceedsHardwareDecoder && !canSoftwareDirectDecode) ||
             (isDolbyVisionProfile5 && !dolbyVision) ||
             needsBitmapBurnIn
 
+        val hwMax = DeviceCodecCapabilities.maxHardwareResolution(selected.codecName)
         Log.i(
             "FntvPlayer",
             "stream policy direct=${!needsCompatibleStream} video=${selected.width}x${selected.height} " +
@@ -334,7 +345,8 @@ class MediaRepositoryImpl(
                 "bps=${selected.bitrate} range=${selected.colorRangeType} " +
                 "transfer=${selected.colorTransfer} dv=${selected.dvProfile} hdr=$hdrSource hi10p=$isH264Hi10P " +
                 "forced=$forceCompatibleTranscode sw=${decoderMode == DecoderMode.SOFTWARE} " +
-                "forceH264=$forceHevcToH264 exceedsHw=$exceedsHardwareDecoder " +
+                "forceH264=$forceHevcToH264 exceedsHw=$exceedsHardwareDecoder swDirect=$canSoftwareDirectDecode " +
+                "hwMax=${hwMax?.first}x${hwMax?.second} " +
                 "bitmapSub=$needsBitmapBurnIn cypress=$usesCypressBackend",
         )
 
@@ -413,7 +425,14 @@ class MediaRepositoryImpl(
                     audioGuid = audio?.guid.orEmpty(),
                     subtitleGuid = preferredSubtitleGuid,
                     channels = 2,
-                    forcedSdr = if (isDolbyVisionProfile5 || isH264Hi10P) true else if (isDolbyVision) !dolbyVision else forceSdr,
+                    forcedSdr = resolveTranscodeForcedSdr(
+                        hdrSource = hdrSource,
+                        isDolbyVision = isDolbyVision,
+                        isDolbyVisionProfile5 = isDolbyVisionProfile5,
+                        isH264Hi10P = isH264Hi10P,
+                        dolbyVisionEnabled = dolbyVision,
+                        forceSdr = forceSdr,
+                    ),
                 )
             }.onFailure { Log.w("FntvPlayer", "transcode request failed", it) }.getOrNull()
             val playLink = playLinkOutcome?.playLink
@@ -1031,6 +1050,20 @@ object MediaSourceCatalog {
             else -> 0
         }
     }
+}
+
+internal fun resolveTranscodeForcedSdr(
+    hdrSource: Boolean,
+    isDolbyVision: Boolean,
+    isDolbyVisionProfile5: Boolean,
+    isH264Hi10P: Boolean,
+    dolbyVisionEnabled: Boolean,
+    forceSdr: Boolean,
+): Boolean = when {
+    isDolbyVisionProfile5 || isH264Hi10P -> true
+    !hdrSource -> false
+    isDolbyVision -> !dolbyVisionEnabled
+    else -> forceSdr
 }
 
 internal fun resolveAudioTracksForVersion(

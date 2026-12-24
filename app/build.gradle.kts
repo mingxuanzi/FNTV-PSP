@@ -20,8 +20,8 @@ android {
         applicationId = "com.qiaokes.fntv.spatial"
         minSdk = 35
         targetSdk = 35
-        versionCode = 12
-        versionName = "V1.2.4"
+        versionCode = 13
+        versionName = "V1.2.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters.add("arm64-v8a") }
@@ -93,10 +93,10 @@ dependencies {
     implementation("com.microsoft.onnxruntime:onnxruntime-android-qnn:1.29.0")
     implementation("com.qualcomm.qti:qnn-runtime:2.52.0")
     // Media3 ExoPlayer surface-output bridge for unified 4K HDR / 2D-to-3D / GPU SR playback
-    implementation("androidx.media3:media3-exoplayer:1.6.1")
-    implementation("androidx.media3:media3-exoplayer-hls:1.6.1")
-    // In-process FFmpeg audio decoder (E-AC-3 / DDP5.1 Atmos / AC-3 / DTS / TrueHD) for lossless 4K Direct Play
-    implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.6.1+1")
+    implementation("androidx.media3:media3-exoplayer:1.8.0")
+    implementation("androidx.media3:media3-exoplayer-hls:1.8.0")
+    // In-process FFmpeg audio + software VP9/VP8 video decoder (libvpx-vp9 + E-AC-3/DTS/TrueHD/AC-3)
+    implementation("io.github.anilbeesetti:nextlib-media3ext:1.8.0-0.9.0")
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)

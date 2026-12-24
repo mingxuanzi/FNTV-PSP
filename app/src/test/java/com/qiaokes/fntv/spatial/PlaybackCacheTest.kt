@@ -759,4 +759,232 @@ class PlaybackCacheTest {
             session.close()
         }
     }
+
+    @Test
+    fun playbackAttachesToInFlightPrefetchInsteadOfCancellingAndRedownloading() {
+        val content = ByteArray(200) { ((it * 29 + 5) and 0xFF).toByte() }
+        val block1Started = CountDownLatch(1)
+        val releaseBlock1 = CountDownLatch(1)
+        val block1OpenCount = AtomicInteger(0)
+        val block1ClosedEarly = AtomicBoolean(false)
+        val upstreamFactory = DataSource.Factory {
+            object : BaseDataSource(/* isNetwork = */ false) {
+                private var startPos = 0
+                private var pos = 0
+                private var end = 0
+
+                override fun open(dataSpec: DataSpec): Long {
+                    startPos = dataSpec.position.toInt()
+                    pos = startPos
+                    if (startPos == 40) block1OpenCount.incrementAndGet()
+                    val len = if (dataSpec.length == C.LENGTH_UNSET.toLong()) {
+                        content.size - pos
+                    } else {
+                        min(dataSpec.length.toInt(), content.size - pos)
+                    }
+                    end = pos + len.coerceAtLeast(0)
+                    return len.toLong()
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    if (startPos == 40 && pos == 40) {
+                        val firstHalf = min(length, 20)
+                        System.arraycopy(content, pos, buffer, offset, firstHalf)
+                        pos += firstHalf
+                        block1Started.countDown()
+                        releaseBlock1.await(2, TimeUnit.SECONDS)
+                        return firstHalf
+                    }
+                    if (pos >= end) return C.RESULT_END_OF_INPUT
+                    val take = min(length, end - pos)
+                    System.arraycopy(content, pos, buffer, offset, take)
+                    pos += take
+                    return take
+                }
+
+                override fun getUri(): Uri? = null
+                override fun close() {
+                    if (startPos == 40 && pos < end) {
+                        block1ClosedEarly.set(true)
+                    }
+                }
+            }
+        }
+        var cacheEnabled = true
+        var capGb = 1
+        val manager = PlaybackCacheManager(
+            readEnabled = { cacheEnabled },
+            writeEnabled = { cacheEnabled = it },
+            readCapacityGb = { capGb },
+            writeCapacityGb = { capGb = it },
+            rootDir = File(folder.root, "shared_prefetch_cache"),
+            blockSize = 40,
+        )
+        val target = StreamTarget(
+            url = "http://192.168.0.40:5666/v/api/v1/media/range/shared_prefetch",
+            headers = emptyMap(),
+            isCloudDirect = false,
+            cloudType = 0,
+            fileName = "episode.mkv",
+        )
+        val session = manager.createSession("ep_shared", target, null, upstreamFactory)
+        session.blockSpecBuilder = { _, _, pos, len -> testDataSpec(pos, len) }
+        try {
+            session.noteProgressiveTotalLength(content.size.toLong())
+            session.recordPlaybackBlockFetch(bytes = 40L, elapsedNanos = 1_000L)
+            session.onPlayhead(0L)
+            assertTrue("Block 1 prefetch should start", block1Started.await(2, TimeUnit.SECONDS))
+            // Wait briefly for the first 20 bytes to be appended to the shared InFlightBlock.
+            val waitStart = System.currentTimeMillis() + 500L
+            while (session.findInFlightBlock(1L, 0L) == null && System.currentTimeMillis() < waitStart) {
+                Thread.sleep(5L)
+            }
+            assertNotNull("Prefetch block 1 must be visible via findInFlightBlock", session.findInFlightBlock(1L, 0L))
+
+            // Open PlaybackCacheDataSource directly at block 1 offset 0 and read the full 40 bytes.
+            val ds = PlaybackCacheDataSource(upstreamFactory, session)
+            assertEquals(40L, ds.open(testDataSpec(40L, 40L)))
+            val head = ByteArray(20)
+            var got = 0
+            while (got < head.size) {
+                val n = ds.read(head, got, head.size - got)
+                assertTrue(n > 0)
+                got += n
+            }
+            assertArrayEquals(content.copyOfRange(40, 60), head)
+
+            // Also verify mid-block lookup hits the same shared prefetch flight.
+            assertNotNull("Mid-block lookup should also attach to prefetch", session.findInFlightBlock(1L, 24L))
+
+            releaseBlock1.countDown()
+            val tail = ByteArray(20)
+            got = 0
+            while (got < tail.size) {
+                val n = ds.read(tail, got, tail.size - got)
+                assertTrue(n > 0)
+                got += n
+            }
+            ds.close()
+            assertArrayEquals(content.copyOfRange(60, 80), tail)
+            assertEquals("Block 1 must be downloaded only once", 1, block1OpenCount.get())
+            assertFalse("Prefetch block 1 must not be aborted early", block1ClosedEarly.get())
+
+            val deadline = System.currentTimeMillis() + 1_500L
+            while (!session.hasBlock(1L) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10L)
+            }
+            assertTrue("Block 1 must commit to disk after shared prefetch finishes", session.hasBlock(1L))
+        } finally {
+            releaseBlock1.countDown()
+            session.close()
+        }
+    }
+
+    @Test
+    fun seekCooldownSkipsInFlightAllocationAndDiskWriteForNonBlock0Misses() {
+        val content = ByteArray(200) { ((it * 13 + 11) and 0xFF).toByte() }
+        val upstreamFactory = DataSource.Factory {
+            object : BaseDataSource(/* isNetwork = */ false) {
+                private var pos = 0
+                private var end = 0
+
+                override fun open(dataSpec: DataSpec): Long {
+                    pos = dataSpec.position.toInt()
+                    val len = if (dataSpec.length == C.LENGTH_UNSET.toLong()) {
+                        content.size - pos
+                    } else {
+                        min(dataSpec.length.toInt(), content.size - pos)
+                    }
+                    end = pos + len.coerceAtLeast(0)
+                    return len.toLong()
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    if (pos >= end) return C.RESULT_END_OF_INPUT
+                    val take = min(length, min(8, end - pos))
+                    System.arraycopy(content, pos, buffer, offset, take)
+                    pos += take
+                    return take
+                }
+
+                override fun getUri(): Uri? = null
+                override fun close() = Unit
+            }
+        }
+        var cacheEnabled = true
+        var capGb = 1
+        val manager = PlaybackCacheManager(
+            readEnabled = { cacheEnabled },
+            writeEnabled = { cacheEnabled = it },
+            readCapacityGb = { capGb },
+            writeCapacityGb = { capGb = it },
+            rootDir = File(folder.root, "seek_cooldown_cache"),
+            blockSize = 40,
+        )
+        val target = StreamTarget(
+            url = "http://192.168.0.40:5666/v/api/v1/media/range/seek_cooldown",
+            headers = emptyMap(),
+            isCloudDirect = false,
+            cloudType = 0,
+            fileName = "episode.mp4",
+        )
+        val session = manager.createSession("ep_cooldown", target, null, upstreamFactory)
+        session.blockSpecBuilder = { _, _, pos, len -> testDataSpec(pos, len) }
+        try {
+            session.noteProgressiveTotalLength(content.size.toLong())
+            // Simulate seek jump from block 0 to block 3.
+            session.onPlayhead(0L)
+            session.onPlayhead(120L)
+            assertTrue("Seek jump must activate cooldown", session.isInSeekCooldown())
+
+            // Aligned cache miss on block 3 (>0) during cooldown must stream directly with no InFlightBlock or disk write.
+            val ds = PlaybackCacheDataSource(upstreamFactory, session)
+            assertEquals(40L, ds.open(testDataSpec(120L, 40L)))
+            val head = ByteArray(8)
+            assertEquals(8, ds.read(head, 0, 8))
+            assertNull("Non-block-0 aligned miss must not allocate InFlightBlock during seek cooldown", session.findInFlightBlock(3L, 0L))
+            val out = ByteArray(32)
+            var got = 0
+            while (got < out.size) {
+                val n = ds.read(out, got, out.size - got)
+                assertTrue(n > 0)
+                got += n
+            }
+            ds.close()
+            assertArrayEquals(content.copyOfRange(120, 160), head + out)
+            Thread.sleep(80L)
+            assertFalse("Non-block-0 miss during seek cooldown must not commit block 3 to disk", session.hasBlock(3L))
+
+            // Block 0 aligned miss still works through InFlightBlock / disk cache even during cooldown.
+            assertEquals(40L, ds.open(testDataSpec(0L, 40L)))
+            val b0 = ByteArray(40)
+            got = 0
+            while (got < b0.size) {
+                val n = ds.read(b0, got, b0.size - got)
+                assertTrue(n > 0)
+                got += n
+            }
+            ds.close()
+            assertArrayEquals(content.copyOfRange(0, 40), b0)
+            val deadline = System.currentTimeMillis() + 1_500L
+            while (!session.hasBlock(0L) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10L)
+            }
+            assertTrue("Block 0 must still cache during seek cooldown", session.hasBlock(0L))
+
+            // Pre-existing cached blocks remain readable during seek cooldown.
+            assertEquals(40L, ds.open(testDataSpec(0L, 40L)))
+            val b0Cached = ByteArray(40)
+            got = 0
+            while (got < b0Cached.size) {
+                val n = ds.read(b0Cached, got, b0Cached.size - got)
+                assertTrue(n > 0)
+                got += n
+            }
+            ds.close()
+            assertArrayEquals(content.copyOfRange(0, 40), b0Cached)
+        } finally {
+            session.close()
+        }
+    }
 }

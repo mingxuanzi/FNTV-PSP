@@ -1,6 +1,8 @@
 * text=auto
 gradlew text eol=lf
 gradlew.bat text eol=crlf
+tools/vp9/build.sh text eol=lf
+*.so binary
 *.onnx binary
 *.data binary
 *.part0 binary

@@ -59,7 +59,6 @@ internal class PlaybackCacheDataSource(
     private var upstreamRemainingInBlock = 0L
     private var upstreamEof = false
     private var tee: CacheBlockTee? = null
-    private var teeBuffer: ByteArray? = null
     private var upstreamOpenedAtNanos = 0L
     private var upstreamBytesRead = 0L
 
@@ -250,7 +249,7 @@ internal class PlaybackCacheDataSource(
                     continue
                 }
 
-                if (trackPlayhead && offsetInBlock == 0L) {
+                if (trackPlayhead && offsetInBlock == 0L && (blockIndex == 0L || !session.isInSeekCooldown())) {
                     val startedFlight = session.getOrStartInFlightBlock(
                         blockIndex = blockIndex,
                         uriHint = dataSpec?.uri,
@@ -320,9 +319,8 @@ internal class PlaybackCacheDataSource(
         upstreamOpenedAtNanos = System.nanoTime()
         upstreamBytesRead = 0L
         val gen = session.generation()
-        if (session.cacheEnabled() && position % blockSize == 0L) {
-            val reusableBuffer = teeBuffer ?: ByteArray(session.blockSize).also { teeBuffer = it }
-            tee = CacheBlockTee(session, position, gen, reusableBuffer)
+        if (session.cacheEnabled() && position % blockSize == 0L && (position == 0L || !session.isInSeekCooldown())) {
+            tee = CacheBlockTee(session, position, gen, asyncCommit = true)
         } else {
             tee = null
         }

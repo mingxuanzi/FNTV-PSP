@@ -1,5 +1,6 @@
 package com.qiaokes.fntv.spatial.ui.player
 
+import android.os.SystemClock
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -55,7 +56,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.changedToDown
@@ -605,56 +608,90 @@ private val SeekBarHandleSize = 64.dp
 internal fun PlaybackTimeline(
     controller: PlayerController,
     hasPlan: Boolean,
-    progress: State<PlayerProgressState> = controller.progress.collectAsStateWithLifecycle(),
+    progress: State<PlayerProgressState>? = null,
+    visible: Boolean = true,
     onScrubbingChanged: (Boolean) -> Unit = {},
 ) {
-    var scrubPreviewMs by remember { mutableStateOf<Long?>(null) }
-    val durationMs by remember(progress) { derivedStateOf { progress.value.durationMs } }
-    val previewing by remember { derivedStateOf { scrubPreviewMs != null } }
-    // Only the thumb and fill track sub-second updates. Reading whole seconds
-    // here avoids laying out the entire panel for each transport tick.
-    val displaySeconds by remember(progress) {
-        derivedStateOf { (scrubPreviewMs ?: progress.value.positionMs) / 1000L }
+    val activeProgress: State<PlayerProgressState> = progress ?: if (visible) {
+        controller.progress.collectAsStateWithLifecycle()
+    } else {
+        remember { mutableStateOf(PlayerProgressState()) }
     }
+    val scrubPreviewMsState = remember { mutableStateOf<Long?>(null) }
+    val latestOnScrubbingChanged by rememberUpdatedState(onScrubbingChanged)
+    LaunchedEffect(visible) {
+        if (!visible) {
+            scrubPreviewMsState.value = null
+            latestOnScrubbingChanged(false)
+        }
+    }
+
+    val idleSecondMsState = remember(activeProgress) {
+        derivedStateOf { (activeProgress.value.positionMs / 1000L) * 1000L }
+    }
+    val durationMsState = remember(activeProgress) {
+        derivedStateOf { activeProgress.value.durationMs }
+    }
+    val hasDuration by remember(activeProgress) {
+        derivedStateOf { activeProgress.value.durationMs > 0L }
+    }
+
+    val density = LocalDensity.current
+    val labelTextSizePx = with(density) { 17.sp.toPx() }
+    val currentTimePaint = remember(density, labelTextSizePx) {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = labelTextSizePx
+            fontFeatureSettings = "tnum"
+            typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, 600, false)
+            textAlign = android.graphics.Paint.Align.RIGHT
+        }
+    }
+    val durationPaint = remember(density, labelTextSizePx) {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = labelTextSizePx
+            fontFeatureSettings = "tnum"
+            typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, 500, false)
+            textAlign = android.graphics.Paint.Align.LEFT
+        }
+    }
+    val brandBlueArgb = AppColors.brandBlue.toArgb()
+    val textPrimaryArgb = AppColors.textPrimary.toArgb()
+    val textSecondaryArgb = AppColors.textSecondary.toArgb()
 
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text(
-            text = formatPosition(displaySeconds * 1000L),
-            style = TextStyle(
-                color = if (previewing) AppColors.brandBlue else AppColors.textPrimary,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 17.sp,
-                fontFeatureSettings = "tnum",
-            ),
-            textAlign = TextAlign.End,
-            modifier = Modifier.widthIn(min = 76.dp),
-        )
+        Canvas(
+            modifier = Modifier.width(84.dp).height(PlaybackTimelineHeight),
+        ) {
+            val previewMs = scrubPreviewMsState.value
+            val label = formatPosition(previewMs ?: idleSecondMsState.value)
+            currentTimePaint.color = if (previewMs != null) brandBlueArgb else textPrimaryArgb
+            val baselineY = size.height * 0.5f - (currentTimePaint.descent() + currentTimePaint.ascent()) * 0.5f
+            drawContext.canvas.nativeCanvas.drawText(label, size.width, baselineY, currentTimePaint)
+        }
         PrecisionSeekBar(
-            positionMs = { progress.value.positionMs },
-            durationMs = durationMs,
-            enabled = hasPlan && durationMs > 0L,
-            onScrubPreview = { preview -> scrubPreviewMs = preview },
+            idlePositionMs = { idleSecondMsState.value },
+            livePositionMs = { activeProgress.value.positionMs },
+            durationMs = { durationMsState.value },
+            enabled = visible && hasPlan && hasDuration,
+            onScrubPreview = { preview -> scrubPreviewMsState.value = preview },
             onInteractingChanged = onScrubbingChanged,
             onSeekCommit = { targetMs ->
                 controller.seekTo(targetMs)
             },
             modifier = Modifier.weight(1f),
         )
-        Text(
-            text = formatPosition(durationMs),
-            style = TextStyle(
-                color = AppColors.textSecondary,
-                fontWeight = FontWeight.Medium,
-                fontSize = 17.sp,
-                fontFeatureSettings = "tnum",
-            ),
-            textAlign = TextAlign.Start,
-            modifier = Modifier.widthIn(min = 76.dp),
-        )
+        Canvas(
+            modifier = Modifier.width(84.dp).height(PlaybackTimelineHeight),
+        ) {
+            val label = formatPosition(durationMsState.value)
+            durationPaint.color = textSecondaryArgb
+            val baselineY = size.height * 0.5f - (durationPaint.descent() + durationPaint.ascent()) * 0.5f
+            drawContext.canvas.nativeCanvas.drawText(label, 0f, baselineY, durationPaint)
+        }
     }
 }
 
@@ -730,27 +767,31 @@ internal class SeekBarGesture(
  */
 @Composable
 private fun PrecisionSeekBar(
-    positionMs: () -> Long,
-    durationMs: Long,
+    idlePositionMs: () -> Long,
+    livePositionMs: () -> Long,
+    durationMs: () -> Long,
     enabled: Boolean,
     onScrubPreview: (Long?) -> Unit,
     onSeekCommit: (Long) -> Unit,
     modifier: Modifier = Modifier,
     onInteractingChanged: (Boolean) -> Unit = {},
 ) {
-    val latestDuration by rememberUpdatedState(durationMs.coerceAtLeast(1L))
+    val latestIdlePos by rememberUpdatedState(idlePositionMs)
+    val latestLivePos by rememberUpdatedState(livePositionMs)
+    val latestDuration by rememberUpdatedState(durationMs)
     val latestOnPreview by rememberUpdatedState(onScrubPreview)
     val latestOnCommit by rememberUpdatedState(onSeekCommit)
     val latestOnInteractingChanged by rememberUpdatedState(onInteractingChanged)
 
+    fun safeDurationMs(): Long = latestDuration().coerceAtLeast(1L)
+    fun idleFraction(): Float = (latestIdlePos().toFloat() / safeDurationMs().toFloat()).coerceIn(0f, 1f)
+    fun liveFraction(): Float = (latestLivePos().toFloat() / safeDurationMs().toFloat()).coerceIn(0f, 1f)
+
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
+    var hoverAnchorFraction by remember { mutableFloatStateOf(idleFraction()) }
 
-    fun fraction() = if (isScrubbing) {
-        scrubFraction
-    } else {
-        (positionMs().toFloat() / latestDuration.toFloat()).coerceIn(0f, 1f)
-    }
+    fun displayFraction(): Float = if (isScrubbing) scrubFraction else idleFraction()
 
     val trackHeightDp by animateDpAsState(
         targetValue = if (isScrubbing) 16.dp else 10.dp,
@@ -767,14 +808,16 @@ private fun PrecisionSeekBar(
         modifier = modifier
             .height(PlaybackTimelineHeight)
             .semantics {
-                val activeFraction = fraction()
+                val activeFraction = if (isScrubbing) hoverAnchorFraction else idleFraction()
+                val rawDuration = latestDuration()
+                val safeDur = rawDuration.coerceAtLeast(1L)
                 contentDescription = "播放进度"
                 progressBarRangeInfo = ProgressBarRangeInfo(activeFraction, 0f..1f)
-                stateDescription = "${formatPosition((activeFraction * latestDuration).toLong())} / ${formatPosition(durationMs)}"
+                stateDescription = "${formatPosition((activeFraction * safeDur).toLong())} / ${formatPosition(rawDuration)}"
                 if (enabled) {
                     setProgress { fraction ->
                         if (!fraction.isFinite() || isScrubbing) return@setProgress false
-                        latestOnCommit((fraction.coerceIn(0f, 1f) * latestDuration).toLong())
+                        latestOnCommit((fraction.coerceIn(0f, 1f) * safeDur).toLong())
                         true
                     }
                 } else {
@@ -798,24 +841,38 @@ private fun PrecisionSeekBar(
                     val handleHalfPx = SeekBarHandleSize.toPx() / 2f
                     val dragSlopPx = viewConfiguration.touchSlop.coerceIn(8.dp.toPx(), 14.dp.toPx())
 
-                    fun currentLiveFraction(): Float =
-                        (positionMs().toFloat() / latestDuration.toFloat()).coerceIn(0f, 1f)
-
                     val gesture = SeekBarGesture(
                         downX = down.position.x,
-                        startFraction = currentLiveFraction(),
+                        startFraction = liveFraction(),
                         insetPx = insetPx,
                         usableWidthPx = usableWidth,
                         dragSlopPx = dragSlopPx,
                         thumbHitRadiusPx = handleHalfPx,
                         thumbDragSlopPx = 2.dp.toPx(),
                     )
+                    var lastPreviewSec: Long? = null
+                    var lastPreviewAtMs = 0L
+                    var lastVisualScrubAtMs = 0L
+                    var finalSnapFraction: Float? = null
+                    fun emitPreview(targetFraction: Float, force: Boolean = false) {
+                        val ms = (targetFraction * safeDurationMs()).toLong()
+                        val sec = ms / 1000L
+                        val nowMs = SystemClock.elapsedRealtime()
+                        if (force || (sec != lastPreviewSec && nowMs - lastPreviewAtMs >= 33L)) {
+                            lastPreviewSec = sec
+                            lastPreviewAtMs = nowMs
+                            latestOnPreview(ms)
+                        }
+                    }
+
                     latestOnInteractingChanged(true)
                     try {
                         if (gesture.isScrubbing) {
+                            hoverAnchorFraction = gesture.scrubFraction
                             isScrubbing = true
                             scrubFraction = gesture.scrubFraction
-                            latestOnPreview((scrubFraction * latestDuration).toLong())
+                            lastVisualScrubAtMs = SystemClock.elapsedRealtime()
+                            emitPreview(scrubFraction, force = true)
                         }
 
                         val pointerId = down.id
@@ -831,28 +888,40 @@ private fun PrecisionSeekBar(
                             if (!change.pressed) {
                                 completed = !change.isConsumed
                                 if (completed && gesture.hasDragged) {
-                                    gesture.onMove(change.position.x, currentLiveFraction())?.let { finalFraction ->
-                                        scrubFraction = finalFraction
-                                        latestOnPreview((finalFraction * latestDuration).toLong())
-                                    }
+                                    val finalFraction = gesture.onMove(change.position.x, liveFraction())
+                                        ?: gesture.scrubFraction
+                                    scrubFraction = finalFraction
+                                    emitPreview(finalFraction, force = true)
                                 }
                                 change.consume()
                                 break
                             }
-                            val nextFraction = gesture.onMove(change.position.x, currentLiveFraction())
+                            val nextFraction = gesture.onMove(change.position.x, liveFraction())
                             if (nextFraction != null) {
-                                isScrubbing = true
-                                scrubFraction = nextFraction
-                                latestOnPreview((nextFraction * latestDuration).toLong())
+                                val wasScrubbing = isScrubbing
+                                val nowMs = SystemClock.elapsedRealtime()
+                                if (!wasScrubbing) {
+                                    hoverAnchorFraction = nextFraction
+                                    isScrubbing = true
+                                    scrubFraction = nextFraction
+                                    lastVisualScrubAtMs = nowMs
+                                    emitPreview(nextFraction, force = true)
+                                } else if (nowMs - lastVisualScrubAtMs >= 33L) {
+                                    scrubFraction = nextFraction
+                                    lastVisualScrubAtMs = nowMs
+                                    emitPreview(nextFraction, force = false)
+                                }
                             }
                             event.changes.forEach { if (it.pressed || it.id == pointerId) it.consume() }
                         }
                         if (completed) {
                             gesture.onRelease()?.let { targetFraction ->
-                                latestOnCommit((targetFraction * latestDuration).toLong())
+                                finalSnapFraction = targetFraction
+                                latestOnCommit((targetFraction * safeDurationMs()).toLong())
                             }
                         }
                     } finally {
+                        hoverAnchorFraction = (finalSnapFraction ?: if (isScrubbing) scrubFraction else liveFraction()).coerceIn(0f, 1f)
                         isScrubbing = false
                         latestOnPreview(null)
                         latestOnInteractingChanged(false)
@@ -882,7 +951,7 @@ private fun PrecisionSeekBar(
         Canvas(Modifier.fillMaxSize()) {
             val trackHeight = trackHeightDp.toPx()
             val thumbRadius = thumbRadiusDp.toPx()
-            val activeFraction = fraction()
+            val activeFraction = displayFraction()
             val thumbX = insetPx + usableWidth * activeFraction
             // Base track
             drawRoundRect(
@@ -905,7 +974,7 @@ private fun PrecisionSeekBar(
             // Scrub tooltip only while actively scrubbing; gaze feedback lives
             // exclusively on the handle node below.
             if (isScrubbing) {
-                val label = formatPosition((activeFraction * latestDuration).toLong())
+                val label = formatPosition((activeFraction * safeDurationMs()).toLong())
                 val textPaint = scrubLabelPaint
                 val padH = 10.dp.toPx()
                 val padV = 5.dp.toPx()
@@ -935,10 +1004,17 @@ private fun PrecisionSeekBar(
         Box(
             modifier = Modifier
                 .offset {
+                    val frac = displayFraction()
+                    val anchor = if (isScrubbing) hoverAnchorFraction else (frac * 50f).roundToInt() / 50f
                     IntOffset(
-                        (insetPx + usableWidth * fraction() - handleHalfPx).roundToInt(),
+                        (insetPx + usableWidth * anchor - handleHalfPx).roundToInt(),
                         (centerY - handleHalfPx).roundToInt(),
                     )
+                }
+                .graphicsLayer {
+                    val frac = displayFraction()
+                    val anchor = if (isScrubbing) hoverAnchorFraction else (frac * 50f).roundToInt() / 50f
+                    translationX = usableWidth * (frac - anchor)
                 }
                 .size(handleSize)
                 .sliderHandleHover(activeScale = 1.35f),

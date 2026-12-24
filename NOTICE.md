@@ -20,5 +20,6 @@
 
 - 离线样片、美术和字幕为本项目制作。第三方商标仍归其权利人所有。
 - EdgePad 与 ZipDepth 随附各自的 MIT 许可和版权声明，详见 `app/src/main/assets/models/` 下的 LICENSE。
-- [Jellyfin 的 Media3 FFmpeg 解码器](https://github.com/jellyfin/jellyfin-androidx-media) 使用 GPLv3。分发包含该解码器的安装包时，还需提供与依赖版本一致的相应源码和构建资料。
+- [NextLib Media3 Extensions](https://github.com/anilbeesetti/nextlib) 提供音频和兼容视频解码，版本为 `1.8.0-0.9.0`，采用 GPLv3。
+- 高分辨率 VP9 解码库 `libfntv_vp9.so` 使用 [FFmpeg 8.1.4 原始源码](https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz) 的 libavcodec 和 libavutil，保留 [LGPL 2.1 许可文本](app/src/main/assets/credits/FFmpeg-LGPL-2.1.txt)。本项目的 JNI 接口与重建脚本见 [tools/vp9](tools/vp9)。分发安装包时请一并提供对应版本的依赖源码和构建资料。
 - PICO Spatial SDK、Qualcomm QNN、ONNX Runtime 及其他构建依赖受其各自条款约束。请核实适用的 SDK 协议、第三方通知义务和与 GPLv3 的兼容性。此处的项目许可不授予 SDK、服务签名凭据或品牌标识的额外使用权。

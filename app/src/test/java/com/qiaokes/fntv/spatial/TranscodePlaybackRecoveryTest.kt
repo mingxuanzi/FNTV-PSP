@@ -2,8 +2,10 @@ package com.qiaokes.fntv.spatial
 
 import androidx.media3.common.PlaybackException
 import com.qiaokes.fntv.spatial.data.remote.FntvApi
+import com.qiaokes.fntv.spatial.data.repository.resolveTranscodeForcedSdr
 import com.qiaokes.fntv.spatial.ui.player.PlayerController
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.PlaybackErrorKind
+import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.buildCinemaLoadControlParams
 import com.qiaokes.fntv.spatial.ui.player.stereo2d3d.classifyPlaybackError
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -159,5 +161,111 @@ class TranscodePlaybackRecoveryTest {
         assertEquals(listOf(85, 86), PlayerController.nextHlsSubtitlePrefetchIndices(85, 4299))
         assertEquals(listOf(99), PlayerController.nextHlsSubtitlePrefetchIndices(99, 100))
         assertEquals(emptyList<Int>(), PlayerController.nextHlsSubtitlePrefetchIndices(0, 0))
+    }
+
+    @Test
+    fun resolveTranscodeForcedSdrDisablesToneMappingForEightBitSdr() {
+        // 8-bit SDR VP9 (>4K) must not invoke unnecessary HDR->SDR tone-mapping on fnOS.
+        assertFalse(
+            resolveTranscodeForcedSdr(
+                hdrSource = false,
+                isDolbyVision = false,
+                isDolbyVisionProfile5 = false,
+                isH264Hi10P = false,
+                dolbyVisionEnabled = false,
+                forceSdr = true,
+            ),
+        )
+        assertTrue(
+            resolveTranscodeForcedSdr(
+                hdrSource = false,
+                isDolbyVision = true,
+                isDolbyVisionProfile5 = true,
+                isH264Hi10P = false,
+                dolbyVisionEnabled = true,
+                forceSdr = false,
+            ),
+        )
+        assertTrue(
+            resolveTranscodeForcedSdr(
+                hdrSource = false,
+                isDolbyVision = false,
+                isDolbyVisionProfile5 = false,
+                isH264Hi10P = true,
+                dolbyVisionEnabled = false,
+                forceSdr = false,
+            ),
+        )
+        assertTrue(
+            resolveTranscodeForcedSdr(
+                hdrSource = true,
+                isDolbyVision = true,
+                isDolbyVisionProfile5 = false,
+                isH264Hi10P = false,
+                dolbyVisionEnabled = false,
+                forceSdr = false,
+            ),
+        )
+        assertFalse(
+            resolveTranscodeForcedSdr(
+                hdrSource = true,
+                isDolbyVision = true,
+                isDolbyVisionProfile5 = false,
+                isH264Hi10P = false,
+                dolbyVisionEnabled = true,
+                forceSdr = true,
+            ),
+        )
+        assertTrue(
+            resolveTranscodeForcedSdr(
+                hdrSource = true,
+                isDolbyVision = false,
+                isDolbyVisionProfile5 = false,
+                isH264Hi10P = false,
+                dolbyVisionEnabled = false,
+                forceSdr = true,
+            ),
+        )
+    }
+
+    @Test
+    fun buildCinemaLoadControlParamsBalancesHlsRebufferCushionAndDirectStart() {
+        val hls = buildCinemaLoadControlParams(
+            isHls = true,
+            directSurfaceMode = true,
+            vrFastPathMode = false,
+        )
+        assertEquals(20_000, hls.minBufferMs)
+        assertEquals(60_000, hls.maxBufferMs)
+        assertEquals(500, hls.bufferForPlaybackMs)
+        assertEquals(2_500, hls.bufferForPlaybackAfterRebufferMs)
+        assertEquals(128 * 1024 * 1024, hls.targetBufferBytes)
+
+        val flatHls = buildCinemaLoadControlParams(
+            isHls = true,
+            directSurfaceMode = false,
+            vrFastPathMode = false,
+        )
+        assertEquals(96 * 1024 * 1024, flatHls.targetBufferBytes)
+
+        val direct = buildCinemaLoadControlParams(
+            isHls = false,
+            directSurfaceMode = false,
+            vrFastPathMode = false,
+        )
+        assertEquals(8_000, direct.minBufferMs)
+        assertEquals(20_000, direct.maxBufferMs)
+        assertEquals(200, direct.bufferForPlaybackMs)
+        assertEquals(1_000, direct.bufferForPlaybackAfterRebufferMs)
+        assertEquals(64 * 1024 * 1024, direct.targetBufferBytes)
+
+        val directVr = buildCinemaLoadControlParams(
+            isHls = false,
+            directSurfaceMode = true,
+            vrFastPathMode = false,
+        )
+        assertEquals(8_000, directVr.minBufferMs)
+        assertEquals(20_000, directVr.maxBufferMs)
+        assertEquals(64 * 1024 * 1024, directVr.targetBufferBytes)
     }
 }

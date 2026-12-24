@@ -532,7 +532,7 @@ class PlayerController(
                         if (plan.contentLength > 0L) {
                             createdSession.noteProgressiveTotalLength(plan.contentLength)
                         }
-                        if (!isHls && (startPositionSec ?: plan.startPositionSec) <= 0) {
+                        if (!isHls && (!plan.target.isCloudDirect || (startPositionSec ?: plan.startPositionSec) <= 0)) {
                             createdSession.warmStartInitialBlock()
                         }
                     }
@@ -547,7 +547,12 @@ class PlayerController(
                 val needsLocalProxy = !useExoEngine || isHls
                 val registeredUrl = if (needsLocalProxy) {
                     withContext(Dispatchers.IO) {
-                        proxy.register(plan.target, plan.fallbackTarget, newCacheSession)
+                        proxy.register(
+                            target = plan.target,
+                            fallback = plan.fallbackTarget,
+                            cacheSession = newCacheSession,
+                            isOnDemandTranscode = plan.isTranscoding,
+                        )
                     }
                 } else {
                     plan.target.url
@@ -783,7 +788,8 @@ class PlayerController(
         val duration = _progress.value.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
         val target = positionMs.coerceIn(0L, max(0L, duration - 500L))
         pendingSeekTargetMs = target
-        pendingSeekDeadlineMs = System.currentTimeMillis() + SEEK_HOLD_MS
+        val seekHoldMs = if (_state.value.plan?.isTranscoding == true) SEEK_HOLD_TRANSCODE_MS else SEEK_HOLD_MS
+        pendingSeekDeadlineMs = System.currentTimeMillis() + seekHoldMs
         if (cinema != null) {
             runCatching { cinema.seekTo(target) }
         } else {
@@ -2001,7 +2007,12 @@ class PlayerController(
         try {
             if (useCinemaEngine) {
                 val url = if (isHls) {
-                    proxyUrl ?: proxy.register(plan.target, plan.fallbackTarget, cacheSession).also { proxyUrl = it }
+                    proxyUrl ?: proxy.register(
+                        target = plan.target,
+                        fallback = plan.fallbackTarget,
+                        cacheSession = cacheSession,
+                        isOnDemandTranscode = plan.isTranscoding,
+                    ).also { proxyUrl = it }
                 } else {
                     plan.target.url
                 }
@@ -2018,7 +2029,12 @@ class PlayerController(
                     audioGuid = _state.value.selectedAudioGuid ?: plan.selectedAudioGuid,
                 )
             } else {
-                val url = proxyUrl ?: proxy.register(plan.target, plan.fallbackTarget, cacheSession).also { proxyUrl = it }
+                val url = proxyUrl ?: proxy.register(
+                    target = plan.target,
+                    fallback = plan.fallbackTarget,
+                    cacheSession = cacheSession,
+                    isOnDemandTranscode = plan.isTranscoding,
+                ).also { proxyUrl = it }
                 startCypressPlayer(
                     registeredUrl = url,
                     volume = volume,
@@ -2211,7 +2227,12 @@ class PlayerController(
                 proxyUrl?.let { runCatching { proxy.unregister(it) } }
                 cacheSession?.onCacheDisabled()
                 proxyUrl = withContext(Dispatchers.IO) {
-                    proxy.register(updatedPlan.target, updatedPlan.fallbackTarget, cacheSession)
+                    proxy.register(
+                        target = updatedPlan.target,
+                        fallback = updatedPlan.fallbackTarget,
+                        cacheSession = cacheSession,
+                        isOnDemandTranscode = updatedPlan.isTranscoding,
+                    )
                 }
                 if (currentGeneration != generation) return@launch
                 _state.value = _state.value.copy(plan = updatedPlan, error = null)
@@ -2769,6 +2790,7 @@ class PlayerController(
     companion object {
         private const val TAG = "FntvPlayer"
         private const val SEEK_HOLD_MS = 5000L
+        private const val SEEK_HOLD_TRANSCODE_MS = 10_000L
         private const val TRANSCODE_HEARTBEAT_INTERVAL_MS = 15_000L
         private const val MAX_TRANSCODE_RECOVERIES = 2
         private const val TRANSCODE_RECOVERY_RESET_MS = 60_000L

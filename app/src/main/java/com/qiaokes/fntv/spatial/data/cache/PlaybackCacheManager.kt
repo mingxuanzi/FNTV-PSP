@@ -248,19 +248,13 @@ internal class PlaybackCacheSession(
     private var prefetchGeneration = -1L
 
     @Volatile
-    private var activePrefetchSource: DataSource? = null
-
-    @Volatile
-    private var activePrefetchBlock: Long = -1L
-
-    @Volatile
     private var prefetchDeferUntilNanos: Long = 0L
 
     @Volatile
     private var activeInFlight: InFlightBlock? = null
 
-    private val prefetchBufferLock = Any()
-    private var prefetchBuffer: ByteArray? = null
+    @Volatile
+    private var prefetchInFlight: InFlightBlock? = null
 
     @Volatile
     private var eofBlockIndex = Long.MAX_VALUE
@@ -277,6 +271,8 @@ internal class PlaybackCacheSession(
     private var knownTotalLength = -1L
 
     fun cacheEnabled(): Boolean = !closed && manager.enabled
+
+    fun isInSeekCooldown(): Boolean = prefetchDeferUntilNanos > System.nanoTime()
 
     fun progressiveTotalLength(): Long {
         val known = knownTotalLength
@@ -304,11 +300,20 @@ internal class PlaybackCacheSession(
     fun findInFlightBlock(blockIndex: Long, offsetInBlock: Long = 0L): InFlightBlock? {
         if (!cacheEnabled()) return null
         val gen = manager.clearGeneration
-        val current = activeInFlight ?: return null
-        if (!current.isActiveFor(blockIndex, gen) || current.hasFailed()) return null
-        val start = current.startOffsetInBlock.toLong()
-        val end = start + current.expectedLength.toLong()
-        return if (offsetInBlock in start until end) current else null
+        activeInFlight?.takeIf { it.matches(blockIndex, offsetInBlock, gen) }?.let { return it }
+        prefetchInFlight?.takeIf { it.matches(blockIndex, offsetInBlock, gen) }?.let { return it }
+        return null
+    }
+
+    private fun InFlightBlock.matches(
+        blockIndex: Long,
+        offsetInBlock: Long,
+        expectedGeneration: Long,
+    ): Boolean {
+        if (!isActiveFor(blockIndex, expectedGeneration) || hasFailed()) return false
+        val start = startOffsetInBlock.toLong()
+        val end = start + expectedLength.toLong()
+        return offsetInBlock in start until end
     }
 
     @OptIn(UnstableApi::class)
@@ -328,12 +333,8 @@ internal class PlaybackCacheSession(
             val tailBlockIndex = if (totalLength > 0L) (totalLength - 1L) / blockSize.toLong() else Long.MAX_VALUE
             val existing = activeInFlight
             if (existing != null) {
-                if (existing.isActiveFor(blockIndex, gen) && !existing.hasFailed()) {
-                    val start = existing.startOffsetInBlock
-                    val end = start + existing.expectedLength
-                    if (startOffsetInBlock in start until end) {
-                        return existing
-                    }
+                if (existing.matches(blockIndex, startOffsetInBlock.toLong(), gen)) {
+                    return existing
                 }
                 if (!existing.isDone()) {
                     // Keep block 0 alive across tail-block Cues/moov probes near EOF,
@@ -347,6 +348,12 @@ internal class PlaybackCacheSession(
                     activeInFlight = null
                 }
             }
+            val matchingPrefetch = prefetchInFlight?.takeIf {
+                it.matches(blockIndex, startOffsetInBlock.toLong(), gen)
+            }
+            if (matchingPrefetch != null) {
+                return matchingPrefetch
+            }
             if (startOffsetInBlock == 0 && manager.disk.hasBlock(progressiveKey, blockIndex)) return null
             val openPosition = blockIndex * blockSize.toLong() + startOffsetInBlock.toLong()
             if (totalLength > 0L && openPosition >= totalLength) return null
@@ -357,7 +364,6 @@ internal class PlaybackCacheSession(
                 C.LENGTH_UNSET.toLong(),
             )
             if (requestLength <= 0L || requestLength > blockSize.toLong()) return null
-            cancelPrefetchForPlayback(blockIndex)
             inFlightBlocks.add(blockIndex)
             flightToStart = InFlightBlock(
                 blockIndex = blockIndex,
@@ -498,6 +504,18 @@ internal class PlaybackCacheSession(
     ): Boolean {
         if (!isActiveGeneration(expectedGeneration)) return false
         return manager.disk.writeBlock(progressiveKey, blockIndex, data, length)
+    }
+
+    fun writeBlockAsync(
+        blockIndex: Long,
+        data: ByteArray,
+        length: Int,
+        expectedGeneration: Long,
+    ) {
+        if (!isActiveGeneration(expectedGeneration)) return
+        scope.launch {
+            writeBlock(blockIndex, data, length, expectedGeneration)
+        }
     }
 
     /** True when every block needed for [startInclusive]..[endInclusive] is cached. */
@@ -677,13 +695,7 @@ internal class PlaybackCacheSession(
         !closed && manager.enabled && manager.clearGeneration == gen
 
     @OptIn(UnstableApi::class)
-    private fun fetchBlock(index: Long, gen: Long): FetchResult =
-        synchronized(prefetchBufferLock) {
-            fetchBlockLocked(index, gen)
-        }
-
-    @OptIn(UnstableApi::class)
-    private fun fetchBlockLocked(index: Long, gen: Long): FetchResult {
+    private fun fetchBlock(index: Long, gen: Long): FetchResult {
         if (!isActiveScope(gen)) return FetchResult.CANCELLED
         val blockStart = index * blockSize.toLong()
         val totalLength = progressiveTotalLength()
@@ -694,82 +706,125 @@ internal class PlaybackCacheSession(
             totalLength,
             C.LENGTH_UNSET.toLong(),
         )
-        if (requestLength <= 0L) return FetchResult.EOF
+        if (requestLength <= 0L || requestLength > blockSize.toLong()) return FetchResult.EOF
         val spec = runCatching {
             blockSpecBuilder(null, primary.url, blockStart, requestLength)
         }.getOrNull() ?: return FetchResult.RETRY
+        val flight = synchronized(lock) {
+            if (!isActiveScope(gen) ||
+                prefetchDeferUntilNanos > System.nanoTime() ||
+                index < playheadBlock + 1L ||
+                index > playheadBlock + LOOKAHEAD_BLOCKS ||
+                prefetchInFlight != null ||
+                activeInFlight?.isActiveFor(index, gen) == true
+            ) {
+                return FetchResult.CANCELLED
+            }
+            InFlightBlock(
+                blockIndex = index,
+                expectedLength = requestLength.toInt(),
+                generation = gen,
+                startOffsetInBlock = 0,
+            ).also { prefetchInFlight = it }
+        }
         var source: DataSource? = null
+        var total = 0
         return try {
             val ds = upstreamFactory.createDataSource()
             source = ds
-            activePrefetchSource = ds
-            activePrefetchBlock = index
-            if (!isActiveScope(gen) || activePrefetchBlock != index || activePrefetchSource !== ds) {
+            if (!flight.bindSource(ds) || !isActiveScope(gen)) {
+                flight.cancel()
                 return FetchResult.CANCELLED
             }
             ds.open(spec)
-            val buffer = prefetchBuffer ?: ByteArray(blockSize).also { prefetchBuffer = it }
-            var total = 0
-            while (total < requestLength) {
-                if (!isActiveScope(gen) || activePrefetchBlock != index || activePrefetchSource !== ds) {
+            recordTotalLengthFromSource(ds, blockStart)
+            val scratch = ByteArray(64 * 1024)
+            while (total < flight.expectedLength) {
+                if (!isActiveScope(gen) || flight.isCancelled()) {
+                    flight.cancel()
                     return FetchResult.CANCELLED
                 }
-                val read = ds.read(buffer, total, (requestLength - total).toInt())
+                val want = min(scratch.size, flight.expectedLength - total)
+                val read = ds.read(scratch, 0, want)
                 if (read == C.RESULT_END_OF_INPUT) break
-                if (read <= 0) break
-                total += read
-            }
-            if (total > 0) {
-                if (!isActiveScope(gen) || activePrefetchBlock != index || activePrefetchSource !== ds) {
-                    return FetchResult.CANCELLED
+                if (read > 0) {
+                    flight.append(scratch, 0, read)
+                    total += read
                 }
-                if (!writeBlock(index, buffer, total, gen)) return FetchResult.CANCELLED
             }
-            if (requestLength < blockSize.toLong() || total < requestLength) FetchResult.EOF else FetchResult.OK
+            val knownTotal = progressiveTotalLength()
+            val hitEof = total < flight.expectedLength ||
+                (knownTotal > 0L && blockStart + total >= knownTotal)
+            if (total < flight.expectedLength && total > 0) {
+                noteProgressiveTotalLength(blockStart + total)
+            }
+            val (completedBuf, completedLen) = flight.complete(eof = hitEof)
+            runCatching { ds.close() }
+            source = null
+            if (completedLen > 0 && isActiveScope(gen)) {
+                if (!writeBlock(index, completedBuf, completedLen, gen)) return FetchResult.CANCELLED
+            }
+            if (hitEof) FetchResult.EOF else FetchResult.OK
         } catch (cancelled: CancellationException) {
+            flight.cancel()
             throw cancelled
         } catch (error: Throwable) {
             if (error is HttpDataSource.InvalidResponseCodeException && error.responseCode == 416) {
+                flight.complete(eof = true)
                 return FetchResult.EOF
             }
-            val superseded = source != null &&
-                (activePrefetchBlock != index || activePrefetchSource !== source)
-            if (closed || !manager.enabled || manager.clearGeneration != gen || superseded) {
+            if (!isActiveScope(gen) || flight.isCancelled()) {
+                flight.cancel()
                 FetchResult.CANCELLED
             } else {
-                Log.w(TAG, "progressive prefetch failed block=$index: ${error.message}")
+                flight.fail(error)
+                runCatching { Log.w(TAG, "progressive prefetch failed block=$index: ${error.message}") }
                 FetchResult.RETRY
             }
         } finally {
-            if (activePrefetchSource === source) activePrefetchSource = null
-            if (activePrefetchBlock == index) activePrefetchBlock = -1L
             runCatching { source?.close() }
+            synchronized(lock) {
+                if (prefetchInFlight === flight) {
+                    prefetchInFlight = null
+                }
+            }
         }
     }
 
     /** Stops a background prefetch of the block playback is about to fetch itself. */
     @OptIn(UnstableApi::class)
     fun cancelPrefetchForPlayback(blockIndex: Long) {
-        if (closed || activePrefetchBlock != blockIndex) return
-        val active = activePrefetchSource
-        activePrefetchSource = null
-        activePrefetchBlock = -1L
-        if (active != null) runCatching { active.close() }
+        if (closed) return
+        val stale: InFlightBlock? = synchronized(lock) {
+            val current = prefetchInFlight
+            if (current != null && current.blockIndex == blockIndex) {
+                prefetchInFlight = null
+                current
+            } else {
+                null
+            }
+        }
+        stale?.cancel()
     }
 
     /** Aborts stale prefetch and idle non-block-0 in-flight downloads when playback seeks. */
     @OptIn(UnstableApi::class)
     private fun cancelStaleBackgroundForSeek(targetBlock: Long) {
-        val prefetchBlock = activePrefetchBlock
-        if (prefetchBlock >= 0L && (prefetchBlock < targetBlock || prefetchBlock > targetBlock + LOOKAHEAD_BLOCKS)) {
-            val active = activePrefetchSource
-            activePrefetchSource = null
-            activePrefetchBlock = -1L
-            if (active != null) runCatching { active.close() }
-        }
-        val staleFlight: InFlightBlock? = synchronized(lock) {
+        val stalePrefetch: InFlightBlock?
+        val staleFlight: InFlightBlock?
+        synchronized(lock) {
+            val prefetch = prefetchInFlight
+            stalePrefetch = if (prefetch != null &&
+                !prefetch.isDone() &&
+                (prefetch.blockIndex < targetBlock || prefetch.blockIndex > targetBlock + LOOKAHEAD_BLOCKS)
+            ) {
+                prefetchInFlight = null
+                prefetch
+            } else {
+                null
+            }
             val existing = activeInFlight
-            if (existing != null &&
+            staleFlight = if (existing != null &&
                 !existing.isDone() &&
                 existing.blockIndex != targetBlock &&
                 existing.blockIndex != 0L &&
@@ -781,6 +836,7 @@ internal class PlaybackCacheSession(
                 null
             }
         }
+        stalePrefetch?.cancel()
         staleFlight?.cancel()
     }
 
@@ -807,14 +863,13 @@ internal class PlaybackCacheSession(
         val flight = activeInFlight
         activeInFlight = null
         flight?.cancel()
+        val prefetch = prefetchInFlight
+        prefetchInFlight = null
+        prefetch?.cancel()
         prefetchJob?.cancel()
         prefetchJob = null
         prefetchGeneration = -1L
         inFlightBlocks.clear()
-        val active = activePrefetchSource
-        activePrefetchSource = null
-        activePrefetchBlock = -1L
-        if (active != null) runCatching { active.close() }
     }
 
     override fun close() {
@@ -831,8 +886,8 @@ internal class PlaybackCacheSession(
 
     private companion object {
         const val TAG = "FntvPlaybackCache"
-        const val LOOKAHEAD_BLOCKS = 6L
-        const val SEEK_PREFETCH_COOLDOWN_NANOS = 600_000_000L
+        const val LOOKAHEAD_BLOCKS = 2L
+        const val SEEK_PREFETCH_COOLDOWN_NANOS = 3_000_000_000L
         const val MIN_PREFETCH_THROUGHPUT_BYTES_PER_SEC = 3.0 * 1024.0 * 1024.0
     }
 }
@@ -847,6 +902,7 @@ internal class CacheBlockTee(
     startPosition: Long,
     private val expectedGeneration: Long,
     initialBuffer: ByteArray? = null,
+    private val asyncCommit: Boolean = false,
 ) {
     private val blockSize = session.blockSize
     private var nextPosition = startPosition.coerceAtLeast(0L)
@@ -913,8 +969,15 @@ internal class CacheBlockTee(
         val index = blockIndex
         bufferLength = 0
         blockIndex = -1L
+        if (asyncCommit) {
+            buffer = null
+        }
         if (len > 0 && session.isActiveGeneration(expectedGeneration) && index >= 0L) {
-            session.writeBlock(index, buf, len, expectedGeneration)
+            if (asyncCommit) {
+                session.writeBlockAsync(index, buf, len, expectedGeneration)
+            } else {
+                session.writeBlock(index, buf, len, expectedGeneration)
+            }
         }
     }
 }

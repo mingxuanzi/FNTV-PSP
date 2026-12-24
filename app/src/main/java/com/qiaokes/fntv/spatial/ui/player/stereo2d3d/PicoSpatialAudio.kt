@@ -35,20 +35,21 @@ internal class PicoSpatialAudioOutput {
             config: AudioSink.AudioTrackConfig,
             attributes: AudioAttributes,
             sessionId: Int,
+            context: android.content.Context?,
         ): AudioTrack {
             if (!enabled) {
                 return DefaultAudioSink.AudioTrackProvider.DEFAULT
-                    .getAudioTrack(config, attributes, sessionId)
+                    .getAudioTrack(config, attributes, sessionId, context)
             }
             val channels = Integer.bitCount(config.channelConfig)
             if (channels <= 2 || config.tunneling || config.offload) {
                 return DefaultAudioSink.AudioTrackProvider.DEFAULT
-                    .getAudioTrack(config, attributes, sessionId)
+                    .getAudioTrack(config, attributes, sessionId, context)
             }
             return createSpatialTrack(config, attributes, sessionId, channels) ?: run {
                 Log.w(TAG, "Spatial track unavailable; using default AudioTrack channels=$channels")
                 DefaultAudioSink.AudioTrackProvider.DEFAULT
-                    .getAudioTrack(config, attributes, sessionId)
+                    .getAudioTrack(config, attributes, sessionId, context)
             }
         }
     }

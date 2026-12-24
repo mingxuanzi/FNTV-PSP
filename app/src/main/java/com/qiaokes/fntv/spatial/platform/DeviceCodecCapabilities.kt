@@ -27,8 +27,40 @@ object DeviceCodecCapabilities {
     @Volatile
     private var initialized = false
 
+    internal const val MAX_SOFTWARE_VP9_PIXELS = 6144L * 3072L
+
     @Volatile
     internal var testOverride: ((codecName: String, width: Int, height: Int) -> Boolean)? = null
+
+    @Volatile
+    internal var softwareVp9AvailableOverride: (() -> Boolean)? = null
+
+    fun supportsSoftwareDirectDecode(
+        codecName: String,
+        width: Int,
+        height: Int,
+        bitDepth: Int,
+        hdrSource: Boolean,
+        profile: String = "",
+    ): Boolean {
+        val mime = normalizeMimeType(codecName) ?: return false
+        if (mime != "video/x-vnd.on2.vp9" && mime != "video/x-vnd.on2.vp8") return false
+        if (hdrSource) return false
+        if (bitDepth > 8) return false
+        val p = profile.trim().lowercase()
+        if (p.contains("profile 2") || p.contains("profile 3") ||
+            p == "2" || p == "3" || p.contains("10") || p.contains("12")
+        ) {
+            return false
+        }
+        if (width <= 0 || height <= 0 || width.toLong() * height.toLong() > MAX_SOFTWARE_VP9_PIXELS) {
+            return false
+        }
+        return softwareVp9AvailableOverride?.invoke()
+            ?: runCatching {
+                io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary.supportsFormat(mime)
+            }.getOrDefault(false)
+    }
 
     fun normalizeMimeType(codecName: String): String? {
         val c = codecName.trim().lowercase()

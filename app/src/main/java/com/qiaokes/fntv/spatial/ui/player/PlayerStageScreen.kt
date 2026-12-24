@@ -1324,13 +1324,14 @@ private fun PlayerScene(
                 size = timelineSize,
                 alignment = AttachmentPanelComponent.Alignment.CENTER,
             ) {
-                if (!anchorColliderActive || timelinePanelEntityRef == null) return@AttachmentPanel
+                if (timelinePanelEntityRef == null) return@AttachmentPanel
                 DisposableEffect(Unit) {
                     onDispose { timelineScrubbing = false }
                 }
                 PlaybackTimeline(
                     controller,
                     hasPlan = state.plan != null,
+                    visible = anchorColliderActive,
                     onScrubbingChanged = { timelineScrubbing = it },
                 )
             }

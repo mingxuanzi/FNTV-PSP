@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.MediaFormat
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import androidx.annotation.OptIn
@@ -23,13 +24,14 @@ import androidx.media3.common.util.Util
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
-import androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.ForwardingRenderer
 import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
@@ -43,6 +45,10 @@ import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
+import com.qiaokes.fntv.spatial.platform.DeviceCodecCapabilities
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegAudioRenderer
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegVideoRenderer
 import com.qiaokes.fntv.spatial.data.remote.PlaybackCacheDataSource
 import com.qiaokes.fntv.spatial.data.remote.StreamTarget
 import com.qiaokes.fntv.spatial.data.remote.UnexpectedHlsStreamException
@@ -232,6 +238,30 @@ internal fun formatAudioCodecLabel(sampleMimeType: String?, codecs: String? = nu
 
 internal const val LOCAL_AUDIO_GUID_PREFIX = "local-audio-"
 
+internal data class CinemaLoadControlParams(
+    val minBufferMs: Int,
+    val maxBufferMs: Int,
+    val bufferForPlaybackMs: Int,
+    val bufferForPlaybackAfterRebufferMs: Int,
+    val targetBufferBytes: Int,
+)
+
+internal fun buildCinemaLoadControlParams(
+    isHls: Boolean,
+    directSurfaceMode: Boolean,
+    vrFastPathMode: Boolean,
+): CinemaLoadControlParams = CinemaLoadControlParams(
+    minBufferMs = if (isHls) 20_000 else 8_000,
+    maxBufferMs = if (isHls) 60_000 else 20_000,
+    bufferForPlaybackMs = if (isHls) 500 else 200,
+    bufferForPlaybackAfterRebufferMs = if (isHls) 2_500 else 1_000,
+    targetBufferBytes = when {
+        !isHls -> 64 * 1024 * 1024
+        directSurfaceMode || vrFastPathMode -> 128 * 1024 * 1024
+        else -> 96 * 1024 * 1024
+    },
+)
+
 /**
  * Unified 4K Cinema playback engine backed by Media3 ExoPlayer (Qualcomm SM8850P
  * hardware 10-bit HEVC/AV1/VP9/AVC decoding + in-process FFmpeg audio decoding for
@@ -318,6 +348,8 @@ internal class Stereo2D3DPlaybackEngine(
     val needsFirstRoom: Boolean get() = waitingForFirstRoom
     private val firstRoomTimeout = Runnable { onFirstRoomReady() }
     private var pendingSeekMs: Long = -1L
+    private var seekStartedAtMs: Long = 0L
+    private var bufferingStartedAtMs: Long = 0L
     private var embeddedSubtitleRequest = EmbeddedSubtitleRequest()
     @Volatile private var subtitleSettings = SubtitleSettings()
     private var pendingAudioTrack: Pair<Int, AudioTrack>? = null
@@ -480,16 +512,21 @@ internal class Stereo2D3DPlaybackEngine(
         val dataSourceFactory: DataSource.Factory = directDataSourceFactory ?: DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(30_000)
+            .setReadTimeoutMs(if (isHls) 50_000 else 30_000)
 
+        val loadParams = buildCinemaLoadControlParams(
+            isHls = isHls,
+            directSurfaceMode = directSurfaceMode,
+            vrFastPathMode = vrFastPathMode,
+        )
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 15_000,
-                /* maxBufferMs = */ 45_000,
-                /* bufferForPlaybackMs = */ 200,
-                /* bufferForPlaybackAfterRebufferMs = */ 1_000,
+                /* minBufferMs = */ loadParams.minBufferMs,
+                /* maxBufferMs = */ loadParams.maxBufferMs,
+                /* bufferForPlaybackMs = */ loadParams.bufferForPlaybackMs,
+                /* bufferForPlaybackAfterRebufferMs = */ loadParams.bufferForPlaybackAfterRebufferMs,
             )
-            .setTargetBufferBytes(if (directSurfaceMode || vrFastPathMode) 96 * 1024 * 1024 else 48 * 1024 * 1024)
+            .setTargetBufferBytes(loadParams.targetBufferBytes)
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
@@ -626,14 +663,32 @@ internal class Stereo2D3DPlaybackEngine(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (released.get()) return
                 when (playbackState) {
+                    Player.STATE_BUFFERING -> {
+                        if (bufferingStartedAtMs == 0L) {
+                            bufferingStartedAtMs = SystemClock.elapsedRealtime()
+                        }
+                    }
                     Player.STATE_READY -> {
+                        val now = SystemClock.elapsedRealtime()
+                        val bufferedMs = if (bufferingStartedAtMs > 0L) now - bufferingStartedAtMs else -1L
+                        bufferingStartedAtMs = 0L
+                        val seekElapsedMs = if (seekStartedAtMs > 0L) now - seekStartedAtMs else -1L
+                        if (bufferedMs >= 0L || seekElapsedMs >= 0L) {
+                            Log.i(
+                                TAG,
+                                "Playback ready pos=${player.currentPosition}ms hls=$isHls " +
+                                    "bufferWait=${bufferedMs}ms seekLatency=${seekElapsedMs}ms",
+                            )
+                        }
                         notifyPreparedWhenReady(player)
                         if (pendingSeekMs >= 0L) {
                             pendingSeekMs = -1L
+                            seekStartedAtMs = 0L
                             listener.onSeekCompleted()
                         }
                     }
                     Player.STATE_ENDED -> {
+                        bufferingStartedAtMs = 0L
                         listener.onCompleted()
                     }
                     else -> Unit
@@ -658,6 +713,21 @@ internal class Stereo2D3DPlaybackEngine(
                     error,
                 )
                 listener.onError(info)
+            }
+        })
+
+        player.addAnalyticsListener(object : AnalyticsListener {
+            override fun onDroppedVideoFrames(
+                eventTime: AnalyticsListener.EventTime,
+                droppedFrames: Int,
+                elapsedMs: Long,
+            ) {
+                if (!released.get()) {
+                    Log.w(
+                        TAG,
+                        "Dropped video frames count=$droppedFrames elapsed=${elapsedMs}ms pos=${player.currentPosition}ms",
+                    )
+                }
             }
         })
 
@@ -1036,6 +1106,7 @@ internal class Stereo2D3DPlaybackEngine(
 
     fun seekTo(positionMs: Long) {
         pendingSeekMs = positionMs
+        seekStartedAtMs = SystemClock.elapsedRealtime()
         if (!directSurfaceMode && rendererStarted.get()) {
             renderer.onSeekOrCut()
         }
@@ -1208,8 +1279,15 @@ internal class Stereo2D3DPlaybackEngine(
                 context, extensionRendererMode, mediaCodecSelector, enableDecoderFallback,
                 audioSink, eventHandler, eventListener, out,
             )
-            for (i in out.indices) {
-                if (out[i] is FfmpegAudioRenderer) out[i] = DtsCoreRenderer(out[i])
+            // DefaultRenderersFactory only reflectively probes androidx.media3.decoder.ffmpeg;
+            // wire Nextlib's FFmpeg audio renderer explicitly and guard DTS core stability.
+            if (extensionRendererMode != EXTENSION_RENDERER_MODE_OFF && FfmpegLibrary.isAvailable()) {
+                val ffAudio = DtsCoreRenderer(FfmpegAudioRenderer(eventHandler, eventListener, audioSink))
+                if (extensionRendererMode == EXTENSION_RENDERER_MODE_PREFER && out.isNotEmpty()) {
+                    out.add(out.size - 1, ffAudio)
+                } else {
+                    out.add(ffAudio)
+                }
             }
         }
 
@@ -1273,6 +1351,31 @@ internal class Stereo2D3DPlaybackEngine(
                     onToneMapResolved = onToneMapResolved,
                 ),
             )
+            if (extensionRendererMode != EXTENSION_RENDERER_MODE_OFF &&
+                FfmpegLibrary.isAvailable() &&
+                FfmpegLibrary.supportsFormat(MimeTypes.VIDEO_VP9)
+            ) {
+                // Hardware stays first. Prefer parallel frame decoding over the
+                // packet-at-a-time fallback for unsupported 8-bit VP9 sizes.
+                val parallel = ParallelVp9Renderer(
+                    allowedVideoJoiningTimeMs,
+                    eventHandler,
+                    eventListener,
+                    DefaultRenderersFactory.MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
+                )
+                out.add(SoftwareVp9VideoRenderer(parallel))
+                val swThreads = selectSoftwareVp9ThreadCount(Runtime.getRuntime().availableProcessors())
+                val ffVideo = FfmpegVideoRenderer(
+                    allowedVideoJoiningTimeMs,
+                    eventHandler,
+                    eventListener,
+                    DefaultRenderersFactory.MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
+                    swThreads,
+                    /* numInputBuffers = */ 12,
+                    /* numOutputBuffers = */ 10,
+                )
+                out.add(SoftwareVp9VideoRenderer(ffVideo))
+            }
         }
     }
 
@@ -1299,6 +1402,21 @@ internal class Stereo2D3DPlaybackEngine(
         DefaultRenderersFactory.MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
     ) {
         private var inputWasHdr = false
+
+        override fun supportsFormat(mediaCodecSelector: MediaCodecSelector, format: Format): Int {
+            // Skip Qualcomm's 4K-capped VP9 hardware decoder cleanly when >4K 8-bit SDR VP9
+            // can run on our multithreaded libvpx-vp9 software renderer without RMS rejection.
+            if (format.sampleMimeType == MimeTypes.VIDEO_VP9 &&
+                format.width > 0 &&
+                format.height > 0 &&
+                !DeviceCodecCapabilities.supportsHardwareDecode("vp9", format.width, format.height) &&
+                isSoftwareVp9SafeFormat(format) &&
+                FfmpegLibrary.supportsFormat(MimeTypes.VIDEO_VP9)
+            ) {
+                return RendererCapabilities.create(C.FORMAT_EXCEEDS_CAPABILITIES)
+            }
+            return super.supportsFormat(mediaCodecSelector, format)
+        }
 
         override fun getMediaFormat(
             format: Format,
@@ -1342,6 +1460,16 @@ internal class Stereo2D3DPlaybackEngine(
                 )
             }
             return mediaFormat
+        }
+
+        override fun onCodecInitialized(
+            name: String,
+            configuration: MediaCodecAdapter.Configuration,
+            initializedTimestampMs: Long,
+            initializationDurationMs: Long,
+        ) {
+            super.onCodecInitialized(name, configuration, initializedTimestampMs, initializationDurationMs)
+            Log.i(TAG, "Video decoder initialized name=$name duration=${initializationDurationMs}ms")
         }
 
         override fun onOutputFormatChanged(format: Format, mediaFormat: MediaFormat?) {

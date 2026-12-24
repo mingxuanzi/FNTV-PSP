@@ -29,11 +29,12 @@ app:
     - file: assets/immersive-cinema-demo.mp4
       cover: assets/immersive-cinema-demo-cover.jpg
 version:
-  name: "V1.2.4"
+  name: "V1.2.5"
   notes: |-
-    - 修复 MKV 内嵌字幕乱码问题：支持 Matroska ContentCompression（含默认省略或显式 zlib 压缩、压缩 CodecPrivate、文本轨 Header Stripping 及交错块）实时解压，避免 Media3 截断含 0x00 的压缩字幕包，并兼容旧式 S_TEXT/SSA 字幕轨。
-    - 全面增强多字符集字幕解码：新增统一字幕编码检测器，外挂与 HLS 字幕保留原始字节解码，支持 UTF-8、UTF-16/UTF-32（含无 BOM）、GB18030、Big5、Shift-JIS、EUC-KR 与 Windows-1252，彻底消除非 UTF-8 字幕乱码与「锟斤拷」。
-    - 优化 ASS/SSA 与内嵌文本字幕渲染：自动剥离 ASS 矢量绘图指令（{\p1}...{\p0}）防止坐标串误显示为乱码，统一处理 \h 空格、HTML 实体与异常控制字符，并对 Media3 内嵌非 UTF-8 字幕及 CodecPrivate 自动归一化转码。
+    - 新增高分辨率 VP9 帧级并行软解直通播放：集成独立隔离的 FFmpeg 8.1.4 ARM64 并行 VP9 解码库与 GLES30 平面 YUV 直传渲染，支持最高 6144×3072（如 4320×2160 / 5400×2700 60fps VR180）8-bit SDR VP9 原画免转码直出，精准钳位行尾填充保护双眼像素清晰度，并加入时钟平滑缓冲与起播预热防抖。
+    - 升级 Media3 播放引擎至 1.8.0 并切换至 NextLib 音频/兼容解码扩展（保持 DTS 核心与多声道音频兼容），优化 8-bit SDR 转码策略避免误触发强制 HDR 色调映射。
+    - 优化 Seek 跳转响应与缓存/转码代理：回放可直接复用正在下载的预取块避免取消重下，Seek 冷却期跳过非首块写盘争抢；按需转码 HLS 禁用投机预取并在跳转时立即取消过期上游分片请求、放宽超时与进度锁定窗口。
+    - 优化沉浸式播放栏流畅度：进度条时间文字改为 Canvas 等宽数字绘制、滑块位移改用图形层偏移并节流拖动预览，隐藏时间轴时停止订阅进度更新以减少渲染抖动。
   contact_email: "867825636@qq.com"
   review_notes: >-
     本应用为飞牛影视第三方空间客户端，需连接已开启飞牛影视服务的飞牛 NAS。登录页支持输入局域网 IP / 域名加账号密码直连，或输入 FN ID 进行原生连接与网页授权登录。登录后可体验推荐、媒体库、搜索、平面/3D/VR180/VR360 播放、字幕调节以及播放器工具栏中的「AI 画质」（2D 转 3D 与 4K 超分）功能。

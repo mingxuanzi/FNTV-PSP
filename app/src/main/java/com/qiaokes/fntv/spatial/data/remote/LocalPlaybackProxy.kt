@@ -1,6 +1,5 @@
 package com.qiaokes.fntv.spatial.data.remote
 
-import android.util.Base64
 import android.util.Log
 import com.qiaokes.fntv.spatial.data.cache.CacheBlockTee
 import com.qiaokes.fntv.spatial.data.cache.PlaybackCacheManager
@@ -39,6 +38,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -146,7 +146,7 @@ class LocalPlaybackProxy(
                 }
             }
         }
-        Log.i(TAG, "local playback proxy listening on 127.0.0.1:$port")
+        logInfo("local playback proxy listening on 127.0.0.1:$port")
         return port
     }
 
@@ -154,10 +154,17 @@ class LocalPlaybackProxy(
         target: StreamTarget,
         fallback: StreamTarget? = null,
         cacheSession: PlaybackCacheSession? = null,
+        isOnDemandTranscode: Boolean = false,
     ): String {
         val port = start()
         val token = UUID.randomUUID().toString().replace("-", "")
-        sessions[token] = ProxySession(token, target, fallback, cacheSession)
+        sessions[token] = ProxySession(
+            token = token,
+            primary = target,
+            fallback = fallback,
+            cacheSession = cacheSession,
+            isOnDemandTranscode = isOnDemandTranscode,
+        )
         return "http://127.0.0.1:$port/play/$token"
     }
 
@@ -180,12 +187,16 @@ class LocalPlaybackProxy(
         session.hlsPrefetchJob = null
         session.hlsPrefetchCalls.values.forEach { call -> runCatching { call.cancel() } }
         session.hlsPrefetchCalls.clear()
+        session.activePrefetchUpstreamCalls.values.forEach { call -> runCatching { call.cancel() } }
+        session.activePrefetchUpstreamCalls.clear()
+        session.activeForegroundHlsCalls.keys.forEach { call -> runCatching { call.cancel() } }
+        session.activeForegroundHlsCalls.clear()
         session.hlsPrefetching.clear()
     }
 
     private fun handle(client: Socket) {
         client.use { socket ->
-            socket.soTimeout = 30_000
+            socket.soTimeout = CLIENT_SOCKET_TIMEOUT_MS
             runCatching {
                 socket.tcpNoDelay = true
                 socket.sendBufferSize = 512 * 1024
@@ -236,10 +247,7 @@ class LocalPlaybackProxy(
                     val segmentUrl = when {
                         subPath.startsWith("abs/") -> runCatching {
                             String(
-                                Base64.decode(
-                                    subPath.removePrefix("abs/"),
-                                    Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
-                                ),
+                                Base64.getUrlDecoder().decode(subPath.removePrefix("abs/")),
                                 Charsets.UTF_8,
                             )
                         }.getOrDefault("")
@@ -269,12 +277,28 @@ class LocalPlaybackProxy(
                 session.cacheSession?.cacheEnabled() == true
             val hlsEntry = if (subResource) session.hlsEntryFor(subPath) else null
 
-            if (hlsEntry != null && cacheActive && !isPrefetchRequest) {
-                session.hlsPrefetchCalls.remove(hlsEntry.index)?.let { call ->
-                    runCatching { call.cancel() }
-                }
+            if (hlsEntry != null && isPrefetchRequest &&
+                (session.isOnDemandTranscode || hlsEntry.index !in session.hlsPrefetching)
+            ) {
+                return
+            }
+            if (hlsEntry != null && !isPrefetchRequest) {
+                val previousIndex = session.hlsCurrentIndex
+                val isSeekJump = previousIndex >= 0 &&
+                    (hlsEntry.index < previousIndex || hlsEntry.index > previousIndex + 1)
                 session.hlsCurrentIndex = hlsEntry.index
-                ensureHlsPrefetch(session)
+                cancelPrefetchForSegment(session, hlsEntry.index)
+                if (isSeekJump) {
+                    session.hlsPrefetchDeferUntilNanos = System.nanoTime() + HLS_SEEK_PREFETCH_COOLDOWN_NANOS
+                    cancelStalePrefetchCalls(session, hlsEntry.index)
+                }
+                cancelStaleForegroundCalls(session, hlsEntry.index, isSeekJump)
+                if (cacheActive && !session.isOnDemandTranscode) {
+                    val deferUntil = System.nanoTime() + HLS_FOREGROUND_PREFETCH_DEFER_NANOS
+                    if (deferUntil > session.hlsPrefetchDeferUntilNanos) {
+                        session.hlsPrefetchDeferUntilNanos = deferUntil
+                    }
+                }
             }
             if (!subResource && cacheActive &&
                 tryServeProgressiveCache(session, method, range, ifRange, output)
@@ -284,6 +308,9 @@ class LocalPlaybackProxy(
             if (hlsEntry != null && cacheActive &&
                 tryServeCachedHlsObject(session, hlsEntry, method, range, output)
             ) {
+                if (!isPrefetchRequest && !session.isOnDemandTranscode && session.hlsThroughputOk()) {
+                    ensureHlsPrefetch(session)
+                }
                 return
             }
 
@@ -318,11 +345,40 @@ class LocalPlaybackProxy(
                 } else {
                     relayClient
                 }
+                if (hlsEntry != null) {
+                    if (isPrefetchRequest &&
+                        (session.isOnDemandTranscode || hlsEntry.index !in session.hlsPrefetching)
+                    ) {
+                        return
+                    }
+                    if (!isPrefetchRequest &&
+                        session.isOnDemandTranscode &&
+                        session.hlsCurrentIndex != hlsEntry.index
+                    ) {
+                        return
+                    }
+                }
                 val call: Call = activeClient.newCall(requestBuilder.build())
+                if (hlsEntry != null) {
+                    if (isPrefetchRequest) {
+                        session.activePrefetchUpstreamCalls[hlsEntry.index] = call
+                    } else {
+                        session.activeForegroundHlsCalls[call] = hlsEntry.index
+                    }
+                }
                 val response = try {
                     call.execute()
                 } catch (error: Throwable) {
-                    Log.w(TAG, "relay failed host=${FntvApi.redactUrlForLog(url)}: ${error.message}")
+                    if (hlsEntry != null) {
+                        if (isPrefetchRequest) {
+                            session.activePrefetchUpstreamCalls.remove(hlsEntry.index, call)
+                        } else {
+                            session.activeForegroundHlsCalls.remove(call)
+                        }
+                    }
+                    if (!call.isCanceled()) {
+                        logWarn("relay failed host=${FntvApi.redactUrlForLog(url)}: ${error.message}")
+                    }
                     if (!subResource && !attemptedFallback && session.fallback != null && !call.isCanceled()) {
                         session.preferFallback.set(true)
                         attemptedFallback = true
@@ -333,13 +389,16 @@ class LocalPlaybackProxy(
                         effectiveRange = range
                         continue
                     }
-                    writeSimple(socket, 502, "Bad Gateway", "Cannot reach media source")
+                    if (!call.isCanceled()) {
+                        writeSimple(socket, 502, "Bad Gateway", "Cannot reach media source")
+                    }
                     return
                 }
 
                 var relayed = false
                 var shouldRetry = false
-                response.use { result ->
+                try {
+                    response.use { result ->
                     if (result.code in REDIRECT_CODES) {
                         val location = result.header("Location")
                         if (location.isNullOrBlank() || redirects >= MAX_REDIRECTS) {
@@ -393,8 +452,7 @@ class LocalPlaybackProxy(
                         !attemptedFallback &&
                         session.fallback != null
                     ) {
-                        Log.w(
-                            TAG,
+                        logWarn(
                             "upstream HTTP ${result.code} host=${FntvApi.redactUrlForLog(url)}; switching proxy session to NAS fallback",
                         )
                         session.preferFallback.set(true)
@@ -415,8 +473,7 @@ class LocalPlaybackProxy(
                         !attemptedFallback &&
                         session.fallback != null
                     ) {
-                        Log.w(
-                            TAG,
+                        logWarn(
                             "upstream returned HTML ($contentType) host=${FntvApi.redactUrlForLog(url)}; switching to NAS fallback",
                         )
                         session.preferFallback.set(true)
@@ -431,7 +488,7 @@ class LocalPlaybackProxy(
                     }
 
                     if (result.code >= 400) {
-                        Log.w(TAG, "upstream HTTP ${result.code} for ${FntvApi.redactUrlForLog(url)} (sub=$subResource)")
+                        logWarn("upstream HTTP ${result.code} for ${FntvApi.redactUrlForLog(url)} (sub=$subResource)")
                     }
                     val contentLength = result.header("Content-Length")
                     val contentRange = result.header("Content-Range")
@@ -540,6 +597,7 @@ class LocalPlaybackProxy(
                                             }
                                         }
                                     }
+                                    output.flush()
                                     copySucceeded = true
                                 } catch (io: Throwable) {
                                     // Client aborted (seek/teardown): immediately cancel
@@ -550,8 +608,11 @@ class LocalPlaybackProxy(
                                     throw io
                                 }
                             } else {
+                                output.flush()
                                 copySucceeded = true
                             }
+                        } else {
+                            output.flush()
                         }
                         tee?.finish()
                         val writerToCommit = objectWriter
@@ -584,11 +645,21 @@ class LocalPlaybackProxy(
                             val elapsed = System.nanoTime() - hlsMeasureStartedAt
                             if (elapsed > 0L) {
                                 session.recordHlsFetch(hlsRelayedBytes, elapsed)
-                                if (session.hlsThroughputOk()) ensureHlsPrefetch(session)
+                                if (!session.isOnDemandTranscode && session.hlsThroughputOk()) {
+                                    ensureHlsPrefetch(session)
+                                }
                             }
                         }
-                        output.flush()
                         relayed = true
+                    }
+                    }
+                } finally {
+                    if (hlsEntry != null) {
+                        if (isPrefetchRequest) {
+                            session.activePrefetchUpstreamCalls.remove(hlsEntry.index, call)
+                        } else {
+                            session.activeForegroundHlsCalls.remove(call)
+                        }
                     }
                 }
 
@@ -767,6 +838,7 @@ class LocalPlaybackProxy(
     }
 
     private fun ensureHlsPrefetch(session: ProxySession) {
+        if (session.isOnDemandTranscode) return
         val manager = cacheManager ?: return
         val cacheSession = session.cacheSession ?: return
         if (!manager.enabled || !cacheSession.cacheEnabled() || !session.hlsThroughputOk()) return
@@ -789,11 +861,17 @@ class LocalPlaybackProxy(
     ) {
         val manager = cacheManager ?: return
         while (currentCoroutineContext().isActive) {
+            if (session.isOnDemandTranscode) break
             if (sessions[session.token] !== session) break
             if (!manager.enabled || !cacheSession.cacheEnabled() ||
                 manager.clearGeneration != generation
             ) {
                 break
+            }
+            val deferRemainingNs = session.hlsPrefetchDeferUntilNanos - System.nanoTime()
+            if (deferRemainingNs > 0L) {
+                delay((deferRemainingNs / 1_000_000L).coerceIn(25L, 250L))
+                continue
             }
             if (!session.hlsThroughputOk()) {
                 delay(500)
@@ -900,10 +978,61 @@ class LocalPlaybackProxy(
         }
     }
 
+    private fun cancelPrefetchForSegment(session: ProxySession, index: Int) {
+        session.hlsPrefetching.remove(index)
+        session.hlsPrefetchCalls.remove(index)?.let { call ->
+            runCatching { call.cancel() }
+        }
+        session.activePrefetchUpstreamCalls.remove(index)?.let { call ->
+            runCatching { call.cancel() }
+        }
+    }
+
+    private fun cancelStalePrefetchCalls(session: ProxySession, targetIndex: Int) {
+        val minKeep = targetIndex + 1
+        val maxKeep = targetIndex + HLS_MAX_PREFETCH_SEGMENTS
+        session.hlsPrefetchCalls.entries.removeIf { (idx, call) ->
+            val stale = idx < minKeep || idx > maxKeep
+            if (stale) {
+                session.hlsPrefetching.remove(idx)
+                runCatching { call.cancel() }
+            }
+            stale
+        }
+        session.activePrefetchUpstreamCalls.entries.removeIf { (idx, call) ->
+            val stale = idx < minKeep || idx > maxKeep
+            if (stale) {
+                session.hlsPrefetching.remove(idx)
+                runCatching { call.cancel() }
+            }
+            stale
+        }
+    }
+
+    private fun cancelStaleForegroundCalls(
+        session: ProxySession,
+        targetIndex: Int,
+        isSeekJump: Boolean,
+    ) {
+        if (!session.isOnDemandTranscode && !isSeekJump) return
+        val toCancel = ArrayList<Call>()
+        for ((call, idx) in session.activeForegroundHlsCalls) {
+            val stale = if (session.isOnDemandTranscode) {
+                idx != targetIndex
+            } else {
+                idx < targetIndex - 1 || idx > targetIndex + 1
+            }
+            if (stale) toCancel += call
+        }
+        for (call in toCancel) {
+            session.activeForegroundHlsCalls.remove(call)
+            runCatching { call.cancel() }
+        }
+    }
+
     private fun proxySubPathForAbsolute(absolute: String): String {
-        val encoded = Base64.encodeToString(
+        val encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(
             absolute.toByteArray(Charsets.UTF_8),
-            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
         )
         return "abs/$encoded"
     }
@@ -987,6 +1116,7 @@ class LocalPlaybackProxy(
         val primary: StreamTarget,
         val fallback: StreamTarget?,
         val cacheSession: PlaybackCacheSession? = null,
+        val isOnDemandTranscode: Boolean = false,
         val preferFallback: AtomicBoolean = AtomicBoolean(false),
     ) {
         @Volatile
@@ -1003,6 +1133,9 @@ class LocalPlaybackProxy(
 
         @Volatile
         var hlsPrefetchGeneration: Long = -1L
+
+        @Volatile
+        var hlsPrefetchDeferUntilNanos: Long = 0L
 
         @Volatile
         private var hlsThroughputBytesPerSec: Double = 0.0
@@ -1023,6 +1156,8 @@ class LocalPlaybackProxy(
 
         val hlsPrefetching: MutableSet<Int> = ConcurrentHashMap.newKeySet()
         val hlsPrefetchCalls: MutableMap<Int, Call> = ConcurrentHashMap()
+        val activePrefetchUpstreamCalls: MutableMap<Int, Call> = ConcurrentHashMap()
+        val activeForegroundHlsCalls: MutableMap<Call, Int> = ConcurrentHashMap()
         val hlsContentTypes = ConcurrentHashMap<String, String>()
 
         @Synchronized
@@ -1044,12 +1179,23 @@ class LocalPlaybackProxy(
         }
     }
 
+    private fun logInfo(message: String) {
+        runCatching { Log.i(TAG, message) }
+    }
+
+    private fun logWarn(message: String) {
+        runCatching { Log.w(TAG, message) }
+    }
+
     private companion object {
         const val TAG = "FntvPlaybackProxy"
         const val MAX_REDIRECTS = 10
+        const val CLIENT_SOCKET_TIMEOUT_MS = 55_000
         const val HLS_PREFETCH_WINDOW_SECONDS = 40.0
         const val HLS_MAX_PREFETCH_SEGMENTS = 12
         const val HLS_MIN_PREFETCH_THROUGHPUT_BYTES_PER_SEC = 3.0 * 1024.0 * 1024.0
+        const val HLS_SEEK_PREFETCH_COOLDOWN_NANOS = 600_000_000L
+        const val HLS_FOREGROUND_PREFETCH_DEFER_NANOS = 200_000_000L
         val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
     }
 }
