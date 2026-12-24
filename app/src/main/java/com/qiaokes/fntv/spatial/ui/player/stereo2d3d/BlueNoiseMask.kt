@@ -4,7 +4,7 @@ import android.util.Base64
 
 /**
  * 64x64 8-bit blue-noise mask (high-pass spectrum) for temporal TPDF dithering.
- * Used by the "high bit depth" output stage to hide 8-bit panel/compositor banding.
+ * The output shader scales this mask to one code step of the negotiated color buffer.
  */
 internal object BlueNoiseMask {
     const val SIZE = 64

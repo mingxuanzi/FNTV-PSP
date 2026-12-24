@@ -728,9 +728,16 @@ private fun PlaybackPreferencesScreen(onBack: () -> Unit) {
             Column(Modifier.padding(horizontal = 18.dp, vertical = 12.dp)) {
                 AccountSwitchRow(
                     title = "杜比视界直通",
-                    description = "交给系统杜比解码器并自动将 BT.2020 映射到 BT.709",
+                    description = "使用系统杜比解码器，根据实际解码结果匹配色域",
                     checked = playerState.dolbyVision,
                     onCheckedChange = { controller.setDolbyVision(it) },
+                )
+                Spacer(Modifier.height(8.dp))
+                AccountSwitchRow(
+                    title = "HDR / 广色域输出",
+                    description = "自动匹配 HDR 或 P3。关闭后使用 SDR，仍优先使用 10 位输出",
+                    checked = playerState.wideOutput,
+                    onCheckedChange = { controller.setWideOutput(it) },
                 )
                 Spacer(Modifier.height(8.dp))
                 AccountSwitchRow(

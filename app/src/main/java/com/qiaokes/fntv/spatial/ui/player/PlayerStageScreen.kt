@@ -795,7 +795,7 @@ private fun PlayerScene(
             val outSurface = if (srt.valid) srt.acquireSurface() else null
             ownedSurface = outSurface
             if (outSurface != null) {
-                stereoEngine.bindOutputSurface(outSurface, surfaceW, surfaceH)
+                stereoEngine.bindOutputSurface(outSurface, surfaceW, surfaceH, allowTenBit = true)
             }
             val component = VideoComponent(spec.mesh, spec.material)
             videoEntity.components.remove(VideoPlayerComponent::class.java)

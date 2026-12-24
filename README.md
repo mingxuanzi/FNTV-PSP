@@ -88,9 +88,13 @@ PICO Spatial SDK（Android + Kotlin + SpatialUI + Spatial ECS）重写，保留�
 - 180° 全景（单目 / SBS 3D）
 - 360° 全景（单目 / SBS 3D）
 - 自动格式识别（文件名 + 分辨率比例），也可在播放器内手动切换
-- HDR / Dolby Vision / 10-bit / 8K 源自动请求 NAS 兼容转码
-  （`/v/api/v1/play/play`，H.264 + SDR），由本地代理重写 HLS 播放列表并
-  逐段补充鉴权头转发，避免 SDK 硬解 10-bit / DV 时黑屏
+- 硬件可解码的 10-bit / HDR 视频优先原画播放。窗口和沉浸影院的 GPU 路径优先申请
+  RGB10_A2，检查实际位深及色彩空间，提交首帧成功后在「视频详情 → 色彩管线」显示输出格式。
+  这里显示的是播放器交给系统的缓冲区，最终显示精度还取决于系统合成。
+- 「HDR / 广色域输出」默认开启。匹配的 10-bit BT.2020 视频可输出 PQ 或 HLG，
+  设备不接受时尝试 Display P3、10 位 SDR、8 位 SDR。如果头显上出现偏暗或偏色，
+  关闭该设置可切换到 SDR 映射并保留可用的 10 位精度。「高色深防色带」独立控制蓝噪声抖动。
+  VR180/360 系统直通和 MV-HEVC 播放使用独立路径。
 - 自定义等距柱状投影球 / 半球网格（正确 UV，而非依赖内置球体）
 - 屏幕尺寸调节、音量、倍速
 - 播放源切换
@@ -175,7 +179,8 @@ app/src/main/java/com/qiaokes/fntv/spatial/
 
 ## 构建
 
-需要 Windows + Android SDK 35 + JDK 21（PICO Primer 已包含）。
+需要 Windows、Android SDK 35、JDK 21（PICO Primer 已包含）、NDK 27.0.12077973 和 CMake 3.22.1。
+后两项用于构建 EGL 上下文和输出格式检测模块。真机色深复测见 [10 位输出验证](docs/cinema-color.md)。
 
 ```powershell
 $env:JAVA_HOME=(Get-ChildItem "$env:USERPROFILE\.pico\primer-cli\jdk" -Directory -Filter "jdk-21*" | Select-Object -First 1).FullName
@@ -244,9 +249,7 @@ adb shell am start -n com.qiaokes.fntv.spatial.debug/com.qiaokes.fntv.spatial.pl
   解码得到的 3 至 8 声道 PCM 会在播放器内混为双声道，左右声道共同限峰，
   给动作场景保留约 1 dB 的余量。原有单声道和双声道不做这一步处理。
   NAS 转码切换音轨时会从原进度重新起播。MV-HEVC 的 Cypress 播放路径不经过这个混音器。
-- **兼容转码依赖 NAS**：HDR / 10-bit / 8K 源需要飞牛 NAS 的转码能力；
-  若 `/play/play` 未返回播放地址，客户端会回退到原始 `/media/range` 流，
-  此时 10-bit / Dolby Vision 仍可能无法由 SDK 硬解。
+- **兼容转码依赖 NAS**。H.264 Hi10P 等无法直接解码的格式、手动指定的转码画质和播放失败后的兼容重试，可能使用 NAS 返回的 8 位 SDR 视频。播放器根据实际解码结果决定输出色彩空间。
 - **FN ID 登录**：输入 FN ID 或 `5ddd.com/FNID` 并填写账号密码时，优先通过 FN Connect 路由接口探测局域网/DDNS/中继地址并直接在空间窗口内完成原生登录；若需网页授权或未填密码，也可使用独立 WebView 授权页作为兜底。
 - **运行验证**：PICO SDK 自带的 Emulator 6.3 在 NVIDIA 驱动下会崩溃于
   `nvgpucomp64.dll`（qemu BEX64）。改用独立的 PICO Emulator 包

@@ -23,6 +23,7 @@ internal class NativeCinemaColorLut(val yuv: Boolean = false) {
         val saturation: Float,
         val highNitsClip: Int,
         val brightness: Float,
+        val outputColor: CinemaColor = CinemaColor.SDR,
     )
 
     private var compute = 0
@@ -81,6 +82,7 @@ internal class NativeCinemaColorLut(val yuv: Boolean = false) {
             GLES30.glUseProgram(compute)
             fun loc(name: String) = GLES30.glGetUniformLocation(compute, name)
             GLES30.glUniform1i(loc("uToneMapMode"), look.toneMap.uniformValue)
+            GLES30.glUniform1i(loc("uOutputColor"), look.outputColor.shader)
             GLES30.glUniform1f(loc("uColorVivid"), look.vivid)
             GLES30.glUniform1i(loc("uHdrDarkDetail"), if (look.darkDetail) 1 else 0)
             GLES30.glUniform1i(loc("uApplyLook"), 1)
@@ -285,7 +287,7 @@ uniform highp sampler2D uDitherTile;
 vec4 cinemaDither(vec3 c) {
     if (uHighBitDepth == 1) {
         vec3 d = texelFetch(uDitherTile, (ivec2(gl_FragCoord.xy) + uNoiseOffset) & 63, 0).rgb;
-        c = clamp(c + d * min(c, vec3(1.0/255.0)), 0.0, 1.0);
+        c = clamp(c + d * min(c, vec3(uDitherStep)), 0.0, 1.0);
     }
     return vec4(c, 1.0);
 }
@@ -313,7 +315,7 @@ uniform highp __samplerExternal2DY2YEXT uVideoTex;
 precision highp float;
 in vec2 vTexCoord;
 out vec4 fragColor;
-uniform samplerExternalOES uVideoTex;
+uniform highp samplerExternalOES uVideoTex;
 """ + DISPLAY
     }
 }

@@ -293,10 +293,27 @@ internal class Stereo2D3DPlaybackEngine(
     @Volatile
     private var boundGlOutputSurface: Surface? = null
 
+    // Only publish the negotiated producer after a successful swap. The decoder
+    // input alone does not tell us which surface format the SDK accepted.
+    private var signalLabel = ""
+    private var outputLabel = ""
+
+    private fun publishColor() {
+        if (released.get()) return
+        val target = if (directSurfaceMode) "VR 系统直通" else outputLabel
+        listener.onColorPipelineChanged(listOf(signalLabel, target).filter { it.isNotEmpty() }.joinToString(" → "))
+    }
+
     private val renderer: Stereo2D3DRenderer by lazy {
         Stereo2D3DRenderer(
             context = appContext,
             depthModel = depthModel,
+            onOutputChanged = { output ->
+                mainHandler.post {
+                    outputLabel = output
+                    publishColor()
+                }
+            },
             onTelemetry = { telemetry ->
                 mainHandler.post {
                     if (!released.get()) {
@@ -393,6 +410,7 @@ internal class Stereo2D3DPlaybackEngine(
         initialVideoWidth: Int = 0,
         initialVideoHeight: Int = 0,
         waitForEntrance: Boolean = false,
+        wideOutput: Boolean = true,
     ) {
         this.subtitleSettings = subtitleSettings
         this.directSurfaceMode = directSurfaceMode
@@ -447,7 +465,7 @@ internal class Stereo2D3DPlaybackEngine(
         renderer.updateSubtitleSettings(subtitleSettings)
         renderer.updateColorAdjustments(
             hdrBrightness, videoSaturation, videoContrast, highNitsClip,
-            colorVivid, hdrDarkDetail, highBitDepth,
+            colorVivid, hdrDarkDetail, highBitDepth, wideOutput,
         )
         // Only treat explicit HDR transfers (PQ/HLG/Dolby) as HDR. Plain 10-bit
         // SDR (e.g. HEVC Main10 BT.709) must stay on the clean SDR path.
@@ -546,9 +564,8 @@ internal class Stereo2D3DPlaybackEngine(
                     renderer.updateToneMapMode(mode, bitDepth)
                 }
                 mainHandler.post {
-                    if (!released.get()) {
-                        listener.onColorPipelineChanged(description)
-                    }
+                    signalLabel = if (bitDepth > 0) "$description ${bitDepth}-bit" else description
+                    publishColor()
                 }
             },
         )
@@ -783,7 +800,7 @@ internal class Stereo2D3DPlaybackEngine(
         }
     }
 
-    fun bindOutputSurface(surface: Surface?, width: Int, height: Int) {
+    fun bindOutputSurface(surface: Surface?, width: Int, height: Int, allowTenBit: Boolean = false) {
         if (directSurfaceMode) {
             val apply = Runnable {
                 directOutputSurface = surface
@@ -813,7 +830,7 @@ internal class Stereo2D3DPlaybackEngine(
         }
         if (!rendererStarted.get()) return
         boundGlOutputSurface = surface
-        renderer.setOutputSurface(surface, width, height)
+        renderer.setOutputSurface(surface, width, height, allowTenBit)
         mainHandler.post { updateFirstRoomTimeout() }
         val path = debugCapturePath
         if (surface != null && !path.isNullOrBlank() && !debugCaptureDone) {
@@ -937,11 +954,12 @@ internal class Stereo2D3DPlaybackEngine(
         colorVivid: Float = 0.15f,
         hdrDarkDetail: Boolean = true,
         highBitDepth: Boolean = true,
+        wideOutput: Boolean = true,
     ) {
         if (!directSurfaceMode && rendererStarted.get()) {
             renderer.updateColorAdjustments(
                 hdrBrightness, saturation, contrast, highNitsClip,
-                colorVivid, hdrDarkDetail, highBitDepth,
+                colorVivid, hdrDarkDetail, highBitDepth, wideOutput,
             )
         }
     }
@@ -1456,7 +1474,7 @@ internal class Stereo2D3DPlaybackEngine(
                 Log.i(
                     TAG,
                     "HDR stream detected (pq=$isPq hlg=$isHlg bit=$sourceBitDepthHint): " +
-                        "preserving HDR for GPU cinema tone mapping",
+                        "preserving HDR for cinema output negotiation",
                 )
             }
             return mediaFormat
@@ -1501,26 +1519,26 @@ internal class Stereo2D3DPlaybackEngine(
             val hintHlg = sourceColorTransferHint.equals("arib-std-b67", ignoreCase = true)
             val (mode, desc) = when {
                 outTransfer == MediaFormat.COLOR_TRANSFER_ST2084 ->
-                    ToneMapMode.PQ_BT2020 to "GPU 影院色调映射 (PQ HDR10 / P3)"
+                    ToneMapMode.PQ_BT2020 to "HDR10 PQ"
                 outTransfer == MediaFormat.COLOR_TRANSFER_HLG ->
-                    ToneMapMode.HLG_BT2020 to "GPU 影院色调映射 (HLG / P3)"
+                    ToneMapMode.HLG_BT2020 to "HLG"
                 outTransfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO ->
                     if (outStandard == MediaFormat.COLOR_STANDARD_BT2020) {
-                        ToneMapMode.SDR_BT2020 to "SDR BT.2020 色域校正 (杜比视界直通)"
+                        ToneMapMode.SDR_BT2020 to "SDR BT.2020"
                     } else {
-                        ToneMapMode.NONE to "原片 SDR 直通"
+                        ToneMapMode.NONE to "SDR"
                     }
                 // Fallback when MediaFormat omits KEY_COLOR_TRANSFER:
                 formatTransfer == C.COLOR_TRANSFER_ST2084 ->
-                    ToneMapMode.PQ_BT2020 to "GPU 影院色调映射 (PQ HDR10 / P3)"
+                    ToneMapMode.PQ_BT2020 to "HDR10 PQ"
                 formatTransfer == C.COLOR_TRANSFER_HLG ->
-                    ToneMapMode.HLG_BT2020 to "GPU 影院色调映射 (HLG / P3)"
+                    ToneMapMode.HLG_BT2020 to "HLG"
                 hintPq ->
-                    ToneMapMode.PQ_BT2020 to "GPU 影院色调映射 (PQ HDR10 / P3)"
+                    ToneMapMode.PQ_BT2020 to "HDR10 PQ"
                 hintHlg ->
-                    ToneMapMode.HLG_BT2020 to "GPU 影院色调映射 (HLG / P3)"
+                    ToneMapMode.HLG_BT2020 to "HLG"
                 else ->
-                    ToneMapMode.NONE to "原片 SDR 直通"
+                    ToneMapMode.NONE to "SDR"
             }
 
             Log.i(

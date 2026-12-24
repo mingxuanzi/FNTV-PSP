@@ -15,13 +15,20 @@ plugins {
 android {
     namespace = "com.qiaokes.fntv.spatial"
     compileSdk = 35
+    ndkVersion = "27.0.12077973"
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
 
     defaultConfig {
         applicationId = "com.qiaokes.fntv.spatial"
         minSdk = 35
         targetSdk = 35
-        versionCode = 13
-        versionName = "V1.2.5"
+        versionCode = 14
+        versionName = "V1.2.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters.add("arm64-v8a") }

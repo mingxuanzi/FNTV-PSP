@@ -293,7 +293,7 @@ private fun WindowVideoSurface(
             val outSurface = if (srt.valid) srt.acquireSurface() else null
             ownedSurface = outSurface
             if (outSurface != null) {
-                stereoEngine.bindOutputSurface(outSurface, surfaceW, surfaceH)
+                stereoEngine.bindOutputSurface(outSurface, surfaceW, surfaceH, allowTenBit = true)
                 // The system room has no Stage reveal callback.
                 stereoEngine.onFirstRoomReady()
                 controller.finishCinemaTransfer()

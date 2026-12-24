@@ -91,13 +91,14 @@ jobs:
             SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | head -n 1 || true)"
           fi
 
-          if [ ! -d "$SDK_ROOT/platforms/android-35" ] || ! ls -d "$SDK_ROOT"/build-tools/35.* >/dev/null 2>&1; then
+          if [ ! -d "$SDK_ROOT/platforms/android-35" ] || ! ls -d "$SDK_ROOT"/build-tools/35.* >/dev/null 2>&1 ||
+             [ ! -d "$SDK_ROOT/ndk/27.0.12077973" ] || [ ! -d "$SDK_ROOT/cmake/3.22.1" ]; then
             if [ -z "$SDKMANAGER" ]; then
-              echo "::error::sdkmanager not found to install Android SDK 35"
+              echo "::error::sdkmanager not found to install Android SDK 35, NDK and CMake"
               exit 1
             fi
             yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-            "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+            "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
           fi
 
           BUILD_TOOLS_DIR="$(ls -d "$SDK_ROOT"/build-tools/35.* 2>/dev/null | sort -V | tail -n 1)"

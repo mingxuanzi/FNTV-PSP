@@ -210,11 +210,11 @@ precision highp float;
 in vec2 vTexCoord;
 out vec4 fragColor;
 uniform highp sampler2D uField;
-uniform sampler2D uVideoTex2D;
+uniform highp sampler2D uVideoTex2D;
 uniform float uMaxShift;
 uniform float uEyeWidth;
 
-uniform samplerExternalOES uVideoTex;
+uniform highp samplerExternalOES uVideoTex;
 uniform mat4 uStMatrix;
 uniform int uUseTex2D;
 uniform int uToneMapMode;

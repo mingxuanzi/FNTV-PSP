@@ -2228,13 +2228,19 @@ private fun SettingsSection(
     )
     AdvancedSwitchRow(
         title = "HDR 暗场细节",
-        description = "按亮度提亮 HDR 暗部（最多约 0.65 档），黑位与高光保持不变",
+        description = "提亮 HDR 暗部，保留黑位与高光",
         checked = state.hdrDarkDetail,
         onCheckedChange = { controller.setHdrDarkDetail(it) },
     )
     AdvancedSwitchRow(
+        title = "HDR / 广色域输出",
+        description = "根据片源和设备自动选择 HDR 或 P3。关闭后映射到 SDR，仍优先使用 10 位输出",
+        checked = state.wideOutput,
+        onCheckedChange = { controller.setWideOutput(it) },
+    )
+    AdvancedSwitchRow(
         title = "高色深防色带",
-        description = "动画蓝噪声抖动，隐藏 8 位头显合成器的暗部色带与断层",
+        description = "根据实际输出位深调节蓝噪声，减少暗部和渐变中的色带",
         checked = state.highBitDepth,
         onCheckedChange = { controller.setHighBitDepth(it) },
     )
@@ -2256,7 +2262,7 @@ private fun SettingsSection(
     }
     AdvancedSwitchRow(
         title = "杜比视界直通",
-        description = "开启后交给系统杜比解码器（输出 2560×1440 SDR BT.2020，已自动做 BT.2020→BT.709 色域校正）；关闭时走 4K HDR10 基础层 + GPU 影院色彩映射",
+        description = "开启后优先使用系统杜比解码器，按实际解码结果匹配色域。关闭后优先播放兼容的 HDR 基础层",
         checked = state.dolbyVision,
         onCheckedChange = { controller.setDolbyVision(it) },
     )

@@ -24,8 +24,7 @@ import kotlin.math.max
  *      running natively inside Adreno GMEM tiling with hardware UBWC & sub-ms bin preemption.
  *    - `0_feat` uses `9× textureGather` instead of `25× texelFetch`.
  *    - `4_map4` and `5_res` (`1×1` conv + long skip + PReLU) are fused into a single pass.
- *    - `5_subconv` packs its 2×2 high-res luma outputs into a single `W×H RGBA8` texture
- *      (4× lower VRAM & 3.3× faster write than unpacked `2W×2H RGBA8`).
+ *    - The subpixel pass packs four luma values into one W×H RGBA16F texture.
  *    - Per-pass `glFlush()` splits the CNN into tiny `0.3–0.85 ms` submissions so PICO's
  *      high-priority 90Hz compositor preempts immediately with zero MTP spike.
  * 2. **Adaptive Zero-Blind-Spot 32×32 Hardware Tile Culling**:
@@ -119,7 +118,7 @@ internal class GpuNeuralSrPipeline(
     private var emptyVao = 0
 
     // Dynamically sized to exact native video (W x H):
-    // baseYCbCr (W x H RGBA8), 3x MRT FP16 pairs (W x H RGBA16F), luma2xPacked (W x H RGBA8), tileMask (cols x rows RGBA8).
+    // baseYCbCr (W x H RGB10_A2), 3x MRT FP16 pairs (W x H RGBA16F), luma2xPacked (W x H RGBA16F), tileMask (cols x rows RGBA8).
     private var allocW = 0
     private var allocH = 0
     private var tileCols = 0
@@ -169,6 +168,8 @@ internal class GpuNeuralSrPipeline(
     // Color enhancement / picture look / high-bit-depth dithering state pushed by the renderer each frame.
     @Volatile private var colorVivid: Float = 0.15f
     @Volatile private var colorDarkDetail: Boolean = true
+    private var colorOutput = CinemaColor.SDR
+    private var colorDitherStep = 1f / 255f
     @Volatile private var colorHighBitDepth: Boolean = false
     @Volatile private var colorBlueNoiseTex: Int = 0
     @Volatile private var colorNoiseOffsetX: Int = 0
@@ -193,7 +194,12 @@ internal class GpuNeuralSrPipeline(
         videoSaturation: Float = 0.5f,
         videoContrast: Float = 0.5f,
         highNitsClip: Int = 0,
+        outputColor: CinemaColor = CinemaColor.SDR,
+        ditherStep: Float = 1f / 255f,
     ) {
+        if (colorOutput != outputColor) cachedFrameSeq = -1L
+        colorOutput = outputColor
+        colorDitherStep = ditherStep
         colorVivid = vivid.coerceIn(0f, 1f)
         colorDarkDetail = darkDetail
         colorHighBitDepth = highBitDepth && blueNoiseTex != 0
@@ -228,6 +234,8 @@ internal class GpuNeuralSrPipeline(
             val clipLoc = GLES30.glGetUniformLocation(program, "uHighNitsClip")
             if (clipLoc >= 0) GLES30.glUniform1i(clipLoc, lookHighNitsClip)
         }
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uOutputColor"), colorOutput.shader)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uDitherStep"), colorDitherStep)
         val ditherLoc = GLES30.glGetUniformLocation(program, "uHighBitDepth")
         if (ditherLoc >= 0) GLES30.glUniform1i(ditherLoc, if (withDither && colorHighBitDepth) 1 else 0)
         if (withDither && colorHighBitDepth) {
@@ -531,6 +539,7 @@ internal class GpuNeuralSrPipeline(
                 brightness = 1.0f,
                 wipeProgress = -1f,
                 stereoLayout = 0,
+                finalOutput = false,
             )
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         }
@@ -618,7 +627,7 @@ internal class GpuNeuralSrPipeline(
         ensureEmptyVao()
         val prep = ensurePrepProgram(isHdr = toneMapMode != ToneMapMode.NONE)
 
-        // Pass 0: Native-resolution HDR-safe BT.709 YCbCr extraction into baseYCbCrTex (W x H RGBA8).
+        // Pass 0: Native-resolution HDR-safe BT.709 YCbCr extraction into baseYCbCrTex (W x H RGB10_A2).
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, baseYCbCrFbo)
         GLES30.glViewport(0, 0, allocW, allocH)
         GLES30.glUseProgram(prep.id)
@@ -830,6 +839,7 @@ internal class GpuNeuralSrPipeline(
         brightness: Float,
         wipeProgress: Float,
         stereoLayout: Int = 0,
+        finalOutput: Boolean = true,
     ) {
         ensureEmptyVao()
         val exact2x = outputW == sourceW * 2 && outputH == sourceH * 2
@@ -840,12 +850,11 @@ internal class GpuNeuralSrPipeline(
             else -> 0.26f
         }
 
-        // Fast pure-mediump path for 99.9% of 1080p->4K playback frames (exact 2x, no wipe reveal):
-        // eliminates highp HDR/wipe/bilinear-fallback register pressure (~0.60ms vs ~3.4ms @ 4K!).
+        // Exact 2x uses integer subpixel addressing and the same final color transform.
         if (exact2x && wipeProgress < 0f) {
             val fast = ensureFastCompositeProgram()
             GLES30.glUseProgram(fast.id)
-            setColorPipelineUniforms(fast.id, withDither = true)
+            setColorPipelineUniforms(fast.id, withDither = finalOutput, applyLook = finalOutput)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lumaPackedTex)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
@@ -865,7 +874,7 @@ internal class GpuNeuralSrPipeline(
 
         val comp = ensureCompositeProgram()
         GLES30.glUseProgram(comp.id)
-        setColorPipelineUniforms(comp.id, withDither = true, applyLook = true)
+        setColorPipelineUniforms(comp.id, withDither = finalOutput, applyLook = finalOutput)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lumaPackedTex)
@@ -1045,8 +1054,8 @@ internal class GpuNeuralSrPipeline(
             pongFbo = fboIds[3]
             lumaPackedFbo = fboIds[4]
 
-            // RGBA8 baseYCbCr (50% less VRAM/bandwidth than RGBA16F; SDR finalizeColor output is [0,1]).
-            allocImmutableTex(baseYCbCrTex, GLES30.GL_RGBA8, targetW, targetH, GLES30.GL_LINEAR)
+            // Three color channels, no alpha payload. Keep the 32-bit footprint.
+            allocImmutableTex(baseYCbCrTex, GLES30.GL_RGB10_A2, targetW, targetH, GLES30.GL_LINEAR)
             setupSingleFbo(baseYCbCrFbo, baseYCbCrTex, "baseYCbCr")
 
             // 6x RGBA16F MRT feature maps (full hardware UBWC + GMEM tiling on Adreno 840!).
@@ -1057,8 +1066,8 @@ internal class GpuNeuralSrPipeline(
             setupMrtFbo(pingFbo, ping0Tex, ping1Tex, "ping")
             setupMrtFbo(pongFbo, pong0Tex, pong1Tex, "pong")
 
-            // Packed W x H RGBA8 2x2 sub-pixel luma (4x lower VRAM than 2W x 2H RGBA8!).
-            allocImmutableTex(lumaPackedTex, GLES30.GL_RGBA8, targetW, targetH, GLES30.GL_NEAREST)
+            // The fourth channel is also luma, so 10:10:10:2 would corrupt one pixel in four.
+            allocImmutableTex(lumaPackedTex, GLES30.GL_RGBA16F, targetW, targetH, GLES30.GL_NEAREST)
             setupSingleFbo(lumaPackedFbo, lumaPackedTex, "lumaPacked")
 
             // Tiny cols x rows RGBA8 tile activity mask (8 KB @ 1080p; core ES 3.1 imageStore format).
@@ -1084,8 +1093,8 @@ internal class GpuNeuralSrPipeline(
             measuredFrames = 0
             Log.i(
                 TAG,
-                "Allocated FragMRT V2 SR buffers: native=${targetW}x${targetH} (RGBA8), " +
-                    "mrt=6x${targetW}x${targetH} (RGBA16F UBWC), packedLuma=${targetW}x${targetH} (RGBA8), tiles=${cols}x${rows}",
+                "Allocated FragMRT V2 SR buffers: native=${targetW}x${targetH} (RGB10_A2), " +
+                    "mrt=6x${targetW}x${targetH} (RGBA16F UBWC), packedLuma=${targetW}x${targetH} (RGBA16F), tiles=${cols}x${rows}",
             )
             true
         } catch (error: Throwable) {
@@ -1198,8 +1207,8 @@ internal class GpuNeuralSrPipeline(
         }
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, stereoRgbTex)
         GLES30.glTexImage2D(
-            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0,
-            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null,
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGB10_A2, w, h, 0,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_INT_2_10_10_10_REV, null,
         )
         configureFilter(GLES30.GL_LINEAR)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, stereoRgbFbo)
@@ -1634,14 +1643,14 @@ void main() {
 }
 """
 
-        /** Fast pure-mediump SDR Pass 0: Native-resolution BT.709 YCbCr extraction into RGBA8 (~0.20ms). */
+        /** Pass 0 for SDR. Keep the original sample precision through chroma packing. */
         private const val PREP_YCBCR_SDR_FS = """#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
-precision mediump float;
+precision highp float;
 in highp vec2 vTexCoord;
-out mediump vec4 fragColor;
-uniform samplerExternalOES uVideoTex;
-uniform mediump sampler2D uPairedRgbTex;
+out highp vec4 fragColor;
+uniform highp samplerExternalOES uVideoTex;
+uniform highp sampler2D uPairedRgbTex;
 uniform int uUsePairedTex;
 uniform highp mat4 uStMatrix;
 uniform float uColorVivid;
@@ -1673,18 +1682,19 @@ void main() {
     float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
     float cb = (rgb.b - y) * 0.53890924 + 0.5;
     float cr = (rgb.r - y) * 0.63500127 + 0.5;
-    fragColor = vec4(y, cb, cr, 1.0);
+    // Represent neutral chroma exactly at code 512, including pure black.
+    fragColor = vec4(y, (vec2(cb, cr) * 1022.0 + 1.0) / 1023.0, 1.0);
 }
 """
 
-        /** Pass 0 (HDR): Native-resolution HDR PQ/HLG BT.2020->BT.709 YCbCr extraction into RGBA8. */
+        /** Pass 0 for HDR. Pack the selected output encoding before enhancement. */
         private const val PREP_YCBCR_FS = """#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
 in vec2 vTexCoord;
 out vec4 fragColor;
-uniform samplerExternalOES uVideoTex;
-uniform sampler2D uPairedRgbTex;
+uniform highp samplerExternalOES uVideoTex;
+uniform highp sampler2D uPairedRgbTex;
 uniform int uUsePairedTex;
 uniform mat4 uStMatrix;
 uniform int uToneMapMode;
@@ -1700,21 +1710,19 @@ void main() {
     float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
     float cb = (rgb.b - y) * 0.53890924 + 0.5;
     float cr = (rgb.r - y) * 0.63500127 + 0.5;
-    fragColor = vec4(y, cb, cr, 1.0);
+    // Represent neutral chroma exactly at code 512, including pure black.
+    fragColor = vec4(y, (vec2(cb, cr) * 1022.0 + 1.0) / 1023.0, 1.0);
 }
 """
 
-        /**
-         * Ultra-Fast Pure-mediump Exact-2x 4K Composite Shader (~0.60ms @ 3840x2160 on Adreno 840!):
-         * Zero OES/HDR/wipe/bilinear-fallback register bloat -> 100% Adreno wave occupancy!
-         */
+        /** Exact 2x composite without OES or wipe sampling. */
         private const val COMPOSITE_EXACT2X_FAST_FS = """#version 300 es
-precision mediump float;
+precision highp float;
 precision highp int;
 in highp vec2 vTexCoord;
-out mediump vec4 fragColor;
-uniform mediump sampler2D uLuma2xPacked;
-uniform mediump sampler2D uBaseYCbCrTex;
+out highp vec4 fragColor;
+uniform highp sampler2D uLuma2xPacked;
+uniform highp sampler2D uBaseYCbCrTex;
 uniform lowp sampler2D uTileMask;
 uniform ivec2 uBaseSize;
 uniform int uUseTiled;
@@ -1722,10 +1730,7 @@ uniform float uDetailBoost;
 uniform int uIsAnime;
 uniform float uBrightness;
 uniform int uStereoLayout;
-uniform int uHighBitDepth;
-uniform highp sampler2D uBlueNoise;
-uniform ivec2 uNoiseOffset;
-uniform float uNoisePhase;
+""" + Stereo2D3DRenderer.GLSL_HDR_FINALIZE + """
 void main() {
     highp vec2 baseUv = vTexCoord;
     if (uStereoLayout == 1) {
@@ -1736,7 +1741,7 @@ void main() {
         baseUv.y = (vTexCoord.y < 0.5) ? min(vTexCoord.y, 0.5 - halfTex) : max(vTexCoord.y, 0.5 + halfTex);
     }
     vec3 baseYcbcr = texture(uBaseYCbCrTex, baseUv).rgb;
-    vec2 cbcr = baseYcbcr.gb - 0.5;
+    vec2 cbcr = (baseYcbcr.gb * 1023.0 - 512.0) / 1022.0;
     ivec2 op = ivec2(gl_FragCoord.xy);
     float yFinal;
     if (uUseTiled != 0 && texelFetch(uTileMask, op >> 6, 0).r < 0.5) {
@@ -1794,32 +1799,14 @@ void main() {
         0.0,
         1.0
     );
-    if (uBrightness > 0.001 && abs(uBrightness - 1.0) >= 0.002) {
-        if (uBrightness < 1.0) {
-            rgb = clamp(rgb * uBrightness, 0.0, 1.0);
-        } else {
-            float lift = uBrightness - 1.0;
-            float gamma = 1.0 / (1.0 + lift * 0.72);
-            rgb = clamp(mix(pow(max(rgb, vec3(1e-5)), vec3(gamma)), min(rgb * (1.0 + lift * 0.45), vec3(1.0)), 0.35), 0.0, 1.0);
-        }
-    }
-    if (uHighBitDepth == 1) {
-        ivec2 fp = ivec2(gl_FragCoord.xy) + uNoiseOffset;
-        highp vec3 u = fract(vec3(
-            texelFetch(uBlueNoise, (fp + ivec2(0, 0)) & 63, 0).r,
-            texelFetch(uBlueNoise, (fp + ivec2(17, 41)) & 63, 0).r,
-            texelFetch(uBlueNoise, (fp + ivec2(37, 23)) & 63, 0).r
-        ) + uNoisePhase + 0.5 / 256.0);
-        highp vec3 n = mix(sqrt(2.0 * u) - 1.0, 1.0 - sqrt(2.0 - 2.0 * u), step(0.5, u));
-        rgb = clamp(rgb + n * min(vec3(1.0), rgb * 255.0) / 255.0, 0.0, 1.0);
-    }
+    rgb = applyDisplayFinish(rgb, uBrightness);
     fragColor = vec4(rgb, 1.0);
 }
 """
 
         /**
-         * Final 4K Composite Shader (~0.60ms @ 3840x2160 on Adreno 840!):
-         * - Reads packed W x H RGBA8 2x2 sub-pixel luma (3 texelFetch on exact 2x 1080p->4K,
+         * General 4K composite:
+         * - Reads packed W x H RGBA16F 2x2 sub-pixel luma (3 texelFetch on exact 2x 1080p->4K,
          *   or smooth bilinear packed lookup on non-2x scales like 720p->4K) with strict per-eye
          *   SBS/OU seam clamping.
          * - When adaptive tiled CNN is active, pure flat tiles (mask < 0.5) bypass neural luma
@@ -1830,9 +1817,9 @@ void main() {
 precision highp float;
 in vec2 vTexCoord;
 out vec4 fragColor;
-uniform mediump sampler2D uLuma2xPacked;
-uniform mediump sampler2D uBaseYCbCrTex;
-uniform samplerExternalOES uRawVideoTex;
+uniform highp sampler2D uLuma2xPacked;
+uniform highp sampler2D uBaseYCbCrTex;
+uniform highp samplerExternalOES uRawVideoTex;
 uniform lowp sampler2D uTileMask;
 uniform mat4 uStMatrix;
 uniform ivec2 uBaseSize;
@@ -1879,8 +1866,8 @@ void main() {
             ? min(vTexCoord.y, 0.5 - halfTex)
             : max(vTexCoord.y, 0.5 + halfTex);
     }
-    mediump vec3 baseYcbcr = texture(uBaseYCbCrTex, baseUv).rgb;
-    mediump vec2 cbcr = baseYcbcr.gb - 0.5;
+    highp vec3 baseYcbcr = texture(uBaseYCbCrTex, baseUv).rgb;
+    highp vec2 cbcr = (baseYcbcr.gb * 1023.0 - 512.0) / 1022.0;
 
     float yFinal;
     bool flatTile = false;
@@ -2003,8 +1990,8 @@ void main() {
 precision highp float;
 in highp vec2 vTexCoord;
 out mediump vec4 fragColor;
-uniform samplerExternalOES uVideoTex;
-uniform mediump sampler2D uPairedRgbTex;
+uniform highp samplerExternalOES uVideoTex;
+uniform highp sampler2D uPairedRgbTex;
 uniform int uUsePairedTex;
 uniform highp mat4 uStMatrix;
 uniform highp vec2 uTexelSize;

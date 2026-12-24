@@ -55,6 +55,7 @@ internal class Stereo2D3DRenderer(
     depthModel: DepthModel = DepthModel.DEFAULT,
     private val onSrTelemetry: (SrTelemetry) -> Unit = {},
     private val onAmbientLight: (AmbientLightSample) -> Unit = {},
+    private val onOutputChanged: (String) -> Unit = {},
     private val onSmartSrProfile: (SmartSrProfile) -> Unit = {},
 ) {
     private val appContext = context.applicationContext
@@ -84,6 +85,8 @@ internal class Stereo2D3DRenderer(
         val vivid: Int,
         val darkDetail: Int,
         val highBitDepth: Int,
+        val outputColor: Int,
+        val ditherStep: Int,
         val blueNoise: Int,
         val noiseOffset: Int,
         val noisePhase: Int,
@@ -242,6 +245,14 @@ internal class Stereo2D3DRenderer(
     // EGL / GL state (GL thread only).
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglConfig: EGLConfig? = null
+    private var tenBitConfig: EGLConfig? = null
+    private var capabilities = CinemaCapabilities.SDR
+    private var allowTenBit = false
+    private var outputBits = 8
+    private var outputColor = CinemaColor.SDR
+    private var requestedColor = CinemaColor.SDR
+    private var outputPending = false
+    @Volatile private var wideOutput = true
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var pbufferSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var outputEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
@@ -298,7 +309,7 @@ internal class Stereo2D3DRenderer(
 
     // V15 tiled stereo buffers for animation:
     // - `tileMaskFbo` (160x45 R8, cached whenever depth & shift are unchanged): 24x24 full-res tiles!
-    // - `stereoFbo` (3840x1080 RGBA8): M2a handles smooth tiles and M2b handles
+    // - `stereoFbo` (3840x1080 RGBA16F): M2a handles smooth tiles and M2b handles
     //   silhouettes and disocclusions. The alpha channel carries the weight
     //   of directional contour filtering in M3b.
     private var tileMaskFbo = 0
@@ -613,6 +624,7 @@ internal class Stereo2D3DRenderer(
         colorVivid: Float = this.colorVivid,
         hdrDarkDetail: Boolean = this.hdrDarkDetail,
         highBitDepth: Boolean = this.highBitDepth,
+        wideOutput: Boolean = this.wideOutput,
     ) {
         this.hdrBrightness = hdrBrightness.coerceIn(0f, 1f)
         videoSaturation = saturation.coerceIn(0f, 1f)
@@ -621,6 +633,7 @@ internal class Stereo2D3DRenderer(
         this.colorVivid = colorVivid.coerceIn(0f, 1f)
         this.hdrDarkDetail = hdrDarkDetail
         this.highBitDepth = highBitDepth
+        this.wideOutput = wideOutput
         requestRedraw()
     }
 
@@ -680,12 +693,14 @@ internal class Stereo2D3DRenderer(
         }
     }
 
-    fun setOutputSurface(surface: Surface?, width: Int, height: Int) {
+    fun setOutputSurface(surface: Surface?, width: Int, height: Int, allowTenBit: Boolean = false) {
         if (released.get()) return
         val latch = CountDownLatch(1)
         glHandler.post {
             try {
-                rebindOutputSurfaceOnGl(surface, width, height)
+                val changed = this.allowTenBit != allowTenBit
+                this.allowTenBit = allowTenBit
+                rebindOutputSurfaceOnGl(surface, width, height, force = changed)
                 if (surface != null && hasVideoFrame) {
                     renderCurrentFrame(runDepth = stereoLevel.isEnabled)
                 }
@@ -787,58 +802,41 @@ internal class Stereo2D3DRenderer(
         val version = IntArray(2)
         check(EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) { "eglInitialize failed" }
 
-        val configAttribs = intArrayOf(
-            EGL14.EGL_RED_SIZE, 8,
-            EGL14.EGL_GREEN_SIZE, 8,
-            EGL14.EGL_BLUE_SIZE, 8,
-            EGL14.EGL_ALPHA_SIZE, 8,
-            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT or EGLEXT_OPENGL_ES3_BIT,
-            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT or EGL14.EGL_PBUFFER_BIT,
-            EGL14.EGL_NONE,
-        )
-        val configs = arrayOfNulls<EGLConfig>(1)
-        val numConfigs = IntArray(1)
-        check(
-            EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0) &&
-                numConfigs[0] > 0 && configs[0] != null,
-        ) { "eglChooseConfig failed" }
-        eglConfig = configs[0]
+        eglConfig = checkNotNull(CinemaWindow.config(eglDisplay, 8)) { "Missing RGBA8 config" }
+        val extensions = EGL14.eglQueryString(eglDisplay, EGL14.EGL_EXTENSIONS).orEmpty()
+        val pbufferAttrs = intArrayOf(EGL14.EGL_WIDTH, 16, EGL14.EGL_HEIGHT, 16, EGL14.EGL_NONE)
+        pbufferSurface = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, pbufferAttrs, 0)
+        check(pbufferSurface != EGL14.EGL_NO_SURFACE) { "eglCreatePbufferSurface failed" }
 
-        // Request LOW GPU context priority so PICO OS 6's 90Hz ATW compositor ([pie] /
-        // PxrCompositor) and SpatialRuntime ALWAYS preempt our video shaders -> zero 6DoF jitter!
-        val eglExtensions = EGL14.eglQueryString(eglDisplay, EGL14.EGL_EXTENSIONS).orEmpty()
-        var lowPriorityGranted = false
-        if (eglExtensions.contains("EGL_IMG_context_priority")) {
-            val lowPriorityAttribs = intArrayOf(
+        val ten = CinemaWindow.config(eglDisplay, 10)
+        val low = "EGL_IMG_context_priority" in extensions
+        if (ten != null && CinemaWindow.useFlexibleContext(eglDisplay, pbufferSurface, extensions)) {
+            eglContext = EGL14.eglGetCurrentContext()
+            tenBitConfig = ten
+            capabilities = runCatching { CinemaCapabilities.read(appContext, extensions) }
+                .onFailure { Log.w(TAG, "Display capabilities unavailable", it) }
+                .getOrDefault(CinemaCapabilities.SDR)
+        } else {
+            // No configless GL support. Keep the original compatible window + pbuffer pair.
+            val attrs = intArrayOf(
                 EGL14.EGL_CONTEXT_CLIENT_VERSION, 3,
-                EGL_CONTEXT_PRIORITY_LEVEL_IMG, EGL_CONTEXT_PRIORITY_LOW_IMG,
+                if (low) EGL_CONTEXT_PRIORITY_LEVEL_IMG else EGL14.EGL_NONE, EGL_CONTEXT_PRIORITY_LOW_IMG,
                 EGL14.EGL_NONE,
             )
-            eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, lowPriorityAttribs, 0)
-            if (eglContext != EGL14.EGL_NO_CONTEXT) {
-                val queried = IntArray(1)
-                if (EGL14.eglQueryContext(eglDisplay, eglContext, EGL_CONTEXT_PRIORITY_LEVEL_IMG, queried, 0)) {
-                    lowPriorityGranted = (queried[0] == EGL_CONTEXT_PRIORITY_LOW_IMG)
-                }
+            eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, attrs, 0)
+            if (eglContext == EGL14.EGL_NO_CONTEXT && low) {
+                attrs[2] = EGL14.EGL_NONE
+                eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, attrs, 0)
             }
         }
-        if (eglContext == EGL14.EGL_NO_CONTEXT) {
-            val fallbackAttribs = intArrayOf(
-                EGL14.EGL_CONTEXT_CLIENT_VERSION, 3,
-                EGL14.EGL_NONE,
-            )
-            eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, fallbackAttribs, 0)
-        }
-        check(eglContext != EGL14.EGL_NO_CONTEXT) { "eglCreateContext (ES3) failed" }
-
-        val pbufferAttribs = intArrayOf(
-            EGL14.EGL_WIDTH, 16,
-            EGL14.EGL_HEIGHT, 16,
-            EGL14.EGL_NONE,
-        )
-        pbufferSurface = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, pbufferAttribs, 0)
-        check(pbufferSurface != EGL14.EGL_NO_SURFACE) { "eglCreatePbufferSurface failed" }
-        makeCurrent(pbufferSurface)
+        check(eglContext != EGL14.EGL_NO_CONTEXT && makeCurrent(pbufferSurface)) { "Cannot initialize GL ES3" }
+        val priority = IntArray(1)
+        val lowPriorityGranted = low &&
+            EGL14.eglQueryContext(eglDisplay, eglContext, EGL_CONTEXT_PRIORITY_LEVEL_IMG, priority, 0) &&
+            priority[0] == EGL_CONTEXT_PRIORITY_LOW_IMG
+        Log.i(TAG, "Cinema output tenBit=${tenBitConfig != null} $capabilities")
+        // Quantization noise belongs only at the final display step, never on the paired frame ring.
+        GLES30.glDisable(GLES30.GL_DITHER)
 
         val maxTex = IntArray(1)
         val maxVp = IntArray(2)
@@ -1229,11 +1227,11 @@ internal class Stereo2D3DRenderer(
         for (slot in 0 until NUM_SLOTS) {
             setup2DTexture(
                 pairedVideoTex[slot],
-                GLES30.GL_RGBA8,
+                GLES30.GL_RGB10_A2,
                 targetW,
                 targetH,
                 GLES30.GL_RGBA,
-                GLES30.GL_UNSIGNED_BYTE,
+                GLES30.GL_UNSIGNED_INT_2_10_10_10_REV,
             )
             attachFbo(pairedVideoFbo[slot], pairedVideoTex[slot])
             pairedVideoReady[slot] = false
@@ -1276,7 +1274,8 @@ internal class Stereo2D3DRenderer(
         stereoTex = texs[1]
 
         setup2DTexture(tileMaskTex, GLES30.GL_R8, tCols, tRows, GLES30.GL_RED, GLES30.GL_UNSIGNED_BYTE, filter = GLES30.GL_NEAREST)
-        setup2DTexture(stereoTex, GLES30.GL_RGBA8, safeOutW, safeOutH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, filter = GLES30.GL_LINEAR)
+        // Alpha is the continuous contour mask. Two alpha bits would produce visible steps.
+        setup2DTexture(stereoTex, GLES30.GL_RGBA16F, safeOutW, safeOutH, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT)
 
         val fbos = IntArray(2)
         GLES30.glGenFramebuffers(2, fbos, 0)
@@ -1285,6 +1284,10 @@ internal class Stereo2D3DRenderer(
 
         attachFbo(tileMaskFbo, tileMaskTex)
         attachFbo(stereoFbo, stereoTex)
+        if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            Log.w(TAG, "FP16 contour target unavailable, retaining full alpha with RGBA8")
+            setup2DTexture(stereoTex, GLES30.GL_RGBA8, safeOutW, safeOutH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE)
+        }
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
 
         stereoW = safeOutW
@@ -1311,8 +1314,20 @@ internal class Stereo2D3DRenderer(
         tileMaskValid = false
     }
 
-    private fun rebindOutputSurfaceOnGl(surface: Surface?, width: Int, height: Int) {
-        if (surface === boundOutputSurface && outputEglSurface != EGL14.EGL_NO_SURFACE) {
+    private fun desiredColor(): CinemaColor =
+        if (wideOutput && allowTenBit && tenBitConfig != null) {
+            capabilities.select(toneMapMode, inputBitDepth, currentDataSpace)
+        } else CinemaColor.SDR
+
+    private fun matchFrameColor() {
+        val surface = boundOutputSurface ?: return
+        if (requestedColor != desiredColor()) {
+            rebindOutputSurfaceOnGl(surface, outputWidth, outputHeight, force = true)
+        }
+    }
+
+    private fun rebindOutputSurfaceOnGl(surface: Surface?, width: Int, height: Int, force: Boolean = false) {
+        if (!force && surface === boundOutputSurface && outputEglSurface != EGL14.EGL_NO_SURFACE) {
             if (width > 0 && height > 0) {
                 outputWidth = width
                 outputHeight = height
@@ -1326,10 +1341,32 @@ internal class Stereo2D3DRenderer(
         }
         boundOutputSurface = surface
         if (surface != null && surface.isValid) {
-            val attribs = intArrayOf(EGL14.EGL_NONE)
-            outputEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, surface, attribs, 0)
-            if (outputEglSurface == EGL14.EGL_NO_SURFACE) {
-                Log.e(TAG, "eglCreateWindowSurface failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+            requestedColor = desiredColor()
+            fun attempt(bits: Int, color: CinemaColor): Boolean {
+                val config = (if (bits == 10) tenBitConfig else eglConfig) ?: return false
+                val window = CinemaWindow.bind(eglDisplay, config, surface, color, bits, ::makeCurrent) {
+                    makeCurrent(pbufferSurface)
+                } ?: return false
+                if (color != outputColor) {
+                    // Slots already carry display-referred RGB. Never reuse PQ samples on an SDR window.
+                    flushPresentationQueue(keepDisplayed = false)
+                    pairedVideoReady.fill(false)
+                }
+                outputColor = color
+                outputBits = bits
+                outputPending = true
+                outputEglSurface = window
+                return true
+            }
+
+            val high = allowTenBit && tenBitConfig != null && (
+                attempt(10, requestedColor) ||
+                    (requestedColor != CinemaColor.SDR && requestedColor != CinemaColor.P3 &&
+                        capabilities.p3 && attempt(10, CinemaColor.P3)) ||
+                    (requestedColor != CinemaColor.SDR && attempt(10, CinemaColor.SDR))
+                )
+            if (!high && !attempt(8, CinemaColor.SDR)) {
+                Log.e(TAG, "No usable cinema EGL output")
             } else {
                 val queriedW = IntArray(1)
                 val queriedH = IntArray(1)
@@ -1345,6 +1382,26 @@ internal class Stereo2D3DRenderer(
                 )
             }
         }
+    }
+
+    private fun swapOutput(target: EGLSurface): Boolean {
+        if (EGL14.eglSwapBuffers(eglDisplay, target)) {
+            if (outputPending) {
+                outputPending = false
+                onOutputChanged("GPU ${outputBits}-bit · ${outputColor.label}")
+                Log.i(TAG, "Cinema window presented ${outputBits}bpc $outputColor")
+            }
+            return true
+        }
+        val error = EGL14.eglGetError()
+        Log.w(TAG, "Cinema swap failed 0x${error.toString(16)} ($outputBits $outputColor)")
+        val surface = boundOutputSurface
+        if (outputBits > 8 && surface?.isValid == true && error != EGL14.EGL_CONTEXT_LOST) {
+            allowTenBit = false
+            rebindOutputSurfaceOnGl(surface, outputWidth, outputHeight, force = true)
+            requestRedraw()
+        }
+        return false
     }
 
     private fun onVideoFrameAvailable() {
@@ -1364,7 +1421,7 @@ internal class Stereo2D3DRenderer(
                 Log.i(
                     TAG,
                     "video frame dataSpace=0x${Integer.toHexString(frameDataSpace)} " +
-                        "transfer=${(frameDataSpace ushr 22) and 0x3f} " +
+                        "transfer=${(frameDataSpace ushr 22) and 0x1f} " +
                         "standard=${(frameDataSpace ushr 16) and 0x3f} " +
                         "range=${(frameDataSpace ushr 27) and 0x3} " +
                         "toneMap=$toneMapMode src=${sourceVideoWidth}x${sourceVideoHeight}",
@@ -1399,6 +1456,7 @@ internal class Stereo2D3DRenderer(
                 diagEarlyCount = 0
             }
             if (!vrFastPath && stereoLevel.isEnabled) {
+                matchFrameColor()
                 enqueueStereoFrame(toneMapMode, frameTsNs, nowNs)
             } else {
                 renderCurrentFrame(runDepth = false, fromNewVideoFrame = true)
@@ -1449,6 +1507,8 @@ internal class Stereo2D3DRenderer(
         GLES30.glUniform1i(GLES30.glGetUniformLocation(passthroughProgram, "uToneMapMode"), tm.uniformValue)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(passthroughProgram, "uBrightness"), 1.0f)
         setColorUniforms(passthroughProgram, applyLook = false)
+        // Ambient spill and profile classification always use the SDR reference.
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(passthroughProgram, "uOutputColor"), 0)
         drawFullscreenQuad(passthroughProgram)
 
         if (ambientPbo != 0) {
@@ -1523,6 +1583,7 @@ internal class Stereo2D3DRenderer(
 
     private fun renderCurrentFrame(runDepth: Boolean, fromNewVideoFrame: Boolean = false) {
         if (released.get() || !hasVideoFrame) return
+        matchFrameColor()
         val targetSurface = outputEglSurface
         if (targetSurface == EGL14.EGL_NO_SURFACE) return
         makeCurrent(targetSurface)
@@ -1548,7 +1609,7 @@ internal class Stereo2D3DRenderer(
             if (frameCaptureRequested.compareAndSet(true, false)) {
                 saveFrameCapture(frameCapturePath)
             }
-            val swapped = EGL14.eglSwapBuffers(eglDisplay, targetSurface)
+            val swapped = swapOutput(targetSurface)
             lastRenderSwapMs = SystemClock.elapsedRealtime()
             if (!loggedFirstSwap && swapped) {
                 loggedFirstSwap = true
@@ -1646,7 +1707,7 @@ internal class Stereo2D3DRenderer(
             saveFrameCapture(frameCapturePath)
         }
 
-        val swapped = EGL14.eglSwapBuffers(eglDisplay, targetSurface)
+        val swapped = swapOutput(targetSurface)
         lastRenderSwapMs = SystemClock.elapsedRealtime()
         if (!loggedFirstSwap && swapped) {
             loggedFirstSwap = true
@@ -1740,6 +1801,7 @@ internal class Stereo2D3DRenderer(
         GLES30.glEnable(GLES30.GL_BLEND)
         GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
         GLES30.glUseProgram(subtitleProgram)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(subtitleProgram, "uOutputColor"), outputColor.shader)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, pgsTex)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(subtitleProgram, "uSubtitleTex"), 0)
@@ -1788,6 +1850,7 @@ internal class Stereo2D3DRenderer(
         GLES30.glEnable(GLES30.GL_BLEND)
         GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
         GLES30.glUseProgram(subtitleProgram)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(subtitleProgram, "uOutputColor"), outputColor.shader)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, subtitleTex)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(subtitleProgram, "uSubtitleTex"), 0)
@@ -1833,6 +1896,7 @@ internal class Stereo2D3DRenderer(
         GLES30.glEnable(GLES30.GL_BLEND)
         GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
         GLES30.glUseProgram(subtitleProgram)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(subtitleProgram, "uOutputColor"), outputColor.shader)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, subtitleTex)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(subtitleProgram, "uSubtitleTex"), 0)
@@ -1909,6 +1973,9 @@ internal class Stereo2D3DRenderer(
     }
 
     private fun setColorUniforms(program: Int, applyLook: Boolean) {
+        colorProgramLocations[program]?.let {
+            GLES30.glUniform1i(it.highBitDepth, if (applyLook && highBitDepth) 1 else 0)
+        }
         GLES30.glUniform1i(
             GLES30.glGetUniformLocation(program, "uApplyLook"),
             if (applyLook) 1 else 0,
@@ -2023,7 +2090,7 @@ internal class Stereo2D3DRenderer(
         return try {
             nativeColorLut.bind(
                 NativeCinemaColorLut.Look(
-                    toneMap = tm, vivid = colorVivid, darkDetail = hdrDarkDetail, hdr = hdrContent,
+                    toneMap = tm, outputColor = outputColor, vivid = colorVivid, darkDetail = hdrDarkDetail, hdr = hdrContent,
                     hdrBrightness = hdrBrightness, contrast = videoContrast, saturation = videoSaturation,
                     highNitsClip = highNitsClip, brightness = brightness,
                 ),
@@ -2766,6 +2833,8 @@ internal class Stereo2D3DRenderer(
         GLES30.glViewport(0, 0, pairedVideoW, pairedVideoH)
         if (sourceVideoWidth > pairedVideoW && downsampleProgram != 0) {
             GLES30.glUseProgram(downsampleProgram)
+            // Capture happens before the first presentation uniform update.
+            colorProgramLocations[downsampleProgram]?.let(::applyColorUniforms)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
             GLES30.glUniform1i(GLES30.glGetUniformLocation(downsampleProgram, "uVideoTex"), 0)
@@ -2783,6 +2852,7 @@ internal class Stereo2D3DRenderer(
             drawFullscreenQuad(downsampleProgram)
         } else {
             GLES30.glUseProgram(passthroughProgram)
+            colorProgramLocations[passthroughProgram]?.let(::applyColorUniforms)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
             GLES30.glUniform1i(GLES30.glGetUniformLocation(passthroughProgram, "uVideoTex"), 0)
@@ -3137,10 +3207,12 @@ internal class Stereo2D3DRenderer(
         GLES30.glDisableVertexAttribArray(uvLoc)
     }
 
-    private fun makeCurrent(surface: EGLSurface) {
+    private fun makeCurrent(surface: EGLSurface): Boolean {
         if (!EGL14.eglMakeCurrent(eglDisplay, surface, surface, eglContext)) {
             Log.w(TAG, "eglMakeCurrent failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+            return false
         }
+        return true
     }
 
     private fun compileProgram(vertexSrc: String, fragmentSrc: String): Int {
@@ -3169,6 +3241,8 @@ internal class Stereo2D3DRenderer(
                 vivid = GLES30.glGetUniformLocation(prog, "uColorVivid"),
                 darkDetail = GLES30.glGetUniformLocation(prog, "uHdrDarkDetail"),
                 highBitDepth = GLES30.glGetUniformLocation(prog, "uHighBitDepth"),
+                outputColor = GLES30.glGetUniformLocation(prog, "uOutputColor"),
+                ditherStep = GLES30.glGetUniformLocation(prog, "uDitherStep"),
                 blueNoise = GLES30.glGetUniformLocation(prog, "uBlueNoise"),
                 noiseOffset = GLES30.glGetUniformLocation(prog, "uNoiseOffset"),
                 noisePhase = GLES30.glGetUniformLocation(prog, "uNoisePhase"),
@@ -3210,10 +3284,14 @@ internal class Stereo2D3DRenderer(
         GLES30.glActiveTexture(prevActive[0])
     }
 
+    private val ditherStep: Float get() = if (outputBits == 10) 1f / 1023f else 1f / 255f
+
     private fun applyColorUniforms(locs: ColorProgramLocs) {
         if (locs.vivid >= 0) GLES30.glUniform1f(locs.vivid, colorVivid)
         if (locs.darkDetail >= 0) GLES30.glUniform1i(locs.darkDetail, if (hdrDarkDetail) 1 else 0)
         if (locs.highBitDepth >= 0) GLES30.glUniform1i(locs.highBitDepth, if (highBitDepth) 1 else 0)
+        if (locs.outputColor >= 0) GLES30.glUniform1i(locs.outputColor, outputColor.shader)
+        if (locs.ditherStep >= 0) GLES30.glUniform1f(locs.ditherStep, ditherStep)
         if (locs.blueNoise >= 0) GLES30.glUniform1i(locs.blueNoise, 7)
         if (locs.noiseOffset >= 0) GLES30.glUniform2i(locs.noiseOffset, currentNoiseOx, currentNoiseOy)
         if (locs.noisePhase >= 0) GLES30.glUniform1f(locs.noisePhase, currentNoisePhase)
@@ -3253,6 +3331,8 @@ internal class Stereo2D3DRenderer(
             vivid = colorVivid,
             darkDetail = hdrDarkDetail,
             highBitDepth = highBitDepth && blueNoiseTex != 0,
+            outputColor = outputColor,
+            ditherStep = ditherStep,
             blueNoiseTex = blueNoiseTex,
             noiseOffsetX = currentNoiseOx,
             noiseOffsetY = currentNoiseOy,
@@ -3424,7 +3504,6 @@ internal class Stereo2D3DRenderer(
         // guarantees instant hardware preemption for PICO 6DoF SLAM.
         private const val PBO_FALLBACK_HARVEST_MS = 1L
         private const val HIGH_RATE_PREP_DELAY_MS = 18L
-        private const val EGLEXT_OPENGL_ES3_BIT = 0x0040
         internal const val EGL_CONTEXT_PRIORITY_LEVEL_IMG = 0x3100
         internal const val EGL_CONTEXT_PRIORITY_LOW_IMG = 0x3103
         private const val AMBIENT_W = 32
@@ -3474,8 +3553,32 @@ precision highp float;
 in vec2 vUv;
 out vec4 fragColor;
 uniform sampler2D uSubtitleTex;
+uniform int uOutputColor;
 void main() {
-    fragColor = texture(uSubtitleTex, vUv);
+    vec4 c = texture(uSubtitleTex, vUv);
+    if (uOutputColor == 0 || c.a <= 0.0) {
+        fragColor = c;
+        return;
+    }
+    // Android bitmaps contain premultiplied sRGB. Limit white to reference
+    // white (~203 nits), not the 10,000-nit maximum of the PQ encoding.
+    highp vec3 x = clamp(c.rgb / c.a, 0.0, 1.0);
+    highp vec3 rgb = mix(x / 12.92, pow((x + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), x));
+    if (uOutputColor == 3) {
+        rgb = mat3(0.82259,0.03320,0.01709, 0.17753,0.96678,0.07240, 0.0,0.0,0.91030) * rgb;
+        rgb = mix(rgb * 12.92, 1.055 * pow(rgb, vec3(1.0/2.4)) - 0.055, step(vec3(0.0031308),rgb));
+    } else {
+        rgb = mat3(0.6274,0.0691,0.0164, 0.3293,0.9195,0.0880, 0.0433,0.0114,0.8956) * rgb;
+        if (uOutputColor == 1) {
+            highp vec3 p = pow(rgb * 0.0203, vec3(0.1593017578125));
+            rgb = pow((0.8359375 + 18.8515625*p)/(1.0 + 18.6875*p),vec3(78.84375));
+        } else {
+            rgb *= 0.265;
+            rgb = mix(sqrt(3.0*rgb), 0.17883277 * log(max(12.0*rgb - 0.28466892,vec3(1e-6))) +
+                0.55991073, step(vec3(1.0/12.0),rgb));
+        }
+    }
+    fragColor = vec4(rgb * c.a, c.a);
 }
 """
 
@@ -3523,7 +3626,7 @@ precision highp float;
 in vec2 vUv;
 in float vStretch;
 out vec4 fragColor;
-uniform sampler2D uVideoTex2D;
+uniform highp sampler2D uVideoTex2D;
 void main() {
     vec2 c = clamp(vUv, 0.0, 1.0);
     vec3 rgb = texture(uVideoTex2D, c).rgb;
@@ -3538,7 +3641,7 @@ void main() {
 precision highp float;
 in vec2 vTexCoord;
 out vec4 fragColor;
-uniform sampler2D uVideoTex2D;
+uniform highp sampler2D uVideoTex2D;
 void main() {
     vec2 eyeUv = vec2(fract(vTexCoord.x * 2.0), clamp(vTexCoord.y, 0.0, 1.0));
     // RGB is the unwarped fallback understood by the final pass; alpha stays
@@ -3548,19 +3651,9 @@ void main() {
 """
 
         /**
-         * Shared highp HDR-safe color block + high-bit-depth dithering + color look.
-         *
-         * HDR tone mapping follows the HB/high-bit-depth player's "cinema" approach:
-         * decode PQ/HLG to linear BT.2020 (203-nit reference white), convert into the
-         * wider Display-P3 working gamut, compress highlights on peak(R,G,B) with a
-         * Mobius curve so hue/saturation survive, optionally lift near-black shadows
-         * along luminance, then map into BT.709 with smooth constant-hue gamut mapping
-         * and sRGB encoding. SDR is decoded/encoded accurately and can receive the same
-         * skin-protected P3 color expansion via uColorVivid.
-         *
-         * High bit depth: internal math stays highp float and the final 8-bit output is
-         * dithered with an animated 64x64 blue-noise triangular PDF (fades to zero at
-         * exact black). This hides banding from the 8-bit headset compositor.
+         * Preserve the matching BT.2020 transfer on a tagged HDR window. SDR
+         * targets use the cinema curve into Display P3 or BT.709. All paths
+         * finish with one blue-noise step matched to the actual RGB precision.
          */
         internal const val GLSL_DISPLAY_TRANSFORM = """
 uniform int uHdrContent;
@@ -3572,6 +3665,8 @@ uniform int uApplyLook;
 uniform float uColorVivid;
 uniform int uHdrDarkDetail;
 uniform int uHighBitDepth;
+uniform int uOutputColor;
+uniform highp float uDitherStep;
 uniform highp sampler2D uBlueNoise;
 uniform ivec2 uNoiseOffset;
 uniform float uNoisePhase;
@@ -3627,7 +3722,7 @@ vec3 hbCinemaToneMap(vec3 lin2020) {
         float yl = dot(p3, vec3(0.2289746, 0.6917385, 0.0792869));
         p3 *= exp2(0.65 * (1.0 - smoothstep(-7.0, -1.75, log2(max(yl, 1e-7)))));
     }
-    vec3 p709 = HB_P3_TO_BT709 * p3;
+    vec3 p709 = uOutputColor == 3 ? p3 : HB_P3_TO_BT709 * p3;
     float y = dot(p709, vec3(0.2126, 0.7152, 0.0722));
     float lo = min(p709.r, min(p709.g, p709.b));
     if (lo < 0.0 && y > 0.0) {
@@ -3662,6 +3757,14 @@ vec3 hbVividize(vec3 lin709) {
 
 vec3 finalizeColor(vec3 rawRgb, int toneMapMode) {
     vec3 clean = sanitizeRgb(rawRgb);
+    if ((uOutputColor == 1 || uOutputColor == 2) && toneMapMode == uOutputColor) {
+        // PQ and HLG code values are already encoded for this BT.2020 surface.
+        // Preserve neutral values and black. Keep user adjustments in the same
+        // domain as the other display-referred picture controls.
+        float y = dot(clean, vec3(0.2627, 0.6780, 0.0593));
+        if (uHdrDarkDetail != 0) clean *= 1.0 + 0.07 * (1.0 - smoothstep(0.0, 0.31, y));
+        return clamp(clean + (clean - vec3(y)) * (0.08 * uColorVivid), 0.0, 1.0);
+    }
     if (toneMapMode == 0) {
         if (uColorVivid <= 0.001) return clean;
         vec3 lin = hbVividize(srgbDecode3(clean));
@@ -3674,7 +3777,7 @@ vec3 finalizeColor(vec3 rawRgb, int toneMapMode) {
         // look washed-out and slightly yellow when the wide-gamut numbers are
         // shown directly as BT.709.
         vec3 lin2020 = srgbDecode3(clean);
-        vec3 p709 = HB_BT2020_TO_BT709 * lin2020;
+        vec3 p709 = (uOutputColor == 3 ? HB_BT2020_TO_P3 : HB_BT2020_TO_BT709) * lin2020;
         float y = dot(p709, vec3(0.2126, 0.7152, 0.0722));
         float lo = min(p709.r, min(p709.g, p709.b));
         if (lo < 0.0 && y > 0.0) {
@@ -3783,7 +3886,7 @@ vec3 hbTpdfNoise() {
 
 vec3 applyHighBitDepthDither(vec3 srgb) {
     vec3 e = sanitizeRgb(srgb);
-    vec3 d = e + hbTpdfNoise() * min(vec3(1.0), e * 255.0) / 255.0;
+    vec3 d = e + hbTpdfNoise() * min(e, vec3(uDitherStep));
     return clamp(d, 0.0, 1.0);
 }
 
@@ -3802,7 +3905,7 @@ vec3 applyDisplayFinish(vec3 rgb, float brightness) {
 precision highp float;
 in vec2 vTexCoord;
 out vec4 fragColor;
-uniform samplerExternalOES uVideoTex;
+uniform highp samplerExternalOES uVideoTex;
 uniform mat4 uStMatrix;
 uniform int uToneMapMode;
 uniform float uBrightness;
@@ -3829,7 +3932,7 @@ void main() {
 precision mediump float;
 in highp vec2 vTexCoord;
 out mediump vec4 fragColor;
-uniform samplerExternalOES uVideoTex;
+uniform highp samplerExternalOES uVideoTex;
 uniform highp mat4 uStMatrix;
 uniform highp vec2 uTexelSize;
 uniform int uStereoLayout;
@@ -3941,7 +4044,7 @@ void main() {
 precision highp float;
 in vec2 vTexCoord;
 out vec4 fragColor;
-uniform samplerExternalOES uVideoTex;
+uniform highp samplerExternalOES uVideoTex;
 uniform mat4 uStMatrix;
 uniform vec2 uDestTexel;
 uniform int uFlipY;
@@ -4760,8 +4863,8 @@ out vec4 fragColor;
 uniform sampler2D uTileMaskTex;
 uniform ivec2 uTileGrid;
 uniform sampler2D uDepthTex;
-uniform samplerExternalOES uVideoTex;
-uniform sampler2D uVideoTex2D;
+uniform highp samplerExternalOES uVideoTex;
+uniform highp sampler2D uVideoTex2D;
 uniform int uUseTex2D;
 uniform mat4 uStMatrix;
 uniform float uMaxShift;
@@ -4818,8 +4921,8 @@ out vec4 fragColor;
 
 uniform sampler2D uDepthTex;
 uniform sampler2D uGuideTex;
-uniform samplerExternalOES uVideoTex;
-uniform sampler2D uVideoTex2D;
+uniform highp samplerExternalOES uVideoTex;
+uniform highp sampler2D uVideoTex2D;
 uniform int uUseTex2D;
 uniform mat4 uStMatrix;
 uniform vec2 uDepthTexel;
@@ -5665,11 +5768,11 @@ precision highp float;
 in vec2 vTexCoord;
 out vec4 fragColor;
 
-uniform sampler2D uStereoTex;
+uniform highp sampler2D uStereoTex;
 uniform sampler2D uTileMaskTex;
 uniform ivec2 uTileGrid;
-uniform samplerExternalOES uVideoTex;
-uniform sampler2D uVideoTex2D;
+uniform highp samplerExternalOES uVideoTex;
+uniform highp sampler2D uVideoTex2D;
 uniform int uUseTex2D;
 uniform int uSbsBypass;
 uniform mat4 uStMatrix;
@@ -5723,9 +5826,9 @@ precision highp float;
 in vec2 vTexCoord;
 out vec4 fragColor;
 
-uniform sampler2D uStereoTex;
-uniform samplerExternalOES uVideoTex;
-uniform sampler2D uVideoTex2D;
+uniform highp sampler2D uStereoTex;
+uniform highp samplerExternalOES uVideoTex;
+uniform highp sampler2D uVideoTex2D;
 uniform int uUseTex2D;
 uniform mat4 uStMatrix;
 uniform vec2 uTexelSize;
@@ -5837,7 +5940,7 @@ precision highp float;
 in vec2 vTexCoord;
 out vec4 fragColor;
 
-uniform samplerExternalOES uVideoTex;
+uniform highp samplerExternalOES uVideoTex;
 uniform sampler2D uDepthTex;
 uniform sampler2D uSrRgbTex;
 uniform int uUseSrTex;
@@ -6243,8 +6346,8 @@ precision highp float;
 in vec2 vTexCoord;
 out vec4 fragColor;
 
-uniform sampler2D uStereoTex;
-uniform samplerExternalOES uVideoTex;
+uniform highp sampler2D uStereoTex;
+uniform highp samplerExternalOES uVideoTex;
 uniform sampler2D uSrRgbTex;
 uniform int uUseSrTex;
 uniform int uSbsBypass;

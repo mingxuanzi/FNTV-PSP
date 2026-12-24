@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(cinema_output LANGUAGES C)
+add_library(cinema_output SHARED cinema_output.c)
+target_link_libraries(cinema_output PRIVATE EGL android nativewindow)
+target_link_options(cinema_output PRIVATE "-Wl,-z,max-page-size=16384")

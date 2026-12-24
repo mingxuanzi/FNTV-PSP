@@ -303,6 +303,12 @@ class ConfigStore private constructor(
         prefs.edit().putBoolean(KEY_HDR_DARK_DETAIL, value).apply()
     }
 
+    fun getWideOutput(): Boolean = prefs.getBoolean(KEY_WIDE_OUTPUT, true)
+
+    fun setWideOutput(value: Boolean) {
+        prefs.edit().putBoolean(KEY_WIDE_OUTPUT, value).apply()
+    }
+
     fun getHighBitDepth(): Boolean = prefs.getBoolean(KEY_HIGH_BIT_DEPTH, true)
 
     fun setHighBitDepth(value: Boolean) {
@@ -550,6 +556,7 @@ class ConfigStore private constructor(
         private const val KEY_HIGH_NITS_CLIP = "player_high_nits_clip"
         private const val KEY_COLOR_VIVID = "player_color_vivid"
         private const val KEY_HDR_DARK_DETAIL = "player_hdr_dark_detail"
+        private const val KEY_WIDE_OUTPUT = "player_wide_output"
         private const val KEY_HIGH_BIT_DEPTH = "player_high_bit_depth"
         private const val KEY_SPATIAL_AUDIO = "player_spatial_audio_v2"
         private const val KEY_SUBTITLE_3D_DISTANCE = "player_subtitle_3d_distance"

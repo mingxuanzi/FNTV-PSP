@@ -105,6 +105,7 @@ data class PlayerUiState(
     val colorVivid: Float = 0.15f,
     val hdrDarkDetail: Boolean = true,
     val highBitDepth: Boolean = true,
+    val wideOutput: Boolean = true,
     val spatialAudio: Boolean = false,
     val speed: Float = 1.0f,
     val error: String? = null,
@@ -222,6 +223,7 @@ class PlayerController(
             colorVivid = configStore.getColorVivid(),
             hdrDarkDetail = configStore.getHdrDarkDetail(),
             highBitDepth = configStore.getHighBitDepth(),
+            wideOutput = configStore.getWideOutput(),
             spatialAudio = configStore.getSpatialAudio(),
             subtitle3DDistance = configStore.getSubtitle3DDistance(),
             subtitleSettings = configStore.getSubtitleSettings(),
@@ -880,6 +882,13 @@ class PlayerController(
         pushColorAdjustments()
     }
 
+    fun setWideOutput(enabled: Boolean) {
+        if (_state.value.wideOutput == enabled) return
+        configStore.setWideOutput(enabled)
+        _state.value = _state.value.copy(wideOutput = enabled)
+        pushColorAdjustments()
+    }
+
     fun setHighBitDepth(enabled: Boolean) {
         if (_state.value.highBitDepth == enabled) return
         configStore.setHighBitDepth(enabled)
@@ -952,6 +961,7 @@ class PlayerController(
         configStore.setColorVivid(0.15f)
         configStore.setHdrDarkDetail(true)
         configStore.setHighBitDepth(true)
+        configStore.setWideOutput(true)
         _state.value = _state.value.copy(
             hdrBrightness = 0.5f,
             videoSaturation = 0.5f,
@@ -960,6 +970,7 @@ class PlayerController(
             colorVivid = 0.15f,
             hdrDarkDetail = true,
             highBitDepth = true,
+            wideOutput = true,
         )
         pushColorAdjustments()
     }
@@ -975,6 +986,7 @@ class PlayerController(
                 colorVivid = s.colorVivid,
                 hdrDarkDetail = s.hdrDarkDetail,
                 highBitDepth = s.highBitDepth,
+                wideOutput = s.wideOutput,
             )
         }
     }
@@ -1959,6 +1971,7 @@ class PlayerController(
             colorVivid = _state.value.colorVivid,
             hdrDarkDetail = _state.value.hdrDarkDetail,
             highBitDepth = _state.value.highBitDepth,
+            wideOutput = _state.value.wideOutput,
             spatialAudioEnabled = _state.value.spatialAudio,
             subtitle3DDistance = _state.value.subtitle3DDistance,
             subtitleSettings = _state.value.subtitleSettings,
