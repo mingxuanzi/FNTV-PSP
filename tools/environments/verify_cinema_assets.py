@@ -199,8 +199,8 @@ def window_eyes(center, yaw, head_motion):
             yield center + eye*right + np.array([reach, height, 0.])
 
 
-def window_ray_test(surface, targets, require_background):
-    """Return a front-face ray test relative to the plane of the glazing."""
+def front_face_ray_test(surface, targets, require_background=False):
+    """Return targets missing a front face before them (or beyond them for the skyline)."""
     a = surface[:,0]
     b,c = surface[:,1]-a,surface[:,2]-a
     n = np.cross(b,c)
@@ -211,13 +211,32 @@ def window_ray_test(surface, targets, require_background):
         u = np.einsum("ij,kj->ik",direction,np.cross(d,c))
         v = np.einsum("ij,kj->ik",direction,np.cross(b,d))
         dist = np.sum(d*n,axis=1)
-        # For a front face, t = -dist/denom. The rail must be in front of
-        # t=1, and the first valid night backdrop must be beyond it.
+        # For a front face, t = -dist/denom. Each target is at t=1.
         depth = dist > -denom if require_background else (dist>0.) & (dist < -denom)
         hits = ((denom < 0.) & depth & (u <= 1.e-7) &
                 (v <= 1.e-7) & (u+v >= denom-1.e-7))
         return targets[~hits.any(axis=1)]
     return uncovered
+
+
+def check_far_armrests(far):
+    """Test the visible geometry after export, including culling and depth of the wells."""
+    angles = np.arange(48) * (math.tau / 48)
+    circle = np.column_stack((np.cos(angles), np.zeros_like(angles), np.sin(angles)))
+    for side in (-1, 1):
+        x = side * .319
+        above = np.array([x, 2., -.178])
+        rim = [x, .585, -.178] + .060*circle
+        well = [x, .550, -.178] + np.vstack((.040*circle, .020*circle, np.zeros(3)))
+        need(len(front_face_ray_test(far, rim)(above)) == 0, "Broken far seat cup rim")
+        need(len(front_face_ray_test(far, well)(above)) == 0, "Open far seat cup bottom")
+        need(len(front_face_ray_test(far, well + [0.,.030,0.])(above)) == len(well),
+             "Collapsed far seat cup recess")
+        pads = np.array(list(product(x + np.linspace(-.04,.04,5), [.58], np.linspace(-.08,.10,10))))
+        need(len(front_face_ray_test(far, pads)(above)) == 0, "Broken far seat arm pad")
+        panel = np.array(list(product([x], np.linspace(.19,.51,9), np.linspace(-.16,.09,9))))
+        gaps = front_face_ray_test(far, panel)(np.array([side, .35, 0.]))
+        need(len(gaps) == 0, "Open far seat arm support")
 
 
 def sightlines(geometry, screen, eyes, yaws, head_motion):
@@ -333,14 +352,14 @@ def window_checks(geometry, eyes, yaws, head_motion):
     sky = geometry["PH_Skyline"].astype(float)
     targets = np.array([(x,y,z) for y in np.linspace(sill,head,7)
                         for z in np.linspace(front,back,25)])
-    outside = window_ray_test(sky, targets, True)
+    outside = front_face_ray_test(sky, targets, True)
     # Cast from the seats to the seals around all four edges of each pane,
     # and to the rail ends that used to leave a visible gap at the corners.
     metal = np.concatenate((geometry["PH_BrushedMetal"], geometry["PH_Graphite"])).astype(float)
     metal = metal[(metal[:,:,0].max(axis=1)<-4.15) & (metal[:,:,0].min(axis=1)>-4.5)]
     seams = np.array(seal[::8] + [(x,y,z) for z in centers for y in
         (sill-.009,sill+.001,head-.001,head+.009)])
-    open_seam = window_ray_test(metal, seams, False)
+    open_seam = front_face_ray_test(metal, seams)
     total = total_seams = 0
     for seat,center in eyes.items():
         for eye in window_eyes(center,yaws[seat],head_motion):
@@ -373,6 +392,7 @@ def check(head_motion=False):
                 visible = normals[:,axis]
                 need(visible.max()>0 and visible.min()>=-1e-5, f"Incorrect winding on {name}")
         if file.startswith("imax"):
+            check_far_armrests(geometry["IMAX_SeatFarTemplate"])
             for seat,eye in eyes.items():
                 active = geometry.copy()
                 expand_auditorium(active, eye)

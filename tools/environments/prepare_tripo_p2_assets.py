@@ -12,8 +12,8 @@ Design principles:
     GLB size & Adreno 840 bandwidth while keeping dual-4K Micro-OLED detail razor-sharp.
   - Bakes pure local geometric contact AO (`0.40m`) directly onto Tripo's EXISTING UV map
     into the ORM Red channel (`R = Local Contact AO, G = Tripo Roughness, B = Tripo Metallic`).
-  - Produces a clean UV-preserving far LOD (`imax_seat_far`, ~1,000 tris, 512px textures)
-    for IMAX distant rows without re-baking.
+  - Reserves geometry for closed armrests and recessed cup holders on the IMAX far
+    LOD (750 tris max). The room builder bakes it into one diffuse atlas.
   - Renders 2-angle studio PBR QA sheets (front + 3/4 + compass) so exact facing axes and
     surface quality are visually verified before scene assembly.
 
@@ -48,7 +48,7 @@ ASSET_SPECS = [
     ("ph_floor_lamp",   "ph_floor_lamp",   0,    1024, 1024, 1024),
     ("ph_olive_tree",   "ph_olive_tree",   0,    1024, 1024, 1024),
     ("imax_seat",       "imax_seat_hero",  0,    2048, 1024, 1024),
-    ("imax_seat",       "imax_seat_far",   750,   512,  512,  512),
+    ("imax_seat",       "imax_seat_far",   746,   512,  512,  512),
 ]
 
 
@@ -346,6 +346,120 @@ def render_qa_views(obj, out_name: str, bounds):
     bpy.data.objects.remove(cam_o, do_unlink=True)
 
 
+def far_seat_sides(bm, scale):
+    """Loft the P2 arm profiles in room metres, before tripo() rotates and fits the seat."""
+    uv = bm.loops.layers.uv.new("UVMap")
+    # Plain swatches on the original P2 atlas. The final diffuse bake has its own
+    # non-overlapping UVs, including the inside and bottom of each cup holder.
+    red, pad, trim = (.423, .067), (.896, .631), (.517, .148)
+    lip, well = (.493, .948), (.587, .065)
+
+    def face(verts, swatch, smooth=False):
+        f = bm.faces.new(verts if side > 0 else verts[::-1])
+        f.smooth = smooth
+        f.normal_update()
+        axis = max(range(3), key=lambda i: abs(f.normal[i]))
+        for loop in f.loops:
+            p = loop.vert.co / scale
+            loop[uv].uv = (swatch[0] + .012*p[(axis+1)%3], swatch[1] + .012*p[(axis+2)%3])
+
+    def loft(levels, bands, cap, smooth_bands=(), smooth_cap=False):
+        # Each outline runs from front left to front right, then around the back.
+        # Shared ring vertices keep the sides closed even with back-face culling.
+        rings = [[bm.verts.new((-z*scale, -side*x*scale, h*scale)) for x,z in outline]
+                 for h, outline in levels]
+        face(rings[0], trim)
+        for band, (low, high, material) in enumerate(zip(rings[:-1], rings[1:], bands, strict=True)):
+            for i in range(len(low)):
+                swatch = material[i] if isinstance(material, list) else material
+                face([low[i-1],high[i-1],high[i],low[i]], swatch, band in smooth_bands)
+        face(rings[-1][::-1], cap, smooth_cap)
+
+    def rect(x, w, front, back, bevel=0.):
+        l, r, b = x-w, x+w, bevel
+        if not b:
+            return [(l,front),(r,front),(r,back),(l,back)]
+        return [(l+b,front),(r-b,front),(r,front+b),(r,back-b),
+                (r-b,back),(l+b,back),(l,back-b),(l,front+b)]
+
+    def cushion(w, back):
+        # Follow the rear arc of the cup, overlapping its wall but never the well.
+        return [(.319+x,z) for x,z in
+                [(-w,-.146),(-.043,-.132),(-.020,-.117),(.020,-.117),(.043,-.132),
+                 (w,-.146),(w,back-.027),(w-.024,back),(.024-w,back),(-w,back-.027)]]
+
+    def circle(radius):
+        return [(.319+radius*math.cos(i*math.tau/14), -.178+radius*math.sin(i*math.tau/14))
+                for i in range(14)]
+
+    for side in (-1, 1):
+        for bottom, top, outline in [
+            (0., .028, rect(.318,.052,-.277,.009)),
+            (.024, .175, rect(.312,.026,-.145,-.057)),
+        ]:
+            loft([(bottom,outline),(top,outline)], [trim], trim)
+        loft([(.163,rect(.311,.052,-.193,.117,.014)),
+              (.537,rect(.311,.059,-.206,.157,.014))],
+             [[trim,trim,red,red,red,red,red,trim]], red)
+        loft([(.526,cushion(.068,.174)), (.575,cushion(.068,.164)),
+              (.598,cushion(.054,.146))], [trim,pad], pad, smooth_bands=(1,), smooth_cap=True)
+        loft([(.513,circle(.068)), (.600,circle(.068)),
+              (.600,circle(.056)), (.568,circle(.056))], [trim,lip,well], pad, smooth_bands=(0,2))
+
+
+def simplify_far_seat(obj, height, budget):
+    """Spend the remaining budget on the full-width P2 cushions and back shell."""
+    body = bmesh.new()
+    body.from_mesh(obj.data)
+    bmesh.ops.remove_doubles(body, verts=body.verts, dist=1e-4)
+    bmesh.ops.dissolve_degenerate(body, dist=1e-6, edges=body.edges)
+    # Drop the two original arm assemblies, feet and small under-seat hardware.
+    scale = height / 1.11
+    unseen = set(body.verts)
+    remove = []
+    while unseen:
+        island = [unseen.pop()]
+        for vert in island:
+            for edge in vert.link_edges:
+                other = edge.other_vert(vert)
+                if other in unseen:
+                    unseen.remove(other)
+                    island.append(other)
+        top = max(v.co.z for v in island) / scale
+        if (min(v.co.y for v in island) > -.15*scale or max(v.co.y for v in island) < .15*scale
+                or top < .31):
+            remove.extend(island)
+        elif .8 < top < .9 and min(v.co.z for v in island) < .31*scale:
+            # Inset the lower backing so its simplified facets cannot poke
+            # through the full-height outer shell when viewed from behind.
+            for vert in island:
+                vert.co.x += .006*scale
+    bmesh.ops.delete(body, geom=remove, context='VERTS')
+    body.to_mesh(obj.data)
+    body.free()
+    obj.data.update()
+
+    sides = bmesh.new()
+    far_seat_sides(sides, scale)
+    bmesh.ops.triangulate(sides, faces=[f for f in sides.faces if len(f.verts) > 4])
+    if not all(edge.is_contiguous for edge in sides.edges):
+        raise ValueError("Open or inconsistently wound far seat armrest")
+    remaining = budget - len(sides.calc_loop_triangles())
+    mod = obj.modifiers.new("FarLod", type='DECIMATE')
+    mod.ratio = remaining / len(obj.data.loop_triangles)
+    mod.use_collapse_triangulate = True
+    mod.use_symmetry = True
+    mod.symmetry_axis = 'Y'
+    bpy.ops.object.modifier_apply(modifier=mod.name)
+    obj.data.polygons.foreach_set("use_smooth", [True] * len(obj.data.polygons))
+    sides.from_mesh(obj.data)
+    sides.to_mesh(obj.data)
+    sides.free()
+    obj.data.update()
+    if obj.data.validate(clean_customdata=False) or len(obj.data.loop_triangles) > budget:
+        raise ValueError("Invalid far seat or triangle budget exceeded")
+
+
 def process_asset(src_stem: str, out_name: str, decimate_tris: int, col_res: int, nrm_res: int, orm_res: int):
     glb_path = os.path.join(RAW_DIR, f"{src_stem}.glb")
     if not os.path.exists(glb_path):
@@ -422,36 +536,11 @@ def process_asset(src_stem: str, out_name: str, decimate_tris: int, col_res: int
     mr_arr = _img_to_rgba_np(img_mr, orm_res)
     print(f"[P2 Prep] Native Tripo maps: BC={img_bc.size[:]}, NRM={img_nrm.size[:]}, MR={img_mr.size[:]}")
 
-    # Optional clean far-LOD simplification ONLY for imax_seat_far (weld first so collapse is airtight!)
-    cur_tris = sum(max(0, len(p.vertices) - 2) for p in obj.data.polygons)
-    if decimate_tris > 0 and cur_tris > decimate_tris:
-        bm = bmesh.new()
-        bm.from_mesh(obj.data)
-        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-4)
-        bmesh.ops.dissolve_degenerate(bm, dist=1e-6, edges=bm.edges)
-        bm.to_mesh(obj.data)
-        bm.free()
+    if out_name == "imax_seat_far":
+        simplify_far_seat(obj, bounds[2], decimate_tris)
+    else:
+        obj.data.polygons.foreach_set("use_smooth", [True] * len(obj.data.polygons))
         obj.data.update()
-
-        ratio = max(0.02, min(1.0, decimate_tris / float(cur_tris)))
-        print(f"[P2 Prep] Far-LOD airtight simplify: {cur_tris:,} -> ~{decimate_tris:,} tris (ratio={ratio:.4f})")
-        bpy.ops.object.select_all(action='DESELECT')
-        obj.select_set(True)
-        bpy.context.view_layer.objects.active = obj
-        mod = obj.modifiers.new("FarLod", type='DECIMATE')
-        mod.decimate_type = 'COLLAPSE'
-        mod.ratio = ratio
-        mod.use_collapse_triangulate = True
-        mod.use_symmetry = True
-        mod.symmetry_axis = 'Y'
-        mod.delimit = set()
-        bpy.ops.object.modifier_apply(modifier=mod.name)
-        # Collapse can produce coincident triangles inside the arm rests.
-        obj.data.validate(clean_customdata=False)
-
-    # Keep Tripo's EXACT authored face winding untouched on hero assets (zero accidental face flips!)
-    obj.data.polygons.foreach_set("use_smooth", [True] * len(obj.data.polygons))
-    obj.data.update()
 
     final_tris = sum(max(0, len(p.vertices) - 2) for p in obj.data.polygons)
     print(f"[P2 Prep] Final {out_name}: {final_tris:,} tris, bounds W={bounds[0]:.3f} D={bounds[1]:.3f} H={bounds[2]:.3f}")
